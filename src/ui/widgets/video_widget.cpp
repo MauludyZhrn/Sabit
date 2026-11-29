@@ -218,7 +218,7 @@ void VideoWidget::drawForeground(QPainter* painter, const QRectF& /*rect*/) {
             painter->drawEllipse(center, 100, 100);
         }
 
-        // 3. AI Detection Boxes (in scene coordinates)
+        // 3. AI Detection Boxes & Real/Ephemeris Alt/Az Telemetry Badges (in scene coordinates)
         if (!detections_.empty()) {
             QColor box_color(colors.accent_secondary.isEmpty() ? colors.accent : colors.accent_secondary);
             if (is_night_red) box_color = QColor("#FF2A2A");
@@ -226,27 +226,87 @@ void VideoWidget::drawForeground(QPainter* painter, const QRectF& /*rect*/) {
             painter->setPen(box_pen);
             painter->setBrush(QColor(box_color.red(), box_color.green(), box_color.blue(), 32));
 
-            QFont font("Cascadia Mono", 10, QFont::Bold);
-            font.setStyleHint(QFont::Monospace);
-            painter->setFont(font);
-            QFontMetrics fm(font);
+            QFont title_font("Cascadia Mono", 10, QFont::Bold);
+            title_font.setStyleHint(QFont::Monospace);
+            QFontMetrics fm_title(title_font);
+
+            QFont meta_font("Cascadia Mono", 8, QFont::DemiBold);
+            meta_font.setStyleHint(QFont::Monospace);
+            QFontMetrics fm_meta(meta_font);
 
             for (const auto& det : detections_) {
                 QRectF box(det.x, det.y, det.width, det.height);
+                painter->setPen(box_pen);
+                painter->setBrush(QColor(box_color.red(), box_color.green(), box_color.blue(), 32));
                 painter->drawRoundedRect(box, 4.0, 4.0);
 
                 char lbl_buf[128];
                 std::snprintf(lbl_buf, sizeof(lbl_buf), "%s %.1f%%", det.label.c_str(), det.confidence * 100.0f);
-                QString label_str = QString::fromUtf8(lbl_buf);
+                QString line1 = QString::fromUtf8(lbl_buf);
 
-                QRect text_box = fm.boundingRect(label_str);
-                text_box.adjust(-6, -3, 6, 3);
-                text_box.moveTo(static_cast<int>(det.x), std::max(static_cast<int>(img_rect.top()), static_cast<int>(det.y - text_box.height())));
+                QString line2;
+                if (det.has_measured_coords) {
+                    char coord_buf[160];
+                    std::snprintf(coord_buf, sizeof(coord_buf),
+                        "Meas Alt %+.2f\xc2\xb0 Az %.2f\xc2\xb0 (err %.1f')",
+                        det.measured_alt_deg, det.measured_az_deg, det.ephem_residual_arcmin);
+                    line2 = QString::fromUtf8(coord_buf);
+                } else if (det.has_ephemeris) {
+                    char coord_buf[160];
+                    std::snprintf(coord_buf, sizeof(coord_buf),
+                        "Ephem Alt %+.2f\xc2\xb0 Az %.2f\xc2\xb0",
+                        det.ephem_moon_alt_deg, det.ephem_moon_az_deg);
+                    line2 = QString::fromUtf8(coord_buf);
+                }
 
-                painter->fillRect(text_box, box_color);
+                const int w1 = fm_title.horizontalAdvance(line1) + 12;
+                const int h1 = fm_title.height() + 4;
+                const int w2 = line2.isEmpty() ? 0 : (fm_meta.horizontalAdvance(line2) + 12);
+                const int h2 = line2.isEmpty() ? 0 : (fm_meta.height() + 4);
+                const int badge_w = std::max(w1, w2);
+                const int badge_h = h1 + h2;
+
+                int bx = static_cast<int>(det.x);
+                int by = static_cast<int>(det.y) - badge_h - 2;
+                if (by < static_cast<int>(img_rect.top())) {
+                    // Place below box if near top edge, otherwise clamp inside image
+                    int below_y = static_cast<int>(det.y + det.height) + 2;
+                    if (below_y + badge_h <= static_cast<int>(img_rect.bottom())) {
+                        by = below_y;
+                    } else {
+                        by = static_cast<int>(img_rect.top());
+                    }
+                }
+                if (bx + badge_w > static_cast<int>(img_rect.right())) {
+                    bx = std::max(static_cast<int>(img_rect.left()), static_cast<int>(img_rect.right()) - badge_w);
+                }
+                if (bx < static_cast<int>(img_rect.left())) {
+                    bx = static_cast<int>(img_rect.left());
+                }
+
+                // Line 1: Header pill (label + confidence)
+                QRect header_rect(bx, by, badge_w, h1);
+                painter->fillRect(header_rect, box_color);
+                painter->setFont(title_font);
                 painter->setPen(is_night_red ? Qt::black : QColor("#070B14"));
-                painter->drawText(text_box, Qt::AlignCenter, label_str);
-                painter->setPen(box_pen);
+                painter->drawText(header_rect.adjusted(6, 0, -6, 0), Qt::AlignVCenter | Qt::AlignLeft, line1);
+
+                // Line 2: Coordinate telemetry pill (Measured vs Ephemeris)
+                if (!line2.isEmpty()) {
+                    QRect meta_rect(bx, by + h1, badge_w, h2);
+                    QColor bg_col = is_night_red ? QColor(24, 4, 4, 228) : QColor(8, 12, 22, 220);
+                    QColor fg_col = is_night_red
+                        ? QColor("#FF6666")
+                        : (det.has_measured_coords ? QColor("#34D399") : QColor("#38BDF8"));
+
+                    painter->fillRect(meta_rect, bg_col);
+                    painter->setPen(QPen(box_color, 1.0));
+                    painter->setBrush(Qt::NoBrush);
+                    painter->drawRect(meta_rect);
+                    painter->setFont(meta_font);
+                    painter->setPen(fg_col);
+                    painter->drawText(meta_rect.adjusted(6, 0, -6, 0), Qt::AlignVCenter | Qt::AlignLeft, line2);
+                }
             }
         }
     }

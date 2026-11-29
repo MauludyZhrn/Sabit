@@ -49,7 +49,9 @@ target_include_directories(sabit_hardware_ai_tests PRIVATE
 target_link_libraries(sabit_hardware_ai_tests PRIVATE
     sabit_detect
     sabit_camera
+    sabit_mount
     sabit_imaging
+    sabit_astro
     sabit_core
 )
 

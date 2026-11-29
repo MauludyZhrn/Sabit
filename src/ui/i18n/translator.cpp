@@ -204,7 +204,21 @@ void Translator::init_dictionary() {
         {"seq_interval", "Jeda Antar Perekaman (JJ:MM:DD):"},
         {"capture_folder", "Direktori Penyimpanan Tangkapan"},
         {"select_capture_folder", "Pilih Folder Penyimpanan Tangkapan"},
-        {"set_capture_folder", "Atur Folder Penyimpanan..."}
+        {"set_capture_folder", "Atur Folder Penyimpanan..."},
+        {"telescope_mount", "Mount Teleskop (ASCOM)"},
+        {"mount_driver_label", "Driver Mount Teleskop:"},
+        {"mount_rescan", "Pindai"},
+        {"mount_setup", "Setup"},
+        {"mount_connect", "Hubungkan Mount"},
+        {"mount_disconnect", "Putuskan Mount"},
+        {"mount_alt_az", "Koordinat Mount (Alt/Az):"},
+        {"mount_ra_dec", "Ekuatorial (RA/Dec):"},
+        {"mount_bbox_source", "Mode BBox:"},
+        {"mount_goto_moon", "GoTo Bulan"},
+        {"mount_sync_moon", "Sync Bulan"},
+        {"mount_track", "Tracking"},
+        {"mount_abort", "STOP"},
+        {"mount_st4_warning", "Peringatan ST4-Only: Port guide ST4 tidak mengirim koordinat absolut Alt/Az. Hubungkan kabel USB/Serial ASCOM Telescope atau gunakan Plate Solving agar BBox masuk mode Measured."}
     };
 
     // English dictionary
@@ -395,7 +409,21 @@ void Translator::init_dictionary() {
         {"seq_interval", "Interval between Captures (HH:MM:SS):"},
         {"capture_folder", "Capture Storage Directory"},
         {"select_capture_folder", "Select Captures Directory"},
-        {"set_capture_folder", "Set Capture Directory..."}
+        {"set_capture_folder", "Set Capture Directory..."},
+        {"telescope_mount", "Telescope Mount (ASCOM)"},
+        {"mount_driver_label", "Telescope Mount Driver:"},
+        {"mount_rescan", "Rescan"},
+        {"mount_setup", "Setup"},
+        {"mount_connect", "Connect Mount"},
+        {"mount_disconnect", "Disconnect"},
+        {"mount_alt_az", "Mount Pointing (Alt/Az):"},
+        {"mount_ra_dec", "Equatorial (RA/Dec):"},
+        {"mount_bbox_source", "BBox Mode:"},
+        {"mount_goto_moon", "GoTo Moon"},
+        {"mount_sync_moon", "Sync Moon"},
+        {"mount_track", "Tracking"},
+        {"mount_abort", "STOP"},
+        {"mount_st4_warning", "ST4-Only Warning: ST4 guide ports do not report absolute Alt/Az encoders. Connect an ASCOM Telescope (USB/Serial/Wi-Fi) or run Plate Solving for Measured BBox coordinates."}
     };
 }
 

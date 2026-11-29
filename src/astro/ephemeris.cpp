@@ -471,4 +471,100 @@ EphemerisTimes EphemerisCalculator::compute_times(const Site& site, core::Clock:
     return t;
 }
 
+void EphemerisCalculator::equatorial_to_horizontal(
+    const Site& site,
+    core::Clock::TimePoint tp,
+    double ra_deg,
+    double dec_deg,
+    double& out_alt_deg,
+    double& out_az_deg) {
+
+    const double jd = to_julian_day(tp);
+    const double T = (jd - 2451545.0) / 36525.0;
+    double theta0 = 280.46061837 + 360.98564736629 * (jd - 2451545.0)
+                    + 0.000387933 * T * T - (T * T * T) / 38710000.0;
+    theta0 = normalize_deg(theta0);
+
+    const double lst_deg = normalize_deg(theta0 + site.longitude);
+    const double H_rad = normalize_rad((lst_deg - ra_deg) * kDegToRad);
+    const double phi_rad = site.latitude * kDegToRad;
+    const double dec_rad = dec_deg * kDegToRad;
+
+    double sin_h = std::sin(phi_rad) * std::sin(dec_rad)
+                   + std::cos(phi_rad) * std::cos(dec_rad) * std::cos(H_rad);
+    sin_h = std::clamp(sin_h, -1.0, 1.0);
+    const double h_geom_deg = std::asin(sin_h) * kRadToDeg;
+
+    // Multiply (y_az, x_az) by cos(dec) >= 0 to stay numerically safe near poles (dec = +/-90 deg)
+    const double y_az = std::sin(H_rad) * std::cos(dec_rad);
+    const double x_az = std::cos(H_rad) * std::cos(dec_rad) * std::sin(phi_rad)
+                        - std::sin(dec_rad) * std::cos(phi_rad);
+    const double az_rad = normalize_rad(std::atan2(y_az, x_az) + kPi); // 0 = North, 90 = East
+
+    out_az_deg = az_rad * kRadToDeg;
+    if (site.refraction) {
+        out_alt_deg = h_geom_deg + atmospheric_refraction(h_geom_deg);
+    } else {
+        out_alt_deg = h_geom_deg;
+    }
+}
+
+double EphemerisCalculator::angular_separation_deg(
+    double alt1_deg,
+    double az1_deg,
+    double alt2_deg,
+    double az2_deg) {
+
+    const double d_alt = (alt2_deg - alt1_deg) * kDegToRad;
+    const double d_az = (az2_deg - az1_deg) * kDegToRad;
+    const double a1 = alt1_deg * kDegToRad;
+    const double a2 = alt2_deg * kDegToRad;
+
+    const double s_alt = std::sin(d_alt * 0.5);
+    const double s_az = std::sin(d_az * 0.5);
+    double h = s_alt * s_alt + std::cos(a1) * std::cos(a2) * s_az * s_az;
+    h = std::clamp(h, 0.0, 1.0);
+    return 2.0 * std::asin(std::sqrt(h)) * kRadToDeg;
+}
+
+void EphemerisCalculator::project_pixel_to_alt_az(
+    double cx_px,
+    double cy_px,
+    int img_width,
+    int img_height,
+    double center_alt_deg,
+    double center_az_deg,
+    double pixel_scale_arcsec,
+    double position_angle_deg,
+    double& out_alt_deg,
+    double& out_az_deg,
+    double* out_offset_x_arcmin,
+    double* out_offset_y_arcmin) {
+
+    const double dx_px = cx_px - (static_cast<double>(img_width) * 0.5);
+    // Image Y grows downward, whereas Altitude grows upward on the sky
+    const double dy_up_px = (static_cast<double>(img_height) * 0.5) - cy_px;
+
+    const double pa_rad = position_angle_deg * kDegToRad;
+    const double cos_pa = std::cos(pa_rad);
+    const double sin_pa = std::sin(pa_rad);
+
+    const double rx_px = dx_px * cos_pa - dy_up_px * sin_pa;
+    const double ry_px = dx_px * sin_pa + dy_up_px * cos_pa;
+
+    const double safe_scale = std::max(0.0, pixel_scale_arcsec);
+    const double off_x_arcmin = (rx_px * safe_scale) / 60.0;
+    const double off_y_arcmin = (ry_px * safe_scale) / 60.0;
+
+    if (out_offset_x_arcmin) *out_offset_x_arcmin = off_x_arcmin;
+    if (out_offset_y_arcmin) *out_offset_y_arcmin = off_y_arcmin;
+
+    const double d_alt_deg = off_y_arcmin / 60.0;
+    const double cos_alt = std::max(0.05, std::cos(center_alt_deg * kDegToRad));
+    const double d_az_deg = (off_x_arcmin / 60.0) / cos_alt;
+
+    out_alt_deg = std::clamp(center_alt_deg + d_alt_deg, -90.0, 90.0);
+    out_az_deg = normalize_deg(center_az_deg + d_az_deg);
+}
+
 } // namespace sabit::astro

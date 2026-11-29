@@ -104,7 +104,20 @@ bool Session::start(
     info_.camera_driver = caps.driver;
     info_.camera_model = caps.model;
     info_.camera_serial = caps.serial;
+    info_.mount_driver.clear();
+    info_.mount_name.clear();
+    info_.mount_prog_id.clear();
     info_.is_active = true;
+    info_.has_detection_telemetry = false;
+    info_.ai_model.clear();
+    info_.last_coord_source = "Ephem-Sync";
+    info_.last_det_conf = 0.0;
+    info_.max_det_conf = 0.0;
+    info_.last_det_alt_deg = 0.0;
+    info_.last_det_az_deg = 0.0;
+    info_.last_det_has_measured = false;
+    info_.last_det_residual_arcmin = 0.0;
+    info_.last_det_elong_deg = 0.0;
 
     // Open session.log in logs/ folder
     std::filesystem::path log_path = logs_dir / "session.log";
@@ -153,6 +166,39 @@ void Session::update_counts(uint64_t captured, uint64_t recorded, uint64_t detec
     info_.frames_captured = captured;
     info_.frames_recorded = recorded;
     info_.detections_count = detections;
+}
+
+void Session::set_mount_info(const std::string& driver, const std::string& name, const std::string& prog_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    info_.mount_driver = driver;
+    info_.mount_name = name;
+    info_.mount_prog_id = prog_id;
+}
+
+void Session::record_detection_telemetry(const detect::Detection& det) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    info_.has_detection_telemetry = true;
+    if (!det.ai_model.empty()) {
+        info_.ai_model = det.ai_model;
+    }
+    info_.last_coord_source = det.coord_source.empty() ? "Ephem-Sync" : det.coord_source;
+    info_.last_det_conf = static_cast<double>(det.confidence);
+    if (info_.last_det_conf > info_.max_det_conf) {
+        info_.max_det_conf = info_.last_det_conf;
+    }
+    info_.last_det_has_measured = det.has_measured_coords;
+    if (det.has_measured_coords) {
+        info_.last_det_alt_deg = det.measured_alt_deg;
+        info_.last_det_az_deg = det.measured_az_deg;
+        info_.last_det_residual_arcmin = det.ephem_residual_arcmin;
+    } else if (det.has_ephemeris) {
+        info_.last_det_alt_deg = det.ephem_moon_alt_deg;
+        info_.last_det_az_deg = det.ephem_moon_az_deg;
+        info_.last_det_residual_arcmin = 0.0;
+    }
+    if (det.has_ephemeris) {
+        info_.last_det_elong_deg = det.elongation_deg;
+    }
 }
 
 void Session::calculate_disk_usage() {
@@ -204,6 +250,23 @@ void Session::write_manifest() {
        << "    \"driver\": \"" << info_.camera_driver << "\",\n"
        << "    \"model\": \"" << info_.camera_model << "\",\n"
        << "    \"serial\": \"" << info_.camera_serial << "\"\n"
+       << "  },\n"
+       << "  \"mount\": {\n"
+       << "    \"driver\": \"" << info_.mount_driver << "\",\n"
+       << "    \"name\": \"" << info_.mount_name << "\",\n"
+       << "    \"prog_id\": \"" << info_.mount_prog_id << "\"\n"
+       << "  },\n"
+       << "  \"ai_telemetry\": {\n"
+       << "    \"has_telemetry\": " << (info_.has_detection_telemetry ? "true" : "false") << ",\n"
+       << "    \"model\": \"" << info_.ai_model << "\",\n"
+       << "    \"coord_source\": \"" << info_.last_coord_source << "\",\n"
+       << "    \"last_confidence\": " << std::fixed << std::setprecision(4) << info_.last_det_conf << ",\n"
+       << "    \"max_confidence\": " << std::fixed << std::setprecision(4) << info_.max_det_conf << ",\n"
+       << "    \"has_measured_coords\": " << (info_.last_det_has_measured ? "true" : "false") << ",\n"
+       << "    \"last_alt_deg\": " << std::fixed << std::setprecision(4) << info_.last_det_alt_deg << ",\n"
+       << "    \"last_az_deg\": " << std::fixed << std::setprecision(4) << info_.last_det_az_deg << ",\n"
+       << "    \"last_residual_arcmin\": " << std::fixed << std::setprecision(2) << info_.last_det_residual_arcmin << ",\n"
+       << "    \"last_elongation_deg\": " << std::fixed << std::setprecision(3) << info_.last_det_elong_deg << "\n"
        << "  }\n"
        << "}\n";
 
@@ -297,6 +360,14 @@ std::string Session::get_frame_filepath(const std::string& ext, uint64_t seq) co
         ss << (dir / (prefix + "_" + std::to_string(seq) + "." + ext)).string();
     }
     return ss.str();
+}
+
+std::string Session::get_capture_metadata_csv_filepath() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::filesystem::path dir = current_event_dir_.empty()
+        ? (captures_dir_.empty() ? std::filesystem::path(info_.folder_path) : std::filesystem::path(captures_dir_))
+        : std::filesystem::path(current_event_dir_);
+    return (dir / "capture_metadata.csv").string();
 }
 
 std::string Session::get_log_filepath() const {

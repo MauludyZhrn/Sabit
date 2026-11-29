@@ -11,6 +11,7 @@
 #include <QSpinBox>
 #include <QTabWidget>
 #include "src/astro/site.h"
+#include "src/astro/ephemeris.h"
 #include "src/ui/i18n/translator.h"
 #include "src/ui/theme/theme_manager.h"
 
@@ -25,12 +26,14 @@ public:
         bool align_enabled = true,
         const QString& current_capture_dir = "Captures",
         const QString& current_ai_model = "yolov8s",
+        const astro::OpticsConfig& current_optics = astro::OpticsConfig{},
         QWidget* parent = nullptr);
     ~SettingsDialog() override = default;
 
     [[nodiscard]] ThemeType selected_theme() const;
     [[nodiscard]] Language selected_language() const;
     [[nodiscard]] astro::Site selected_site() const;
+    [[nodiscard]] astro::OpticsConfig selected_optics_config() const;
     [[nodiscard]] QString selected_ai_model() const;
     [[nodiscard]] double selected_ai_conf() const;
     [[nodiscard]] bool selected_align_enabled() const;
@@ -43,6 +46,9 @@ public:
 
     [[nodiscard]] QComboBox* ai_model_combo() const { return ai_model_combo_; }
     [[nodiscard]] QDoubleSpinBox* ai_conf_spin() const { return ai_conf_spin_; }
+    [[nodiscard]] QDoubleSpinBox* focal_length_spin() const { return focal_length_spin_; }
+    [[nodiscard]] QDoubleSpinBox* pixel_size_spin() const { return pixel_size_spin_; }
+    [[nodiscard]] QDoubleSpinBox* camera_pa_spin() const { return camera_pa_spin_; }
 
 private slots:
     void on_reset_defaults();
@@ -82,6 +88,10 @@ private:
     // Tab 5: Hardware & AI
     QComboBox* align_mode_combo_{nullptr};
     QDoubleSpinBox* fov_spin_{nullptr};
+    QDoubleSpinBox* focal_length_spin_{nullptr};
+    QDoubleSpinBox* pixel_size_spin_{nullptr};
+    QDoubleSpinBox* camera_pa_spin_{nullptr};
+    QLabel* pixel_scale_lbl_{nullptr};
     QComboBox* ai_model_combo_{nullptr};
     QLabel* ai_model_info_lbl_{nullptr};
     QDoubleSpinBox* ai_conf_spin_{nullptr};

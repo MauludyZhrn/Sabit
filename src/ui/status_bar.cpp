@@ -42,6 +42,9 @@ SabitStatusBar::SabitStatusBar(QWidget* parent) : QStatusBar(parent) {
     ai_badge_ = new FluentBadge(QString("AI: %1").arg(tr_str("ai_standby")), BadgeTone::Neutral, true, container);
     layout->addWidget(ai_badge_);
 
+    mount_badge_ = new FluentBadge("MNT: Off", BadgeTone::Neutral, false, container);
+    layout->addWidget(mount_badge_);
+
     ephemeris_badge_ = new FluentBadge("6.99°S 110.42°E | Alt 0.0° | 00:00:00 UTC", BadgeTone::Primary, false, container);
     layout->addWidget(ephemeris_badge_);
 
@@ -77,6 +80,7 @@ void SabitStatusBar::retranslate_ui() {
     last_status_text_.clear();
     last_fps_text_.clear();
     last_ai_text_.clear();
+    last_mount_text_.clear();
     last_eph_text_.clear();
     last_frame_text_.clear();
     last_res_text_.clear();
@@ -139,6 +143,32 @@ void SabitStatusBar::update_status(const app::SystemStatus& st) {
         last_ai_text_ = ai_str;
         ai_badge_->set_text(QString::fromStdString(ai_str));
         ai_badge_->set_tone(st.is_ai_active ? BadgeTone::Secondary : BadgeTone::Neutral);
+    }
+
+    // 3b. Telescope Mount Pill
+    char mnt_buf[96];
+    BadgeTone mnt_tone = BadgeTone::Neutral;
+    if (!st.mount_connected) {
+        std::snprintf(mnt_buf, sizeof(mnt_buf), "MNT: Off");
+        mnt_tone = BadgeTone::Neutral;
+    } else if (st.mount_st4_only) {
+        std::snprintf(mnt_buf, sizeof(mnt_buf), "MNT: ST4-Only");
+        mnt_tone = BadgeTone::Warning;
+    } else if (st.mount_slewing) {
+        std::snprintf(mnt_buf, sizeof(mnt_buf), "MNT: SLEWING");
+        mnt_tone = BadgeTone::Warning;
+    } else if (st.mount_valid_coords) {
+        std::snprintf(mnt_buf, sizeof(mnt_buf), "MNT: %+.1f\xc2\xb0 / %.1f\xc2\xb0",
+                      st.mount_alt_deg, st.mount_az_deg);
+        mnt_tone = BadgeTone::Success;
+    } else {
+        std::snprintf(mnt_buf, sizeof(mnt_buf), "MNT: Syncing");
+        mnt_tone = BadgeTone::Primary;
+    }
+    if (last_mount_text_ != mnt_buf) {
+        last_mount_text_ = mnt_buf;
+        mount_badge_->set_text(QString::fromUtf8(mnt_buf));
+        mount_badge_->set_tone(mnt_tone);
     }
 
     // 4. Ephemeris Coordinates & Live UTC Clock Pill

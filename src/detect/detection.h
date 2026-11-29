@@ -15,6 +15,33 @@ struct Detection {
     float width{0.0f};   // width in pixels
     float height{0.0f};  // height in pixels
     int64_t timestamp_utc_ms{0};
+
+    // Enriched astronomical, optical, and verification metadata (Stage 1)
+    std::string ai_model;
+    std::string coord_source{"Ephem-Sync"}; // "Ephem-Sync", "Measured-PlateSolve", "Measured-Mount"
+
+    bool has_ephemeris{false};
+    double site_lat_deg{0.0};
+    double site_lon_deg{0.0};
+    double site_elev_m{0.0};
+    double ephem_moon_alt_deg{0.0};
+    double ephem_moon_az_deg{0.0};
+    double ephem_sun_alt_deg{0.0};
+    double ephem_sun_az_deg{0.0};
+    double elongation_deg{0.0};
+    double arcv_deg{0.0};
+    double daz_deg{0.0};
+
+    double pixel_scale_arcsec{0.0};
+    double offset_x_arcmin{0.0};
+    double offset_y_arcmin{0.0};
+
+    bool has_measured_coords{false};
+    double ref_center_alt_deg{0.0};
+    double ref_center_az_deg{0.0};
+    double measured_alt_deg{0.0};
+    double measured_az_deg{0.0};
+    double ephem_residual_arcmin{0.0};
 };
 
 struct DetectionResult {

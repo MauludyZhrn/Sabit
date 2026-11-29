@@ -31,6 +31,10 @@
 #include "src/astro/site.h"
 #include "src/astro/ephemeris.h"
 #include "src/astro/criteria.h"
+#include "src/astro/plate_solver.h"
+#include "src/mount/imount.h"
+#include "src/mount/ascom_mount.h"
+#include "src/mount/simulator_mount.h"
 #include "src/app/session.h"
 
 namespace sabit::app {
@@ -69,6 +73,16 @@ struct SystemStatus {
     bool is_recording{false};
     bool is_ai_active{false};
     std::string active_session_name;
+
+    // Telescope Mount telemetry snapshot
+    bool mount_connected{false};
+    bool mount_valid_coords{false};
+    bool mount_slewing{false};
+    bool mount_tracking{false};
+    bool mount_st4_only{false};
+    double mount_alt_deg{0.0};
+    double mount_az_deg{0.0};
+    std::string mount_name;
 };
 
 class AppController {
@@ -166,9 +180,35 @@ public:
     // Astronomi & Falak
     void set_observer_site(const astro::Site& site);
     [[nodiscard]] astro::Site observer_site() const;
+    void set_optics_config(const astro::OpticsConfig& optics);
+    [[nodiscard]] astro::OpticsConfig optics_config() const;
+    void set_plate_solve_reference(
+        const astro::PlateSolveResult& sol,
+        core::Clock::TimePoint solved_utc = core::Clock::now_utc()
+    );
+    void clear_plate_solve_reference();
+    [[nodiscard]] std::optional<astro::PlateSolveResult> latest_plate_solve() const;
+    void enrich_detections(const core::Frame& f, std::vector<detect::Detection>& dets) const;
+    [[nodiscard]] std::string active_bbox_coord_source() const;
     [[nodiscard]] astro::MoonPhenomena calculate_ephemeris(const core::Clock::TimePoint& tp = core::Clock::now_utc()) const;
     [[nodiscard]] astro::EphemerisTimes calculate_ephemeris_times(int year, int month, int day) const;
     [[nodiscard]] astro::EphemerisTimes calculate_ephemeris_times(const core::Clock::TimePoint& tp = core::Clock::now_utc()) const;
+
+    // Telescope Mount (ASCOM / Simulator)
+    std::vector<mount::MountId> enumerate_mounts(bool force_rescan = false);
+    core::Result<mount::MountCapabilities> connect_mount(const mount::MountId& id);
+    void disconnect_mount();
+    [[nodiscard]] bool is_mount_connected() const;
+    [[nodiscard]] mount::MountCapabilities mount_capabilities() const;
+    [[nodiscard]] mount::MountTelemetry mount_telemetry() const;
+    [[nodiscard]] std::optional<mount::MountId> last_connected_mount() const;
+    core::Result<void> slew_mount_to_alt_az(double alt_deg, double az_deg);
+    core::Result<void> slew_mount_to_moon();
+    core::Result<void> sync_mount_to_moon();
+    core::Result<void> abort_mount_slew();
+    core::Result<void> set_mount_tracking(bool enabled);
+    core::Result<void> set_mount_park(bool park);
+    static core::Result<void> open_mount_setup_dialog(const std::string& prog_id);
 
     // Event callbacks
     void set_status_message_callback(std::function<void(const std::string&)> cb) {
@@ -180,6 +220,15 @@ private:
     void processing_worker();
     void writer_worker();
     void handle_ai_detection(const core::Frame& f, const detect::DetectionResult& r);
+    void append_capture_metadata_csv(
+        const std::string& csv_path,
+        const std::string& media_filepath,
+        const core::Frame& frame,
+        const astro::Site& site,
+        const astro::OpticsConfig& optics,
+        const astro::MoonPhenomena& phen,
+        const std::optional<detect::Detection>& best_det
+    );
     void update_power_management(bool recording);
     void check_disk_space();
 
@@ -226,6 +275,9 @@ private:
     std::unique_ptr<detect::DetectionLogger> detection_logger_;
     std::mutex det_log_mutex_;
     std::atomic<bool> ai_enabled_{false};
+    mutable std::mutex overlay_mutex_;
+    std::vector<detect::Detection> latest_enriched_overlay_;
+    std::chrono::steady_clock::time_point latest_overlay_steady_{};
 
     // Recording
     std::atomic<bool> is_recording_{false};
@@ -237,9 +289,20 @@ private:
     std::unique_ptr<imaging::io::AviWriter> avi_writer_;
     std::unique_ptr<imaging::io::Mp4Writer> mp4_writer_;
     std::mutex avi_mutex_;
+    std::mutex capture_meta_mutex_;
 
-    // Astronomi
+    // Astronomi & Kalibrasi Optik
+    mutable std::mutex astro_mutex_;
     astro::Site site_{"Semarang", -6.9932, 110.4203, 25.0, 7.0, true};
+    astro::OpticsConfig optics_config_{};
+    std::optional<astro::PlateSolveResult> plate_solve_ref_;
+    core::Clock::TimePoint plate_solve_time_utc_{};
+
+    // Telescope Mount
+    mutable std::mutex mount_mutex_;
+    std::shared_ptr<mount::IMount> mount_;
+    std::optional<mount::MountId> last_connected_mount_;
+    std::vector<mount::MountId> cached_mounts_;
 
     // Status & Metrics
     std::atomic<uint64_t> frames_captured_{0};

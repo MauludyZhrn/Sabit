@@ -42,6 +42,26 @@ struct EphemerisTimes {
     core::Clock::TimePoint ijtima_utc;     // Conjunction / New Moon instant
 };
 
+struct OpticsConfig {
+    double focal_length_mm{400.0};         // Telescope/lens focal length (mm)
+    double pixel_size_um{3.75};            // Camera sensor pixel pitch (micrometers)
+    double position_angle_deg{0.0};        // Camera rotation relative to Alt-Az horizon (deg, CCW)
+
+    [[nodiscard]] double pixel_scale_arcsec(int binning = 1) const {
+        if (focal_length_mm <= 1e-6 || pixel_size_um <= 0.0) return 0.0;
+        const int b = (binning > 0) ? binning : 1;
+        return (206.264806247 * pixel_size_um * static_cast<double>(b)) / focal_length_mm;
+    }
+
+    [[nodiscard]] double fov_width_deg(int img_width, int binning = 1) const {
+        return (pixel_scale_arcsec(binning) * static_cast<double>(img_width)) / 3600.0;
+    }
+
+    [[nodiscard]] double fov_height_deg(int img_height, int binning = 1) const {
+        return (pixel_scale_arcsec(binning) * static_cast<double>(img_height)) / 3600.0;
+    }
+};
+
 class EphemerisCalculator {
 public:
     // Core high-precision calculations
@@ -59,6 +79,38 @@ public:
     static double to_julian_day(core::Clock::TimePoint tp);
     static core::Clock::TimePoint from_julian_day(double jd);
     static double atmospheric_refraction(double true_alt_deg, double pressure_mbar = 1010.0, double temp_c = 25.0);
+
+    // Equatorial -> Horizontal (Alt/Az) conversion & tangent-plane pixel projection
+    static void equatorial_to_horizontal(
+        const Site& site,
+        core::Clock::TimePoint tp,
+        double ra_deg,
+        double dec_deg,
+        double& out_alt_deg,
+        double& out_az_deg
+    );
+
+    static double angular_separation_deg(
+        double alt1_deg,
+        double az1_deg,
+        double alt2_deg,
+        double az2_deg
+    );
+
+    static void project_pixel_to_alt_az(
+        double cx_px,
+        double cy_px,
+        int img_width,
+        int img_height,
+        double center_alt_deg,
+        double center_az_deg,
+        double pixel_scale_arcsec,
+        double position_angle_deg,
+        double& out_alt_deg,
+        double& out_az_deg,
+        double* out_offset_x_arcmin = nullptr,
+        double* out_offset_y_arcmin = nullptr
+    );
 
 private:
     static void solar_coords_geocentric(double T, double& ra_rad, double& dec_rad, double& dist_au, double& ecl_lon_deg);

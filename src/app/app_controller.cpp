@@ -5,10 +5,15 @@
 #include "src/imaging/debayer.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
 
 namespace sabit::app {
 
@@ -37,6 +42,7 @@ AppController::~AppController() {
     if (writer_thread_.joinable()) writer_thread_.join();
 
     disconnect_camera();
+    disconnect_mount();
     update_power_management(false);
 }
 
@@ -73,6 +79,11 @@ void AppController::check_disk_space() {
 bool AppController::start_session(const std::string& location, const std::string& target, const std::string& observer) {
     bool ok = session_.start(captures_dir_, location, target, camera_caps_, observer);
     if (ok) {
+        auto mt = mount_telemetry();
+        if (mt.connected) {
+            auto last_m = last_connected_mount();
+            session_.set_mount_info(last_m ? last_m->driver : "ascom", mt.mount_name, mt.driver_id);
+        }
         std::lock_guard<std::mutex> lk(det_log_mutex_);
         std::string csv_path = session_.get_detections_csv_filepath();
         detection_logger_ = std::make_unique<detect::DetectionLogger>(csv_path);
@@ -623,9 +634,24 @@ detect::ModelProfile AppController::active_ai_profile() const {
 }
 
 void AppController::handle_ai_detection(const core::Frame& f, const detect::DetectionResult& r) {
-    if (r.detections.empty()) return;
+    if (r.detections.empty()) {
+        std::lock_guard<std::mutex> ov_lk(overlay_mutex_);
+        latest_enriched_overlay_.clear();
+        return;
+    }
 
-    // 1. Log to active or standalone detection CSV logger
+    // 1. Enrich detections with ephemeris and (when calibrated via PlateSolve) projected Alt/Az
+    std::vector<detect::Detection> enriched = r.detections;
+    enrich_detections(f, enriched);
+
+    {
+        std::lock_guard<std::mutex> ov_lk(overlay_mutex_);
+        latest_enriched_overlay_ = enriched;
+        latest_overlay_steady_ = std::chrono::steady_clock::now();
+    }
+
+    // 2. Log to active or standalone detection CSV logger
+    uint64_t total_logged = 0;
     {
         std::lock_guard<std::mutex> lk(det_log_mutex_);
         if (!detection_logger_) {
@@ -637,21 +663,63 @@ void AppController::handle_ai_detection(const core::Frame& f, const detect::Dete
             detection_logger_ = std::make_unique<detect::DetectionLogger>(csv_path);
         }
         if (detection_logger_) {
-            detection_logger_->log_batch(f, r.detections);
+            detection_logger_->log_batch(f, enriched);
+            total_logged = detection_logger_->logged_count();
         }
     }
 
-    // 2. Format detailed log line for each detected bounding box so user can evaluate accuracy
-    for (const auto& det : r.detections) {
-        char buf[256];
-        std::snprintf(buf, sizeof(buf),
-            "[AI Sensor] Frame #%llu | %s (conf: %.1f%%) | BBox: [x=%.1f, y=%.1f, w=%.1f, h=%.1f] | Exp=%.1fms, Gain=%.1fdB",
-            static_cast<unsigned long long>(f.seq),
-            det.label.c_str(),
-            det.confidence * 100.0f,
-            det.x, det.y, det.width, det.height,
-            f.exposure_us / 1000.0,
-            f.gain);
+    if (session_.is_active()) {
+        session_.update_counts(
+            frames_captured_.load(),
+            frames_recorded_.load(),
+            total_logged
+        );
+    }
+
+    // 3. Format detailed log line and update session telemetry summary
+    for (const auto& det : enriched) {
+        if (session_.is_active()) {
+            session_.record_detection_telemetry(det);
+        }
+
+        char buf[512];
+        if (det.has_measured_coords) {
+            std::snprintf(buf, sizeof(buf),
+                "[AI Sensor] Frame #%llu | %s [%s] (conf: %.1f%%) | BBox: [x=%.1f, y=%.1f, w=%.1f, h=%.1f] | Meas Alt=%+.4f deg, Az=%.4f deg (Resid=%.2f', Elong=%.2f deg) | Exp=%.1fms, Gain=%.1fdB",
+                static_cast<unsigned long long>(f.seq),
+                det.label.c_str(),
+                det.ai_model.empty() ? "unknown" : det.ai_model.c_str(),
+                det.confidence * 100.0f,
+                det.x, det.y, det.width, det.height,
+                det.measured_alt_deg,
+                det.measured_az_deg,
+                det.ephem_residual_arcmin,
+                det.elongation_deg,
+                f.exposure_us / 1000.0,
+                f.gain);
+        } else if (det.has_ephemeris) {
+            std::snprintf(buf, sizeof(buf),
+                "[AI Sensor] Frame #%llu | %s [%s] (conf: %.1f%%) | BBox: [x=%.1f, y=%.1f, w=%.1f, h=%.1f] | Ephem Alt=%+.4f deg, Az=%.4f deg (Elong=%.2f deg) | Exp=%.1fms, Gain=%.1fdB",
+                static_cast<unsigned long long>(f.seq),
+                det.label.c_str(),
+                det.ai_model.empty() ? "unknown" : det.ai_model.c_str(),
+                det.confidence * 100.0f,
+                det.x, det.y, det.width, det.height,
+                det.ephem_moon_alt_deg,
+                det.ephem_moon_az_deg,
+                det.elongation_deg,
+                f.exposure_us / 1000.0,
+                f.gain);
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                "[AI Sensor] Frame #%llu | %s (conf: %.1f%%) | BBox: [x=%.1f, y=%.1f, w=%.1f, h=%.1f] | Exp=%.1fms, Gain=%.1fdB",
+                static_cast<unsigned long long>(f.seq),
+                det.label.c_str(),
+                det.confidence * 100.0f,
+                det.x, det.y, det.width, det.height,
+                f.exposure_us / 1000.0,
+                f.gain);
+        }
 
         std::string log_line(buf);
         SABIT_LOG_INFO(log_line);
@@ -665,11 +733,16 @@ void AppController::enable_ai(bool enable) {
     ai_enabled_.store(enable);
     if (enable) {
         if (!session_.is_active()) {
-            start_session(site_.name, active_target_, "Sabit Observer");
+            auto site_snap = observer_site();
+            start_session(site_snap.name, active_target_, "Sabit Observer");
         }
         session_.log_event("AI Sensor activated: continuous bounding box logging active.");
         SABIT_LOG_INFO("AI Sensor activated: continuous bounding box logging active.");
     } else {
+        {
+            std::lock_guard<std::mutex> ov_lk(overlay_mutex_);
+            latest_enriched_overlay_.clear();
+        }
         session_.log_event("AI Sensor deactivated.");
         SABIT_LOG_INFO("AI Sensor deactivated.");
     }
@@ -697,7 +770,18 @@ float AppController::ai_nms_threshold() const {
 
 std::vector<detect::Detection> AppController::get_latest_overlay(int64_t max_age_ms) const {
     if (!ai_enabled_.load()) return {};
-    return detector_.get_latest_overlay(max_age_ms);
+    {
+        std::lock_guard<std::mutex> ov_lk(overlay_mutex_);
+        if (!latest_enriched_overlay_.empty()) {
+            auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - latest_overlay_steady_
+            ).count();
+            if (age_ms <= max_age_ms) {
+                return latest_enriched_overlay_;
+            }
+        }
+    }
+    return {};
 }
 
 void AppController::set_captures_dir(const std::string& dir) {
@@ -727,7 +811,7 @@ bool AppController::start_recording(const std::string& format, int count, const 
         if (session_.is_active()) {
             end_session();
         }
-        start_session(site_.name, target, "Sabit Observer");
+        start_session(observer_site().name, target, "Sabit Observer");
     }
 
     // Drain any stale queued frames before starting a new recording/snapshot
@@ -956,13 +1040,86 @@ void AppController::writer_worker() {
             else if (record_format_ == "mp4") ext = "mp4";
             std::string filepath = session_.get_frame_filepath(ext, frame.seq);
 
+            const auto site_snap = observer_site();
+            const auto optics_snap = optics_config();
+            const auto frame_tp = (frame.timestamp_utc.time_since_epoch().count() != 0)
+                ? frame.timestamp_utc
+                : core::Clock::now_utc();
+            const auto phen = astro::EphemerisCalculator::compute_phenomena(site_snap, frame_tp);
+
+            std::optional<detect::Detection> best_det;
+            auto recent_dets = get_latest_overlay(1000);
+            if (!recent_dets.empty()) {
+                auto it = std::max_element(recent_dets.begin(), recent_dets.end(),
+                    [](const detect::Detection& a, const detect::Detection& b) {
+                        return a.confidence < b.confidence;
+                    });
+                best_det = *it;
+            }
+
+            auto fmt_num = [](double val, int prec, bool show_sign = false) -> std::string {
+                char b[32];
+                if (show_sign) {
+                    std::snprintf(b, sizeof(b), "%+.*f", prec, val);
+                } else {
+                    std::snprintf(b, sizeof(b), "%.*f", prec, val);
+                }
+                return std::string(b);
+            };
+
+            const double eff_pix_scale = (best_det && best_det->pixel_scale_arcsec > 0.0)
+                ? best_det->pixel_scale_arcsec
+                : optics_snap.pixel_scale_arcsec(std::max(1, frame.binning));
+
             imaging::io::FitsMetadata meta;
             meta.object = session_.info().target;
             meta.observer = session_.info().observer;
             meta.instrument = camera_caps_.model.empty() ? session_.info().camera_model : camera_caps_.model;
-            meta.site_latitude = site_.latitude;
-            meta.site_longitude = site_.longitude;
-            meta.site_elevation_m = site_.elevation_m;
+            meta.site_latitude = site_snap.latitude;
+            meta.site_longitude = site_snap.longitude;
+            meta.site_elevation_m = site_snap.elevation_m;
+
+            // Astronomical & Optical FITS header cards (all keys <= 8 chars, values <= 18 chars)
+            meta.extra_cards["MOONALT"]  = fmt_num(phen.moon.altitude_deg, 4, true);
+            meta.extra_cards["MOONAZ"]   = fmt_num(phen.moon.azimuth_deg, 4);
+            meta.extra_cards["SUNALT"]   = fmt_num(phen.sun.altitude_deg, 4, true);
+            meta.extra_cards["SUNAZ"]    = fmt_num(phen.sun.azimuth_deg, 4);
+            meta.extra_cards["ELONGAT"]  = fmt_num(phen.elongation_deg, 3);
+            meta.extra_cards["ARCV"]     = fmt_num(phen.arcv_deg, 3);
+            meta.extra_cards["DAZ"]      = fmt_num(phen.daz_deg, 3, true);
+            meta.extra_cards["FOCALLEN"] = fmt_num(optics_snap.focal_length_mm, 1);
+            meta.extra_cards["XPIXSZ"]   = fmt_num(optics_snap.pixel_size_um, 2);
+            meta.extra_cards["PIXSCALE"] = fmt_num(eff_pix_scale, 3);
+
+            const auto mt_snap = mount_telemetry();
+            if (mt_snap.connected && mt_snap.valid_coords && !mt_snap.is_st4_or_guider_only) {
+                meta.extra_cards["MOUNT"]  = mt_snap.mount_name.substr(0, 18);
+                meta.extra_cards["TELALT"] = fmt_num(mt_snap.altitude_deg, 4, true);
+                meta.extra_cards["TELAZ"]  = fmt_num(mt_snap.azimuth_deg, 4);
+                meta.extra_cards["TELRA"]  = fmt_num(mt_snap.ra_hours, 4);
+                meta.extra_cards["TELDEC"] = fmt_num(mt_snap.dec_deg, 4, true);
+            }
+
+            if (best_det.has_value()) {
+                meta.extra_cards["AIMODEL"] = best_det->ai_model.substr(0, 18);
+                meta.extra_cards["AICONF"]  = fmt_num(static_cast<double>(best_det->confidence), 4);
+                char bbox_buf[32];
+                std::snprintf(bbox_buf, sizeof(bbox_buf), "%d,%d,%d,%d",
+                    static_cast<int>(std::lround(best_det->x)),
+                    static_cast<int>(std::lround(best_det->y)),
+                    static_cast<int>(std::lround(best_det->width)),
+                    static_cast<int>(std::lround(best_det->height)));
+                meta.extra_cards["AIBBOX"] = std::string(bbox_buf).substr(0, 18);
+                std::string fits_src = (best_det->coord_source == "Measured-PlateSolve")
+                    ? "Meas-PlateSolve"
+                    : best_det->coord_source.substr(0, 18);
+                meta.extra_cards["AICRSRC"] = fits_src;
+                if (best_det->has_measured_coords) {
+                    meta.extra_cards["AIMEASAL"] = fmt_num(best_det->measured_alt_deg, 4, true);
+                    meta.extra_cards["AIMEASAZ"] = fmt_num(best_det->measured_az_deg, 4);
+                    meta.extra_cards["AIRESID"]  = fmt_num(best_det->ephem_residual_arcmin, 2);
+                }
+            }
 
             core::Result<void> res = core::Result<void>::ok();
             if (record_format_ == "avi") {
@@ -1002,6 +1159,16 @@ void AppController::writer_worker() {
             if (res.is_ok()) {
                 ++frames_recorded_;
                 bytes_written_period += frame.byte_size();
+
+                append_capture_metadata_csv(
+                    session_.get_capture_metadata_csv_filepath(),
+                    filepath,
+                    frame,
+                    site_snap,
+                    optics_snap,
+                    phen,
+                    best_det
+                );
 
                 session_.update_counts(
                     frames_captured_.load(),
@@ -1069,27 +1236,542 @@ SystemStatus AppController::get_system_status() {
     st.is_ai_active = ai_enabled_.load();
     st.active_session_name = session_.info().folder_name;
 
+    const auto mt = mount_telemetry();
+    st.mount_connected = mt.connected;
+    st.mount_valid_coords = mt.valid_coords;
+    st.mount_slewing = mt.slewing;
+    st.mount_tracking = mt.tracking;
+    st.mount_st4_only = mt.is_st4_or_guider_only;
+    st.mount_alt_deg = mt.altitude_deg;
+    st.mount_az_deg = mt.azimuth_deg;
+    st.mount_name = mt.mount_name;
+
     return st;
 }
 
+void AppController::append_capture_metadata_csv(
+    const std::string& csv_path,
+    const std::string& media_filepath,
+    const core::Frame& frame,
+    const astro::Site& site,
+    const astro::OpticsConfig& optics,
+    const astro::MoonPhenomena& phen,
+    const std::optional<detect::Detection>& best_det) {
+
+    if (csv_path.empty()) return;
+    std::lock_guard<std::mutex> lk(capture_meta_mutex_);
+
+    std::error_code ec;
+    const std::filesystem::path p(csv_path);
+    if (p.has_parent_path()) {
+        std::filesystem::create_directories(p.parent_path(), ec);
+    }
+
+    const bool write_header = !std::filesystem::exists(p, ec) || (std::filesystem::file_size(p, ec) == 0);
+    std::ofstream out(p, std::ios::app);
+    if (!out.is_open()) return;
+
+    if (write_header) {
+        out << "timestamp_utc,frame_id,filename,format,width,height,exposure_us,gain,sensor_temp_c,"
+            << "site_lat_deg,site_lon_deg,site_elev_m,"
+            << "ephem_moon_alt_deg,ephem_moon_az_deg,ephem_sun_alt_deg,ephem_sun_az_deg,"
+            << "elongation_deg,arcv_deg,daz_deg,"
+            << "focal_length_mm,pixel_size_um,pixel_scale_arcsec,"
+            << "ai_detected,ai_model,ai_confidence,bbox_x,bbox_y,bbox_w,bbox_h,"
+            << "coord_source,bbox_measured_alt_deg,bbox_measured_az_deg,ephem_residual_arcmin\n";
+    }
+
+    const std::string ts = core::Clock::to_iso8601(
+        frame.timestamp_utc.time_since_epoch().count() != 0 ? frame.timestamp_utc : core::Clock::now_utc()
+    );
+    const std::string fname = std::filesystem::path(media_filepath).filename().string();
+    const double eff_scale = (best_det && best_det->pixel_scale_arcsec > 0.0)
+        ? best_det->pixel_scale_arcsec
+        : optics.pixel_scale_arcsec(std::max(1, frame.binning));
+
+    out << ts << ","
+        << frame.seq << ","
+        << fname << ","
+        << record_format_ << ","
+        << frame.width << ","
+        << frame.height << ","
+        << frame.exposure_us << ","
+        << std::fixed << std::setprecision(2) << frame.gain << ","
+        << std::fixed << std::setprecision(2) << frame.sensor_temp_c << ","
+        << std::fixed << std::setprecision(6) << site.latitude << ","
+        << std::fixed << std::setprecision(6) << site.longitude << ","
+        << std::fixed << std::setprecision(1) << site.elevation_m << ","
+        << std::fixed << std::setprecision(4) << phen.moon.altitude_deg << ","
+        << std::fixed << std::setprecision(4) << phen.moon.azimuth_deg << ","
+        << std::fixed << std::setprecision(4) << phen.sun.altitude_deg << ","
+        << std::fixed << std::setprecision(4) << phen.sun.azimuth_deg << ","
+        << std::fixed << std::setprecision(3) << phen.elongation_deg << ","
+        << std::fixed << std::setprecision(3) << phen.arcv_deg << ","
+        << std::fixed << std::setprecision(3) << phen.daz_deg << ","
+        << std::fixed << std::setprecision(1) << optics.focal_length_mm << ","
+        << std::fixed << std::setprecision(2) << optics.pixel_size_um << ","
+        << std::fixed << std::setprecision(3) << eff_scale << ",";
+
+    if (best_det.has_value()) {
+        out << "1,"
+            << best_det->ai_model << ","
+            << std::fixed << std::setprecision(4) << best_det->confidence << ","
+            << std::fixed << std::setprecision(2) << best_det->x << ","
+            << std::fixed << std::setprecision(2) << best_det->y << ","
+            << std::fixed << std::setprecision(2) << best_det->width << ","
+            << std::fixed << std::setprecision(2) << best_det->height << ","
+            << best_det->coord_source << ",";
+        if (best_det->has_measured_coords) {
+            out << std::fixed << std::setprecision(4) << best_det->measured_alt_deg << ","
+                << std::fixed << std::setprecision(4) << best_det->measured_az_deg << ","
+                << std::fixed << std::setprecision(2) << best_det->ephem_residual_arcmin;
+        } else {
+            out << ",,";
+        }
+    } else {
+        out << "0,,,,,,,Ephem-Sync,,,";
+    }
+    out << "\n";
+    out.flush();
+}
+
 void AppController::set_observer_site(const astro::Site& site) {
-    site_ = site;
+    {
+        std::lock_guard<std::mutex> lk(astro_mutex_);
+        site_ = site;
+    }
+    std::shared_ptr<mount::IMount> m;
+    {
+        std::lock_guard<std::mutex> mlk(mount_mutex_);
+        m = mount_;
+    }
+    if (m && m->is_connected()) {
+        m->update_observer_site(site);
+    }
 }
 
 astro::Site AppController::observer_site() const {
+    std::lock_guard<std::mutex> lk(astro_mutex_);
     return site_;
 }
 
+void AppController::set_optics_config(const astro::OpticsConfig& optics) {
+    std::lock_guard<std::mutex> lk(astro_mutex_);
+    optics_config_ = optics;
+}
+
+astro::OpticsConfig AppController::optics_config() const {
+    std::lock_guard<std::mutex> lk(astro_mutex_);
+    return optics_config_;
+}
+
+void AppController::set_plate_solve_reference(const astro::PlateSolveResult& sol, core::Clock::TimePoint solved_utc) {
+    if (!sol.solved) return;
+    {
+        std::lock_guard<std::mutex> lk(astro_mutex_);
+        plate_solve_ref_ = sol;
+        plate_solve_time_utc_ = solved_utc;
+    }
+    if (session_.is_active()) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+            "PlateSolve Astrometric Reference locked: RA=%.4f deg, Dec=%+.4f deg, Scale=%.3f\"/px, PA=%.2f deg (Matched %d stars)",
+            sol.center_ra_deg, sol.center_dec_deg, sol.pixel_scale_arcsec, sol.position_angle_deg, sol.stars_matched);
+        session_.log_event(buf);
+    }
+}
+
+void AppController::clear_plate_solve_reference() {
+    std::lock_guard<std::mutex> lk(astro_mutex_);
+    plate_solve_ref_.reset();
+    plate_solve_time_utc_ = core::Clock::TimePoint{};
+}
+
+std::optional<astro::PlateSolveResult> AppController::latest_plate_solve() const {
+    std::lock_guard<std::mutex> lk(astro_mutex_);
+    return plate_solve_ref_;
+}
+
+void AppController::enrich_detections(const core::Frame& f, std::vector<detect::Detection>& dets) const {
+    if (dets.empty()) return;
+
+    astro::Site site_snap;
+    astro::OpticsConfig optics_snap;
+    std::optional<astro::PlateSolveResult> ps_snap;
+    core::Clock::TimePoint ps_tp{};
+    {
+        std::lock_guard<std::mutex> lk(astro_mutex_);
+        site_snap = site_;
+        optics_snap = optics_config_;
+        ps_snap = plate_solve_ref_;
+        ps_tp = plate_solve_time_utc_;
+    }
+
+    const core::Clock::TimePoint frame_tp = (f.timestamp_utc.time_since_epoch().count() != 0)
+        ? f.timestamp_utc
+        : core::Clock::now_utc();
+    const auto phen = astro::EphemerisCalculator::compute_phenomena(site_snap, frame_tp);
+
+    double eff_scale = optics_snap.pixel_scale_arcsec(std::max(1, f.binning));
+    double eff_pa_deg = optics_snap.position_angle_deg;
+    bool has_pointing_ref = false;
+    double ref_center_alt = 0.0;
+    double ref_center_az = 0.0;
+    std::string ref_source = "Ephem-Sync";
+
+    if (ps_snap.has_value() && ps_snap->solved) {
+        const auto age_s = std::abs(
+            std::chrono::duration_cast<std::chrono::seconds>(frame_tp - ps_tp).count()
+        );
+        if (age_s <= 1800) { // Priority 1: PlateSolve valid up to 30 minutes
+            astro::EphemerisCalculator::equatorial_to_horizontal(
+                site_snap, frame_tp,
+                ps_snap->center_ra_deg, ps_snap->center_dec_deg,
+                ref_center_alt, ref_center_az
+            );
+            if (ps_snap->pixel_scale_arcsec > 0.01) {
+                eff_scale = ps_snap->pixel_scale_arcsec;
+            }
+            eff_pa_deg = ps_snap->position_angle_deg;
+            has_pointing_ref = true;
+            ref_source = "Measured-PlateSolve";
+        }
+    }
+
+    if (!has_pointing_ref) {
+        // Priority 2: Connected Telescope Mount with valid live Alt/Az readback (non-ST4, not slewing, fresh <= 5 s)
+        const auto mt = mount_telemetry();
+        if (mt.connected && mt.valid_coords && !mt.is_st4_or_guider_only && !mt.slewing) {
+            const auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - mt.updated_steady
+            ).count();
+            if (age_ms >= 0 && age_ms <= 5000) {
+                ref_center_alt = mt.altitude_deg;
+                ref_center_az = mt.azimuth_deg;
+                has_pointing_ref = true;
+                ref_source = "Measured-Mount";
+            }
+        }
+    }
+
+    const std::string fallback_model = detector_.active_model_id();
+
+    for (auto& det : dets) {
+        if (det.ai_model.empty()) {
+            det.ai_model = fallback_model;
+        }
+        det.has_ephemeris = true;
+        det.site_lat_deg = site_snap.latitude;
+        det.site_lon_deg = site_snap.longitude;
+        det.site_elev_m = site_snap.elevation_m;
+        det.ephem_moon_alt_deg = phen.moon.altitude_deg;
+        det.ephem_moon_az_deg = phen.moon.azimuth_deg;
+        det.ephem_sun_alt_deg = phen.sun.altitude_deg;
+        det.ephem_sun_az_deg = phen.sun.azimuth_deg;
+        det.elongation_deg = phen.elongation_deg;
+        det.arcv_deg = phen.arcv_deg;
+        det.daz_deg = phen.daz_deg;
+        det.pixel_scale_arcsec = eff_scale;
+
+        const double cx_px = static_cast<double>(det.x) + static_cast<double>(det.width) * 0.5;
+        const double cy_px = static_cast<double>(det.y) + static_cast<double>(det.height) * 0.5;
+
+        if (has_pointing_ref && f.width > 0 && f.height > 0) {
+            astro::EphemerisCalculator::project_pixel_to_alt_az(
+                cx_px, cy_px, f.width, f.height,
+                ref_center_alt, ref_center_az,
+                eff_scale, eff_pa_deg,
+                det.measured_alt_deg, det.measured_az_deg,
+                &det.offset_x_arcmin, &det.offset_y_arcmin
+            );
+            det.has_measured_coords = true;
+            det.coord_source = ref_source;
+            det.ref_center_alt_deg = ref_center_alt;
+            det.ref_center_az_deg = ref_center_az;
+            det.ephem_residual_arcmin = astro::EphemerisCalculator::angular_separation_deg(
+                det.measured_alt_deg, det.measured_az_deg,
+                phen.moon.altitude_deg, phen.moon.azimuth_deg
+            ) * 60.0;
+        } else {
+            double dummy_alt = 0.0;
+            double dummy_az = 0.0;
+            if (f.width > 0 && f.height > 0) {
+                astro::EphemerisCalculator::project_pixel_to_alt_az(
+                    cx_px, cy_px, f.width, f.height,
+                    phen.moon.altitude_deg, phen.moon.azimuth_deg,
+                    eff_scale, optics_snap.position_angle_deg,
+                    dummy_alt, dummy_az,
+                    &det.offset_x_arcmin, &det.offset_y_arcmin
+                );
+            }
+            det.has_measured_coords = false;
+            det.coord_source = "Ephem-Sync";
+            det.ref_center_alt_deg = 0.0;
+            det.ref_center_az_deg = 0.0;
+            det.measured_alt_deg = 0.0;
+            det.measured_az_deg = 0.0;
+            det.ephem_residual_arcmin = 0.0;
+        }
+    }
+}
+
 astro::MoonPhenomena AppController::calculate_ephemeris(const core::Clock::TimePoint& tp) const {
-    return astro::EphemerisCalculator::compute_phenomena(site_, tp);
+    return astro::EphemerisCalculator::compute_phenomena(observer_site(), tp);
 }
 
 astro::EphemerisTimes AppController::calculate_ephemeris_times(int year, int month, int day) const {
-    return astro::EphemerisCalculator::compute_times(site_, year, month, day);
+    return astro::EphemerisCalculator::compute_times(observer_site(), year, month, day);
 }
 
 astro::EphemerisTimes AppController::calculate_ephemeris_times(const core::Clock::TimePoint& tp) const {
-    return astro::EphemerisCalculator::compute_times(site_, tp);
+    return astro::EphemerisCalculator::compute_times(observer_site(), tp);
+}
+
+std::string AppController::active_bbox_coord_source() const {
+    {
+        std::lock_guard<std::mutex> lk(astro_mutex_);
+        if (plate_solve_ref_.has_value() && plate_solve_ref_->solved) {
+            const auto age_s = std::abs(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    core::Clock::now_utc() - plate_solve_time_utc_
+                ).count()
+            );
+            if (age_s <= 1800) {
+                return "Measured-PlateSolve";
+            }
+        }
+    }
+    const auto mt = mount_telemetry();
+    if (mt.connected && mt.valid_coords && !mt.is_st4_or_guider_only && !mt.slewing) {
+        const auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - mt.updated_steady
+        ).count();
+        if (age_ms >= 0 && age_ms <= 5000) {
+            return "Measured-Mount";
+        }
+    }
+    return "Ephem-Sync";
+}
+
+std::vector<mount::MountId> AppController::enumerate_mounts(bool force_rescan) {
+    std::lock_guard<std::mutex> lk(mount_mutex_);
+    if (!force_rescan && !cached_mounts_.empty()) {
+        return cached_mounts_;
+    }
+
+    std::vector<mount::MountId> list;
+    auto ascom_list = mount::AscomMount::enumerate_mounts();
+    list.insert(list.end(), ascom_list.begin(), ascom_list.end());
+
+    auto sim_list = mount::SimulatorMount::enumerate_mounts();
+    list.insert(list.end(), sim_list.begin(), sim_list.end());
+
+    cached_mounts_ = list;
+    return list;
+}
+
+core::Result<mount::MountCapabilities> AppController::connect_mount(const mount::MountId& id) {
+    disconnect_mount();
+
+    std::shared_ptr<mount::IMount> new_mount;
+    if (id.driver == "sim") {
+        new_mount = std::make_shared<mount::SimulatorMount>();
+    } else {
+        new_mount = std::make_shared<mount::AscomMount>();
+    }
+
+    const auto site_snap = observer_site();
+    auto res = new_mount->connect(id, site_snap);
+    if (!res.is_ok()) {
+        return res;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mount_mutex_);
+        mount_ = new_mount;
+        last_connected_mount_ = id;
+    }
+
+    const auto& caps = res.value();
+    if (session_.is_active()) {
+        session_.set_mount_info(id.driver, caps.driver_name, id.id);
+        session_.log_event("[Mount] Connected: " + caps.driver_name + " (" + id.driver + ":" + id.id + ")" +
+                           (caps.is_st4_or_guider_only ? " [ST4-ONLY WARNING]" : ""));
+    }
+    return res;
+}
+
+void AppController::disconnect_mount() {
+    std::shared_ptr<mount::IMount> old_mount;
+    {
+        std::lock_guard<std::mutex> lk(mount_mutex_);
+        old_mount = std::move(mount_);
+    }
+    if (old_mount) {
+        const auto mt = old_mount->telemetry();
+        old_mount->disconnect();
+        if (session_.is_active()) {
+            session_.log_event("[Mount] Disconnected: " + mt.mount_name);
+        }
+    }
+}
+
+bool AppController::is_mount_connected() const {
+    std::shared_ptr<mount::IMount> m;
+    {
+        std::lock_guard<std::mutex> lk(mount_mutex_);
+        m = mount_;
+    }
+    return m && m->is_connected();
+}
+
+mount::MountCapabilities AppController::mount_capabilities() const {
+    std::shared_ptr<mount::IMount> m;
+    {
+        std::lock_guard<std::mutex> lk(mount_mutex_);
+        m = mount_;
+    }
+    return m ? m->capabilities() : mount::MountCapabilities{};
+}
+
+mount::MountTelemetry AppController::mount_telemetry() const {
+    std::shared_ptr<mount::IMount> m;
+    {
+        std::lock_guard<std::mutex> lk(mount_mutex_);
+        m = mount_;
+    }
+    return m ? m->telemetry() : mount::MountTelemetry{};
+}
+
+std::optional<mount::MountId> AppController::last_connected_mount() const {
+    std::lock_guard<std::mutex> lk(mount_mutex_);
+    return last_connected_mount_;
+}
+
+core::Result<void> AppController::slew_mount_to_alt_az(double alt_deg, double az_deg) {
+    std::shared_ptr<mount::IMount> m;
+    {
+        std::lock_guard<std::mutex> lk(mount_mutex_);
+        m = mount_;
+    }
+    if (!m || !m->is_connected()) {
+        return core::Result<void>::err(core::ErrorCode::InvalidState, "Mount is not connected");
+    }
+    auto res = m->slew_to_alt_az(alt_deg, az_deg);
+    if (res.is_ok() && session_.is_active()) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "[Mount] Slew Alt/Az initiated -> Alt %+.3f deg, Az %.3f deg", alt_deg, az_deg);
+        session_.log_event(buf);
+    }
+    return res;
+}
+
+core::Result<void> AppController::slew_mount_to_moon() {
+    std::shared_ptr<mount::IMount> m;
+    {
+        std::lock_guard<std::mutex> lk(mount_mutex_);
+        m = mount_;
+    }
+    if (!m || !m->is_connected()) {
+        return core::Result<void>::err(core::ErrorCode::InvalidState, "Mount is not connected");
+    }
+    const auto caps = m->capabilities();
+    if (caps.is_st4_or_guider_only) {
+        return core::Result<void>::err(core::ErrorCode::Unsupported,
+            "ST4-only guider cannot perform GoTo; connect an ASCOM Telescope mount driver");
+    }
+    const auto phen = calculate_ephemeris(core::Clock::now_utc());
+    core::Result<void> res = core::Result<void>::err(core::ErrorCode::Unsupported, "Mount does not support GoTo slewing");
+    if (caps.can_slew || caps.can_slew_async) {
+        res = m->slew_to_equatorial(phen.moon.ra_hours, phen.moon.dec_deg);
+    } else if (caps.can_slew_alt_az || caps.can_slew_alt_az_async) {
+        res = m->slew_to_alt_az(phen.moon.altitude_deg, phen.moon.azimuth_deg);
+    }
+    if (res.is_ok()) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf),
+            "[Mount] GoTo Moon initiated -> Alt %+.3f deg, Az %.3f deg (RA %.3fh, Dec %+.3f deg)",
+            phen.moon.altitude_deg, phen.moon.azimuth_deg, phen.moon.ra_hours, phen.moon.dec_deg);
+        SABIT_LOG_INFO(buf);
+        if (session_.is_active()) session_.log_event(buf);
+    }
+    return res;
+}
+
+core::Result<void> AppController::sync_mount_to_moon() {
+    std::shared_ptr<mount::IMount> m;
+    {
+        std::lock_guard<std::mutex> lk(mount_mutex_);
+        m = mount_;
+    }
+    if (!m || !m->is_connected()) {
+        return core::Result<void>::err(core::ErrorCode::InvalidState, "Mount is not connected");
+    }
+    const auto caps = m->capabilities();
+    if (caps.is_st4_or_guider_only) {
+        return core::Result<void>::err(core::ErrorCode::Unsupported, "ST4-only guider does not support Sync");
+    }
+    const auto phen = calculate_ephemeris(core::Clock::now_utc());
+    core::Result<void> res = core::Result<void>::err(core::ErrorCode::Unsupported, "Mount does not support Sync");
+    if (caps.can_sync) {
+        res = m->sync_to_equatorial(phen.moon.ra_hours, phen.moon.dec_deg);
+    } else if (caps.can_sync_alt_az) {
+        res = m->sync_to_alt_az(phen.moon.altitude_deg, phen.moon.azimuth_deg);
+    }
+    if (res.is_ok()) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf),
+            "[Mount] Synced to Moon Ephemeris -> Alt %+.3f deg, Az %.3f deg (RA %.3fh, Dec %+.3f deg)",
+            phen.moon.altitude_deg, phen.moon.azimuth_deg, phen.moon.ra_hours, phen.moon.dec_deg);
+        SABIT_LOG_INFO(buf);
+        if (session_.is_active()) session_.log_event(buf);
+    }
+    return res;
+}
+
+core::Result<void> AppController::abort_mount_slew() {
+    std::shared_ptr<mount::IMount> m;
+    {
+        std::lock_guard<std::mutex> lk(mount_mutex_);
+        m = mount_;
+    }
+    if (!m || !m->is_connected()) {
+        return core::Result<void>::err(core::ErrorCode::InvalidState, "Mount is not connected");
+    }
+    auto res = m->abort_slew();
+    if (res.is_ok()) {
+        SABIT_LOG_WARN("[Mount] Slew ABORTED by observer");
+        if (session_.is_active()) session_.log_event("[Mount] Slew ABORTED by observer");
+    }
+    return res;
+}
+
+core::Result<void> AppController::set_mount_tracking(bool enabled) {
+    std::shared_ptr<mount::IMount> m;
+    {
+        std::lock_guard<std::mutex> lk(mount_mutex_);
+        m = mount_;
+    }
+    if (!m || !m->is_connected()) {
+        return core::Result<void>::err(core::ErrorCode::InvalidState, "Mount is not connected");
+    }
+    return m->set_tracking(enabled);
+}
+
+core::Result<void> AppController::set_mount_park(bool park) {
+    std::shared_ptr<mount::IMount> m;
+    {
+        std::lock_guard<std::mutex> lk(mount_mutex_);
+        m = mount_;
+    }
+    if (!m || !m->is_connected()) {
+        return core::Result<void>::err(core::ErrorCode::InvalidState, "Mount is not connected");
+    }
+    return m->set_park(park);
+}
+
+core::Result<void> AppController::open_mount_setup_dialog(const std::string& prog_id) {
+    return mount::AscomMount::show_driver_setup(prog_id);
 }
 
 } // namespace sabit::app

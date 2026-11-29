@@ -21,6 +21,8 @@
 #include "src/detect/onnx_detector.h"
 #include "src/detect/detection_log.h"
 #include "src/imaging/io/fits_writer.h"
+#include "src/mount/ascom_mount.h"
+#include "src/mount/simulator_mount.h"
 
 using namespace sabit;
 
@@ -351,25 +353,62 @@ void test_detection_logging_csv() {
         frame.sensor_temp_c = 18.2;
         frame.timestamp_utc = core::Clock::now_utc();
 
-        detect::Detection det1{
-            .label = "Hilal",
-            .confidence = 0.9421f,
-            .x = 850.5f,
-            .y = 520.0f,
-            .width = 120.0f,
-            .height = 85.0f,
-            .timestamp_utc_ms = 123456789
-        };
+        detect::Detection det1{};
+        det1.label = "Hilal";
+        det1.confidence = 0.9421f;
+        det1.x = 850.5f;
+        det1.y = 520.0f;
+        det1.width = 120.0f;
+        det1.height = 85.0f;
+        det1.timestamp_utc_ms = 123456789;
+        det1.ai_model = "yolov8s";
+        det1.coord_source = "Ephem-Sync";
+        det1.has_ephemeris = true;
+        det1.site_lat_deg = -6.9932;
+        det1.site_lon_deg = 110.4203;
+        det1.site_elev_m = 25.0;
+        det1.ephem_moon_alt_deg = 4.8012;
+        det1.ephem_moon_az_deg = 262.1045;
+        det1.ephem_sun_alt_deg = -2.1500;
+        det1.ephem_sun_az_deg = 265.5000;
+        det1.elongation_deg = 7.7210;
+        det1.arcv_deg = 6.9512;
+        det1.daz_deg = -3.3955;
+        det1.pixel_scale_arcsec = 1.934;
+        det1.offset_x_arcmin = 1.120;
+        det1.offset_y_arcmin = -0.450;
+        det1.has_measured_coords = false;
 
-        detect::Detection det2{
-            .label = "Hilal",
-            .confidence = 0.8875f,
-            .x = 855.0f,
-            .y = 522.0f,
-            .width = 115.0f,
-            .height = 80.0f,
-            .timestamp_utc_ms = 123456789
-        };
+        detect::Detection det2{};
+        det2.label = "Hilal";
+        det2.confidence = 0.8875f;
+        det2.x = 855.0f;
+        det2.y = 522.0f;
+        det2.width = 115.0f;
+        det2.height = 80.0f;
+        det2.timestamp_utc_ms = 123456789;
+        det2.ai_model = "yolov8s";
+        det2.coord_source = "Measured-PlateSolve";
+        det2.has_ephemeris = true;
+        det2.site_lat_deg = -6.9932;
+        det2.site_lon_deg = 110.4203;
+        det2.site_elev_m = 25.0;
+        det2.ephem_moon_alt_deg = 4.8012;
+        det2.ephem_moon_az_deg = 262.1045;
+        det2.ephem_sun_alt_deg = -2.1500;
+        det2.ephem_sun_az_deg = 265.5000;
+        det2.elongation_deg = 7.7210;
+        det2.arcv_deg = 6.9512;
+        det2.daz_deg = -3.3955;
+        det2.pixel_scale_arcsec = 1.934;
+        det2.offset_x_arcmin = 1.250;
+        det2.offset_y_arcmin = -0.400;
+        det2.has_measured_coords = true;
+        det2.ref_center_alt_deg = 4.8000;
+        det2.ref_center_az_deg = 262.1000;
+        det2.measured_alt_deg = 4.8123;
+        det2.measured_az_deg = 262.1456;
+        det2.ephem_residual_arcmin = 1.850;
 
         logger.log(frame, det1);
         logger.log(frame, det2);
@@ -384,18 +423,34 @@ void test_detection_logging_csv() {
 
     std::string header;
     std::getline(in, header);
-    TEST_CHECK(header == "timestamp_utc,frame_id,label,confidence,x,y,width,height,exposure_us,gain,sensor_temp_c", "CSV header mismatch");
+    TEST_CHECK(header == std::string(detect::DetectionLogger::csv_header()), "CSV 33-column header mismatch");
 
     std::string line1, line2;
     std::getline(in, line1);
     std::getline(in, line2);
 
+    auto count_commas = [](const std::string& s) {
+        size_t n = 0;
+        for (char c : s) if (c == ',') ++n;
+        return n;
+    };
+    TEST_CHECK(count_commas(header) == 32, "Header must have 33 Excel columns (32 commas)");
+    TEST_CHECK(count_commas(line1) == 32, "Row 1 (Ephem-Sync) must have 33 columns (32 commas)");
+    TEST_CHECK(count_commas(line2) == 32, "Row 2 (Measured-PlateSolve) must have 33 columns (32 commas)");
+
     TEST_CHECK(line1.find("1042") != std::string::npos, "Frame seq 1042 missing from row 1");
     TEST_CHECK(line1.find("\"Hilal\"") != std::string::npos, "Label Hilal missing from row 1");
     TEST_CHECK(line1.find("0.9421") != std::string::npos, "Confidence 0.9421 missing from row 1");
     TEST_CHECK(line1.find("850.50") != std::string::npos, "X coord 850.50 missing from row 1");
+    TEST_CHECK(line1.find("\"Ephem-Sync\"") != std::string::npos, "Ephem-Sync coord_source missing from row 1");
+    TEST_CHECK(line1.find("4.8012") != std::string::npos, "Ephemeris Moon Alt missing from row 1");
+    TEST_CHECK(line1.size() >= 4 && line1.substr(line1.size() - 4) == ",,,,", "Ephem-Sync row must leave measured columns blank");
 
     TEST_CHECK(line2.find("0.8875") != std::string::npos, "Confidence 0.8875 missing from row 2");
+    TEST_CHECK(line2.find("\"Measured-PlateSolve\"") != std::string::npos, "Measured-PlateSolve missing from row 2");
+    TEST_CHECK(line2.find("4.8123") != std::string::npos, "Measured Alt 4.8123 missing from row 2");
+    TEST_CHECK(line2.find("262.1456") != std::string::npos, "Measured Az 262.1456 missing from row 2");
+    TEST_CHECK(line2.find("1.850") != std::string::npos, "Ephemeris residual 1.850 missing from row 2");
 
     in.close();
     std::filesystem::remove(csv_path);
@@ -625,6 +680,65 @@ void test_hilal_v2_dual_model_validation() {
     std::cout << "  PASS: HILAL-DETECT V2 Dual-Model (YOLOv8s + YOLOv8n) integration validated." << std::endl;
 }
 
+void test_ascom_and_simulator_mount_with_st4_guard() {
+    std::cout << "[Test 8] ASCOM Telescope Mount Registry, SimulatorMount GoTo/Sync & ST4-Only Guard..." << std::endl;
+
+    // 1. Safe ASCOM Telescope Drivers Registry Enumeration
+    auto ascom_mounts = mount::AscomMount::enumerate_mounts();
+    std::cout << "  ASCOM telescope mount drivers found: " << ascom_mounts.size() << std::endl;
+    for (const auto& m : ascom_mounts) {
+        std::cout << "    - " << m.name << " (ProgID: " << m.id << ")" << std::endl;
+    }
+
+    auto sim_list = mount::SimulatorMount::enumerate_mounts();
+    TEST_CHECK(!sim_list.empty(), "SimulatorMount must expose at least 1 virtual mount");
+
+    // 2. SimulatorMount lifecycle, GoTo Alt/Az, Sync, Tracking, Park
+    astro::Site site = astro::Site::create("Semarang", -6.9932, 110.4203, 25.0, 7.0, true).value();
+    mount::SimulatorMount sim_mount;
+    auto conn_res = sim_mount.connect(sim_list[0], site);
+    TEST_CHECK(conn_res.is_ok(), "SimulatorMount connect must succeed");
+    TEST_CHECK(sim_mount.is_connected(), "SimulatorMount must report connected");
+    TEST_CHECK(conn_res.value().can_provide_pointing(), "SimulatorMount must provide pointing");
+    TEST_CHECK(!conn_res.value().is_st4_or_guider_only, "SimulatorMount must not be ST4-only");
+
+    auto t0 = sim_mount.telemetry();
+    TEST_CHECK(t0.connected && t0.valid_coords, "Initial simulator telemetry must have valid coordinates");
+
+    auto slew_res = sim_mount.slew_to_alt_az(12.5, 260.0);
+    TEST_CHECK(slew_res.is_ok(), "SimulatorMount slew_to_alt_az must succeed");
+    for (int i = 0; i < 60; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (!sim_mount.telemetry().slewing) break;
+    }
+    auto t1 = sim_mount.telemetry();
+    TEST_CHECK(!t1.slewing, "SimulatorMount slew must complete");
+    TEST_CHECK(std::abs(t1.altitude_deg - 12.5) < 0.05 && std::abs(t1.azimuth_deg - 260.0) < 0.05,
+               "SimulatorMount must reach target Alt 12.5, Az 260.0");
+
+    TEST_CHECK(sim_mount.sync_to_alt_az(10.0, 255.0).is_ok(), "Sync Alt/Az must succeed");
+    auto t2 = sim_mount.telemetry();
+    TEST_CHECK(std::abs(t2.altitude_deg - 10.0) < 1e-6 && std::abs(t2.azimuth_deg - 255.0) < 1e-6,
+               "Synced coordinates must update immediately");
+
+    TEST_CHECK(sim_mount.set_tracking(false).is_ok() && !sim_mount.telemetry().tracking, "Tracking off check");
+    TEST_CHECK(sim_mount.set_park(true).is_ok() && sim_mount.telemetry().at_park, "Park state check");
+    sim_mount.disconnect();
+    TEST_CHECK(!sim_mount.is_connected(), "SimulatorMount disconnect check");
+
+    // 3. ST4-Only Guard verification (must refuse GoTo and refuse to expose fake pointing)
+    mount::MountId st4_id{.driver = "sim", .id = "st4_only_test", .name = "ST4 Guider Only"};
+    auto st4_res = sim_mount.connect(st4_id, site);
+    TEST_CHECK(st4_res.is_ok(), "ST4-only test connection should open for guard inspection");
+    TEST_CHECK(st4_res.value().is_st4_or_guider_only, "ST4 guard must flag is_st4_or_guider_only");
+    TEST_CHECK(!st4_res.value().can_provide_pointing(), "ST4-only mount must not claim pointing capability");
+    TEST_CHECK(!sim_mount.telemetry().valid_coords, "ST4-only telemetry must set valid_coords = false");
+    TEST_CHECK(!sim_mount.slew_to_alt_az(10.0, 250.0).is_ok(), "ST4-only mount must reject GoTo slew");
+    sim_mount.disconnect();
+
+    std::cout << "  PASS: ASCOM registry scan, SimulatorMount GoTo/Sync & ST4-Only guard verified." << std::endl;
+}
+
 int main() {
     std::cout << "=== Sabit Batch 3 Integration Tests (Hardware & AI) ===" << std::endl;
 
@@ -636,8 +750,9 @@ int main() {
         test_tc055_raw_recording_purity();
         test_detection_logging_csv();
         test_hilal_v2_dual_model_validation();
+        test_ascom_and_simulator_mount_with_st4_guard();
 
-        std::cout << "\n>>> ALL BATCH 3 INTEGRATION TESTS PASSED (7/7) <<<" << std::endl;
+        std::cout << "\n>>> ALL BATCH 3 INTEGRATION TESTS PASSED (8/8) <<<" << std::endl;
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << std::endl;

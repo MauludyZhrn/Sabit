@@ -638,6 +638,102 @@ static void test_debayer_bilinear_and_pattern_shift() {
     TEST_ASSERT(r_out == 50000, "Interpolated R sample check");
 }
 
+// 17. Stage 1: OpticsConfig, Equatorial->AltAz, Pixel->AltAz Projection & FITS Extra Cards Round-Trip
+void test_optics_and_bbox_alt_az_projection() {
+    // 1. OpticsConfig pixel scale & FOV
+    OpticsConfig optics;
+    optics.focal_length_mm = 400.0;
+    optics.pixel_size_um = 3.75;
+    optics.position_angle_deg = 0.0;
+    const double scale1 = optics.pixel_scale_arcsec(1);
+    const double scale2 = optics.pixel_scale_arcsec(2);
+    TEST_ASSERT(std::abs(scale1 - (206.264806 * 3.75 / 400.0)) < 1e-4, "1x1 pixel scale formula check");
+    TEST_ASSERT(std::abs(scale2 - 2.0 * scale1) < 1e-4, "2x2 binning doubles pixel scale");
+    TEST_ASSERT(optics.fov_width_deg(1280, 1) > 0.65 && optics.fov_width_deg(1280, 1) < 0.72, "FOV width check");
+
+    // 2. Equatorial -> Horizontal consistency against compute_phenomena
+    auto site = Site::create("Semarang", -6.9932, 110.4203, 25.0, 7.0, true).value();
+    auto tp = Clock::now_utc();
+    auto phen = EphemerisCalculator::compute_phenomena(site, tp);
+    double conv_alt = 0.0, conv_az = 0.0;
+    EphemerisCalculator::equatorial_to_horizontal(site, tp, phen.moon.ra_hours * 15.0, phen.moon.dec_deg, conv_alt, conv_az);
+    TEST_ASSERT(std::abs(conv_alt - phen.moon.altitude_deg) < 0.02, "Equatorial->Horizontal Alt matches Moon ephemeris");
+    double az_diff = std::abs(conv_az - phen.moon.azimuth_deg);
+    if (az_diff > 180.0) az_diff = 360.0 - az_diff;
+    TEST_ASSERT(az_diff < 0.02, "Equatorial->Horizontal Az matches Moon ephemeris");
+
+    // Pole safety check (dec = +90 must not produce NaN)
+    double pole_alt = 0.0, pole_az = 0.0;
+    EphemerisCalculator::equatorial_to_horizontal(site, tp, 0.0, 90.0, pole_alt, pole_az);
+    TEST_ASSERT(std::isfinite(pole_alt) && std::isfinite(pole_az), "Pole equatorial_to_horizontal must be finite");
+
+    // 3. Angular separation Haversine checks
+    TEST_ASSERT(EphemerisCalculator::angular_separation_deg(10.0, 260.0, 10.0, 260.0) < 1e-9, "Zero angular separation");
+    TEST_ASSERT(std::abs(EphemerisCalculator::angular_separation_deg(10.0, 260.0, 11.0, 260.0) - 1.0) < 1e-6, "1 deg Alt separation");
+    TEST_ASSERT(std::abs(EphemerisCalculator::angular_separation_deg(0.0, 359.5, 0.0, 0.5) - 1.0) < 1e-6, "Azimuth wraparound separation");
+    TEST_ASSERT(std::abs(EphemerisCalculator::angular_separation_deg(60.0, 0.0, 60.0, 1.0) - 0.5) < 1e-3, "Cos(Alt) Azimuth separation scaling");
+
+    // 4. Pixel -> Alt/Az tangent-plane projection
+    double out_alt = 0.0, out_az = 0.0, off_x = 0.0, off_y = 0.0;
+    // Center pixel -> exact center Alt/Az
+    EphemerisCalculator::project_pixel_to_alt_az(640.0, 360.0, 1280, 720, 5.0, 265.0, 60.0, 0.0, out_alt, out_az, &off_x, &off_y);
+    TEST_ASSERT(std::abs(out_alt - 5.0) < 1e-9 && std::abs(out_az - 265.0) < 1e-9, "Center pixel projects to center Alt/Az");
+    TEST_ASSERT(std::abs(off_x) < 1e-9 && std::abs(off_y) < 1e-9, "Center pixel angular offsets are 0");
+
+    // 60 px above center at 60"/px (1'/px) -> +1.0 deg Altitude
+    EphemerisCalculator::project_pixel_to_alt_az(640.0, 300.0, 1280, 720, 5.0, 265.0, 60.0, 0.0, out_alt, out_az, &off_x, &off_y);
+    TEST_ASSERT(std::abs(out_alt - 6.0) < 1e-6 && std::abs(out_az - 265.0) < 1e-6, "Upward pixel offset increases Altitude by +1 deg");
+    TEST_ASSERT(std::abs(off_y - 60.0) < 1e-6, "Upward offset_y_arcmin == +60");
+
+    // 60 px right of center at 60"/px at horizon (alt=0) -> +1.0 deg Azimuth
+    EphemerisCalculator::project_pixel_to_alt_az(700.0, 360.0, 1280, 720, 0.0, 265.0, 60.0, 0.0, out_alt, out_az, &off_x, &off_y);
+    TEST_ASSERT(std::abs(out_alt - 0.0) < 1e-6 && std::abs(out_az - 266.0) < 1e-6, "Rightward pixel offset increases Azimuth by +1 deg");
+
+    // 90 deg camera PA rotates rightward pixel into +1.0 deg Altitude
+    EphemerisCalculator::project_pixel_to_alt_az(700.0, 360.0, 1280, 720, 5.0, 265.0, 60.0, 90.0, out_alt, out_az, &off_x, &off_y);
+    TEST_ASSERT(std::abs(out_alt - 6.0) < 1e-6 && std::abs(out_az - 265.0) < 1e-6, "PA=90 rotates +X sensor axis into +Alt");
+
+    // 5. FITS extra_cards lossless round-trip + raw pixel purity
+    Frame raw = Frame::create_allocated(32, 24, 1, 16);
+    for (size_t i = 0; i < raw.pixel_count(); ++i) {
+        raw.pixels[i] = static_cast<uint16_t>((i * 257) & 0xFFFF);
+    }
+    FitsMetadata meta;
+    meta.object = "Hilal";
+    meta.extra_cards["MOONALT"]  = "+4.8123";
+    meta.extra_cards["MOONAZ"]   = "262.1450";
+    meta.extra_cards["AIMODEL"]  = "yolov8s";
+    meta.extra_cards["AICRSRC"]  = "Meas-PlateSolve";
+    meta.extra_cards["AIMEASAL"] = "+4.8150";
+    meta.extra_cards["AIMEASAZ"] = "262.1490";
+    meta.extra_cards["AIRESID"]  = "0.29";
+
+    const std::string fits_path = "test_stage1_extra_cards.fits";
+    auto wres = FitsWriter::write_fits_16bit(fits_path, raw, meta);
+    TEST_ASSERT(wres.is_ok(), "FITS write with extra_cards should succeed");
+
+    FitsMetadata read_meta;
+    auto rres = FitsWriter::read_fits_16bit(fits_path, &read_meta);
+    TEST_ASSERT(rres.is_ok(), "FITS read back should succeed");
+    bool pixels_identical = (rres.value().pixel_count() == raw.pixel_count());
+    if (pixels_identical) {
+        for (size_t i = 0; i < raw.pixel_count(); ++i) {
+            if (rres.value().pixels[i] != raw.pixels[i]) {
+                pixels_identical = false;
+                break;
+            }
+        }
+    }
+    TEST_ASSERT(pixels_identical, "TC-055: FITS extra_cards must preserve exact 16-bit raw pixels");
+    TEST_ASSERT(read_meta.extra_cards["MOONALT"] == "+4.8123", "MOONALT extra_card round-trip");
+    TEST_ASSERT(read_meta.extra_cards["MOONAZ"] == "262.1450", "MOONAZ extra_card round-trip");
+    TEST_ASSERT(read_meta.extra_cards["AIMODEL"] == "yolov8s", "AIMODEL extra_card round-trip");
+    TEST_ASSERT(read_meta.extra_cards["AICRSRC"] == "Meas-PlateSolve", "AICRSRC extra_card round-trip");
+    TEST_ASSERT(read_meta.extra_cards["AIMEASAL"] == "+4.8150", "AIMEASAL extra_card round-trip");
+    TEST_ASSERT(read_meta.extra_cards["AIRESID"] == "0.29", "AIRESID extra_card round-trip");
+    std::filesystem::remove(fits_path);
+}
+
 int main() {
     std::cout << "========================================================\n";
     std::cout << " Sabit Batch 2: Imaging & Astro Unit Test Suite\n";
@@ -659,6 +755,7 @@ int main() {
     RUN_TEST(test_mp4_video_writer);
     RUN_TEST(test_astrometric_plate_solver);
     RUN_TEST(test_debayer_bilinear_and_pattern_shift);
+    RUN_TEST(test_optics_and_bbox_alt_az_projection);
 
     std::cout << "========================================================\n";
     std::cout << " Summary: " << g_tests_passed << " passed, " << g_tests_failed << " failed.\n";

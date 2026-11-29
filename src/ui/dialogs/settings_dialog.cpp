@@ -21,11 +21,12 @@ SettingsDialog::SettingsDialog(
     bool align_enabled,
     const QString& current_capture_dir,
     const QString& current_ai_model,
+    const astro::OpticsConfig& current_optics,
     QWidget* parent)
     : QDialog(parent) {
     const bool is_id = (Translator::instance().language() == Language::Indonesian);
     setWindowTitle(is_id ? "Pengaturan Sabit" : "Sabit Settings");
-    setMinimumSize(680, 440);
+    setMinimumSize(680, 520);
 
     auto* main_layout = new QVBoxLayout(this);
     main_layout->setContentsMargins(14, 14, 14, 14);
@@ -306,6 +307,57 @@ SettingsDialog::SettingsDialog(
     fov_spin_->setValue(2.00);
     fov_spin_->setFixedWidth(160);
 
+    focal_length_spin_ = new QDoubleSpinBox(hw_tab);
+    focal_length_spin_->setObjectName("SettingsFocalLengthSpin");
+    focal_length_spin_->setLocale(QLocale::c());
+    focal_length_spin_->setRange(20.0, 10000.0);
+    focal_length_spin_->setSingleStep(50.0);
+    focal_length_spin_->setDecimals(1);
+    focal_length_spin_->setSuffix(" mm");
+    focal_length_spin_->setValue(current_optics.focal_length_mm > 1.0 ? current_optics.focal_length_mm : 400.0);
+    focal_length_spin_->setFixedWidth(160);
+
+    pixel_size_spin_ = new QDoubleSpinBox(hw_tab);
+    pixel_size_spin_->setObjectName("SettingsPixelSizeSpin");
+    pixel_size_spin_->setLocale(QLocale::c());
+    pixel_size_spin_->setRange(0.50, 30.00);
+    pixel_size_spin_->setSingleStep(0.05);
+    pixel_size_spin_->setDecimals(2);
+    pixel_size_spin_->setSuffix(" um");
+    pixel_size_spin_->setValue(current_optics.pixel_size_um > 0.1 ? current_optics.pixel_size_um : 3.75);
+    pixel_size_spin_->setFixedWidth(160);
+
+    camera_pa_spin_ = new QDoubleSpinBox(hw_tab);
+    camera_pa_spin_->setObjectName("SettingsCameraPaSpin");
+    camera_pa_spin_->setLocale(QLocale::c());
+    camera_pa_spin_->setRange(-180.0, 180.0);
+    camera_pa_spin_->setSingleStep(1.0);
+    camera_pa_spin_->setDecimals(1);
+    camera_pa_spin_->setSuffix(" deg");
+    camera_pa_spin_->setValue(current_optics.position_angle_deg);
+    camera_pa_spin_->setFixedWidth(160);
+
+    pixel_scale_lbl_ = new QLabel(hw_tab);
+    pixel_scale_lbl_->setObjectName("FieldLabel");
+    auto update_pixel_scale_label = [this, is_id]() {
+        if (!pixel_scale_lbl_ || !focal_length_spin_ || !pixel_size_spin_) return;
+        astro::OpticsConfig tmp{};
+        tmp.focal_length_mm = focal_length_spin_->value();
+        tmp.pixel_size_um = pixel_size_spin_->value();
+        const double sc = tmp.pixel_scale_arcsec(1);
+        pixel_scale_lbl_->setText(
+            QString(is_id ? "Skala Piksel Optik (1x1): %1 arcsec/px (untuk proyeksi Alt/Az & Plate Solve)"
+                          : "Optical Pixel Scale (1x1): %1 arcsec/px (for Alt/Az projection & Plate Solve)")
+                .arg(sc, 0, 'f', 3));
+    };
+    update_pixel_scale_label();
+    connect(focal_length_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [update_pixel_scale_label](double) {
+        update_pixel_scale_label();
+    });
+    connect(pixel_size_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [update_pixel_scale_label](double) {
+        update_pixel_scale_label();
+    });
+
     ai_model_combo_ = new QComboBox(hw_tab);
     ai_model_combo_->setObjectName("SettingsAiModelCombo");
     ai_model_combo_->setFixedWidth(280);
@@ -353,9 +405,13 @@ SettingsDialog::SettingsDialog(
 
     hw_form->addRow(is_id ? "Metode Penyelarasan Gerak:" : "Motion Alignment Engine:", align_mode_combo_);
     hw_form->addRow(is_id ? "Estimasi Medan Pandang (FOV Plate Solve):" : "Plate Solver FOV Estimate:", fov_spin_);
+    hw_form->addRow(is_id ? "Panjang Fokus Teleskop:" : "Telescope Focal Length:", focal_length_spin_);
+    hw_form->addRow(is_id ? "Ukuran Piksel Sensor Kamera:" : "Camera Sensor Pixel Pitch:", pixel_size_spin_);
+    hw_form->addRow(is_id ? "Rotasi Kamera (Position Angle):" : "Camera Rotation (Position Angle):", camera_pa_spin_);
     hw_form->addRow(is_id ? "Model Deteksi AI Hilal:" : "AI Hilal Detection Model:", ai_model_combo_);
     hw_form->addRow(is_id ? "Ambang Kepercayaan Deteksi AI:" : "AI Detection Confidence Threshold:", ai_conf_spin_);
     hw_layout->addLayout(hw_form);
+    hw_layout->addWidget(pixel_scale_lbl_);
     hw_layout->addWidget(ai_model_info_lbl_);
 
     auto_align_check_ = new QCheckBox(
@@ -543,6 +599,9 @@ void SettingsDialog::on_reset_defaults() {
     pressure_spin_->setValue(1010.0);
     temp_spin_->setValue(28.0);
     fov_spin_->setValue(2.00);
+    if (focal_length_spin_) focal_length_spin_->setValue(400.0);
+    if (pixel_size_spin_) pixel_size_spin_->setValue(3.75);
+    if (camera_pa_spin_) camera_pa_spin_->setValue(0.0);
     if (ai_model_combo_) ai_model_combo_->setCurrentIndex(0);
     ai_conf_spin_->setValue(0.30);
     auto_align_check_->setChecked(true);
@@ -573,6 +632,10 @@ void SettingsDialog::on_export_settings() {
     obj["camera_gain"] = default_gain_spin_->value();
     obj["ai_model"] = selected_ai_model();
     obj["ai_confidence"] = ai_conf_spin_->value();
+    auto opt_cfg = selected_optics_config();
+    obj["optics_focal_length_mm"] = opt_cfg.focal_length_mm;
+    obj["optics_pixel_size_um"] = opt_cfg.pixel_size_um;
+    obj["optics_camera_pa_deg"] = opt_cfg.position_angle_deg;
     obj["phase_correlation_align"] = auto_align_check_->isChecked();
     obj["default_format"] = default_fmt_combo_->currentText();
     obj["capture_dir"] = capture_dir_edit_->text();
@@ -616,6 +679,15 @@ void SettingsDialog::on_import_settings() {
         if (m_idx >= 0) ai_model_combo_->setCurrentIndex(m_idx);
     }
     if (obj.contains("ai_confidence")) ai_conf_spin_->setValue(obj["ai_confidence"].toDouble(0.30));
+    if (obj.contains("optics_focal_length_mm") && focal_length_spin_) {
+        focal_length_spin_->setValue(obj["optics_focal_length_mm"].toDouble(400.0));
+    }
+    if (obj.contains("optics_pixel_size_um") && pixel_size_spin_) {
+        pixel_size_spin_->setValue(obj["optics_pixel_size_um"].toDouble(3.75));
+    }
+    if (obj.contains("optics_camera_pa_deg") && camera_pa_spin_) {
+        camera_pa_spin_->setValue(obj["optics_camera_pa_deg"].toDouble(0.0));
+    }
     if (obj.contains("phase_correlation_align")) auto_align_check_->setChecked(obj["phase_correlation_align"].toBool(true));
     if (obj.contains("capture_dir")) capture_dir_edit_->setText(obj["capture_dir"].toString("Captures"));
     if (obj.contains("log_dir")) log_dir_edit_->setText(obj["log_dir"].toString("logs"));
@@ -648,6 +720,14 @@ astro::Site SettingsDialog::selected_site() const {
         return res.value();
     }
     return astro::Site{"Semarang", -6.9932, 110.4203, 50.0, 7.0, true};
+}
+
+astro::OpticsConfig SettingsDialog::selected_optics_config() const {
+    astro::OpticsConfig cfg{};
+    if (focal_length_spin_) cfg.focal_length_mm = focal_length_spin_->value();
+    if (pixel_size_spin_) cfg.pixel_size_um = pixel_size_spin_->value();
+    if (camera_pa_spin_) cfg.position_angle_deg = camera_pa_spin_->value();
+    return cfg;
 }
 
 QString SettingsDialog::selected_ai_model() const {

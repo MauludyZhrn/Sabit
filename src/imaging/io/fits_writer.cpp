@@ -282,6 +282,9 @@ core::Result<core::Frame> FitsWriter::read_fits_16bit(const std::string& file_pa
                 else if (key == "SITELAT") meta.site_latitude = std::stod(val_part);
                 else if (key == "SITELONG") meta.site_longitude = std::stod(val_part);
                 else if (key == "SITEELEV") meta.site_elevation_m = std::stod(val_part);
+                else if (key != "SIMPLE" && key != "BSCALE" && key != "YBINNING" && key != "SWCREATE") {
+                    meta.extra_cards[key] = val_part;
+                }
             }
         }
     }

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(Sabit
-    VERSION 1.1.1
+    VERSION 1.2.0
     DESCRIPTION "High-performance native Hilal live-view, processing, and detection application"
     LANGUAGES C CXX
 )
@@ -54,6 +54,10 @@ endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/astro/CMakeLists.txt")
     add_subdirectory(src/astro)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/mount/CMakeLists.txt")
+    add_subdirectory(src/mount)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/CMakeLists.txt")

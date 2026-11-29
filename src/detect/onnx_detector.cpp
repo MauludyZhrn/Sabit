@@ -980,6 +980,7 @@ std::vector<Detection> OnnxDetector::restoreBoundingBoxes(
     std::vector<Detection> detections;
     detections.reserve(kept.size());
     const float inv_scale = (meta.scale > 1e-6f) ? (1.0f / meta.scale) : 1.0f;
+    const std::string model_id = active_model_id();
 
     for (const auto& c : kept) {
         float unpad_x0 = (c.x0 - meta.dw) * inv_scale;
@@ -1000,6 +1001,7 @@ std::vector<Detection> OnnxDetector::restoreBoundingBoxes(
         det.width = std::max(0.0f, clamped_x1 - clamped_x0);
         det.height = std::max(0.0f, clamped_y1 - clamped_y0);
         det.timestamp_utc_ms = timestamp_utc_ms;
+        det.ai_model = model_id;
         detections.push_back(det);
     }
 

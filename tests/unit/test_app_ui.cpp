@@ -25,8 +25,10 @@
 #include "src/ui/dialogs/report_issue_dialog.h"
 #include "src/ui/dialogs/export_dialog.h"
 #include "src/ui/dialogs/settings_dialog.h"
+#include "src/ui/dialogs/session_summary_dialog.h"
 #include "src/ui/dialogs/update_dialog.h"
 #include "src/ui/panels/live_log_panel.h"
+#include "src/imaging/io/fits_writer.h"
 
 using namespace sabit;
 
@@ -217,6 +219,9 @@ void test_ui_offscreen_lifecycle(int argc, char** argv) {
     TEST_CHECK(controller.active_ai_profile().id == "yolov8s", "Controller default active profile must be yolov8s");
 
     TEST_CHECK(win.histogram_section() != nullptr && win.log_section() != nullptr, "Histogram and System Log sections must exist");
+    TEST_CHECK(win.mount_section() != nullptr && win.mount_panel() != nullptr, "Mount section and MountPanel must exist");
+    TEST_CHECK(win.mount_panel()->mount_combo() != nullptr && win.mount_panel()->mount_combo()->count() >= 1,
+               "MountPanel must populate at least the virtual simulator mount");
     auto* sidebar_layout = qobject_cast<QVBoxLayout*>(win.histogram_section()->parentWidget()->layout());
     TEST_CHECK(sidebar_layout != nullptr, "Sidebar container must use QVBoxLayout");
     int idx_hist = sidebar_layout->indexOf(win.histogram_section());
@@ -229,8 +234,19 @@ void test_ui_offscreen_lifecycle(int argc, char** argv) {
         true,
         QString::fromStdString(controller.captures_dir()),
         QString::fromStdString(controller.active_ai_profile().id),
+        controller.optics_config(),
         &win);
     TEST_CHECK(settings_dlg.ai_model_combo() != nullptr, "SettingsDialog ai_model_combo must exist");
+    TEST_CHECK(settings_dlg.focal_length_spin() != nullptr && settings_dlg.pixel_size_spin() != nullptr && settings_dlg.camera_pa_spin() != nullptr,
+               "SettingsDialog optics spinboxes must exist");
+    TEST_CHECK(std::abs(settings_dlg.selected_optics_config().focal_length_mm - 400.0) < 0.1, "Default focal length must be 400 mm");
+    TEST_CHECK(std::abs(settings_dlg.selected_optics_config().pixel_size_um - 3.75) < 0.01, "Default pixel pitch must be 3.75 um");
+    settings_dlg.focal_length_spin()->setValue(600.0);
+    settings_dlg.pixel_size_spin()->setValue(2.90);
+    settings_dlg.camera_pa_spin()->setValue(12.5);
+    TEST_CHECK(std::abs(settings_dlg.selected_optics_config().focal_length_mm - 600.0) < 0.1, "Updated focal length readback");
+    TEST_CHECK(std::abs(settings_dlg.selected_optics_config().pixel_size_um - 2.90) < 0.01, "Updated pixel pitch readback");
+    TEST_CHECK(std::abs(settings_dlg.selected_optics_config().position_angle_deg - 12.5) < 0.1, "Updated camera PA readback");
     TEST_CHECK(settings_dlg.ai_model_combo()->count() >= 2, "SettingsDialog ai_model_combo must offer YOLOv8s and YOLOv8n");
     TEST_CHECK(settings_dlg.selected_ai_model() == "yolov8s", "SettingsDialog default AI model must be yolov8s");
     TEST_CHECK(std::abs(settings_dlg.selected_ai_conf() - 0.30) < 0.01, "SettingsDialog default AI conf must be 0.30");
@@ -399,19 +415,225 @@ void test_ui_offscreen_lifecycle(int argc, char** argv) {
                "Formatted release notes must contain rendered Markdown HTML tags");
 
     m_info.update_available = false;
-    m_info.latest_version = "1.1.1";
+    m_info.latest_version = "1.2.0";
     ui::UpdateDialog dlg_uptodate(m_info);
     TEST_CHECK(!dlg_uptodate.windowTitle().isEmpty(), "UpdateDialog (up to date) title check");
 
     ui::LiveLogPanel log_panel;
     TEST_CHECK(log_panel.log_view() != nullptr, "LiveLogPanel log view must exist");
     TEST_CHECK(log_panel.log_view()->objectName() == "TerminalLogView", "LiveLogPanel must use TerminalLogView objectName");
-    log_panel.append_log_line("[12:00:00] [INFO ] [System] Version=v1.1.1 FPS=30.0");
+    log_panel.append_log_line("[12:00:00] [INFO ] [System] Version=v1.2.0 FPS=30.0");
     log_panel.append_log_line("[12:00:01] [WARN ] [UVC] Frame drop detected Count=1");
     log_panel.append_log_line("[12:00:02] [ERROR] [AI] Test error telemetry Code=500");
-    TEST_CHECK(log_panel.log_view()->toPlainText().contains("Version=v1.1.1"), "LiveLogPanel append check");
+    TEST_CHECK(log_panel.log_view()->toPlainText().contains("Version=v1.2.0"), "LiveLogPanel append check");
 
     std::cout << "  PASS: Check for Updates, Release Notes HTML & Terminal LiveLogPanel verified." << std::endl;
+
+    // Test 10: Stage 1 Astrometric BBox Enrichment, FITS Extra Cards, capture_metadata.csv Sidecar & PDF Telemetry
+    std::cout << "[Test 10] Stage 1 Astrometric Telemetry, FITS Extra Cards & Capture Metadata CSV..." << std::endl;
+    astro::OpticsConfig test_optics{};
+    test_optics.focal_length_mm = 500.0;
+    test_optics.pixel_size_um = 2.90;
+    test_optics.position_angle_deg = 0.0;
+    controller.set_optics_config(test_optics);
+    TEST_CHECK(std::abs(controller.optics_config().focal_length_mm - 500.0) < 0.01, "Controller optics focal length check");
+
+    auto now_tp = core::Clock::now_utc();
+    core::Frame det_frame = core::Frame::create_allocated(1280, 720, 1, 16);
+    det_frame.seq = 77;
+    det_frame.timestamp_utc = now_tp;
+    det_frame.exposure_us = 25000;
+    det_frame.gain = 100.0;
+
+    // Case A: Without PlateSolve -> honest Ephem-Sync mode
+    controller.clear_plate_solve_reference();
+    std::vector<detect::Detection> batch_ephem(1);
+    batch_ephem[0].label = "Hilal";
+    batch_ephem[0].confidence = 0.84f;
+    batch_ephem[0].x = 620.0f;
+    batch_ephem[0].y = 340.0f;
+    batch_ephem[0].width = 40.0f;
+    batch_ephem[0].height = 40.0f;
+    controller.enrich_detections(det_frame, batch_ephem);
+    TEST_CHECK(batch_ephem[0].has_ephemeris, "Ephem-Sync detection must populate ephemeris");
+    TEST_CHECK(!batch_ephem[0].has_measured_coords, "Without PlateSolve, has_measured_coords must stay false");
+    TEST_CHECK(batch_ephem[0].coord_source == "Ephem-Sync", "Coord source must be Ephem-Sync");
+    TEST_CHECK(batch_ephem[0].pixel_scale_arcsec > 1.0 && batch_ephem[0].pixel_scale_arcsec < 1.5, "Pixel scale matches 500mm/2.9um");
+
+    // Case B: With real PlateSolve locked near the Moon -> Measured-PlateSolve mode
+    auto phen_now = controller.calculate_ephemeris(now_tp);
+    astro::PlateSolveResult mock_real_sol{};
+    mock_real_sol.solved = true;
+    mock_real_sol.center_ra_deg = phen_now.moon.ra_hours * 15.0;
+    mock_real_sol.center_dec_deg = phen_now.moon.dec_deg;
+    mock_real_sol.pixel_scale_arcsec = test_optics.pixel_scale_arcsec(1);
+    mock_real_sol.position_angle_deg = 0.0;
+    mock_real_sol.stars_detected = 12;
+    mock_real_sol.stars_matched = 8;
+    controller.set_plate_solve_reference(mock_real_sol, now_tp);
+
+    std::vector<detect::Detection> batch_meas = batch_ephem;
+    // Center of box is (640, 360) == exact optical center
+    controller.enrich_detections(det_frame, batch_meas);
+    TEST_CHECK(batch_meas[0].has_measured_coords, "With PlateSolve reference, has_measured_coords must be true");
+    TEST_CHECK(batch_meas[0].coord_source == "Measured-PlateSolve", "Coord source must be Measured-PlateSolve");
+    TEST_CHECK(batch_meas[0].ephem_residual_arcmin < 2.0, "Centered Moon PlateSolve residual must be < 2 arcmin");
+
+    // Record 1 FITS frame and verify FITS extra_cards + capture_metadata.csv sidecar
+    const std::string stage1_dir = "Captures_Stage1Test";
+    if (std::filesystem::exists(stage1_dir)) std::filesystem::remove_all(stage1_dir);
+    controller.set_captures_dir(stage1_dir);
+    camera::CameraId sim_s1{.driver = "sim", .id = "hilal", .name = "Sim Hilal"};
+    TEST_CHECK(controller.connect_camera(sim_s1).is_ok(), "Stage 1 sim camera connect");
+    controller.start_recording("fits", 1, "HilalStage1");
+    for (int i = 0; i < 60 && controller.is_recording(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    controller.stop_recording();
+
+    std::string found_fits;
+    std::string found_meta_csv;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(stage1_dir)) {
+        if (!entry.is_regular_file()) continue;
+        const auto ext = entry.path().extension().string();
+        if (ext == ".fits") found_fits = entry.path().string();
+        if (entry.path().filename().string() == "capture_metadata.csv") found_meta_csv = entry.path().string();
+    }
+    TEST_CHECK(!found_fits.empty(), "Recorded FITS file must exist");
+    TEST_CHECK(!found_meta_csv.empty(), "Per-event capture_metadata.csv sidecar must exist");
+
+    imaging::io::FitsMetadata fits_meta_out;
+    auto fits_read = imaging::io::FitsWriter::read_fits_16bit(found_fits, &fits_meta_out);
+    TEST_CHECK(fits_read.is_ok(), "Recorded FITS file must read cleanly");
+    TEST_CHECK(fits_meta_out.extra_cards.count("MOONALT") == 1, "Recorded FITS must include MOONALT card");
+    TEST_CHECK(fits_meta_out.extra_cards.count("MOONAZ") == 1, "Recorded FITS must include MOONAZ card");
+    TEST_CHECK(fits_meta_out.extra_cards.count("FOCALLEN") == 1, "Recorded FITS must include FOCALLEN card");
+    TEST_CHECK(fits_meta_out.extra_cards.count("PIXSCALE") == 1, "Recorded FITS must include PIXSCALE card");
+
+    {
+        std::ifstream csv_in(found_meta_csv);
+        std::string hdr, row1;
+        std::getline(csv_in, hdr);
+        std::getline(csv_in, row1);
+        auto count_c = [](const std::string& s) {
+            size_t c = 0;
+            for (char ch : s) if (ch == ',') ++c;
+            return c;
+        };
+        TEST_CHECK(count_c(hdr) == 32, "capture_metadata.csv header must have 33 columns (32 commas)");
+        TEST_CHECK(count_c(row1) == 32, "capture_metadata.csv row must have 33 columns (32 commas)");
+        TEST_CHECK(row1.find("fits") != std::string::npos, "capture_metadata.csv row must record format");
+    }
+
+    // Verify enriched SessionSummaryDialog PDF export with detection telemetry
+    controller.session().record_detection_telemetry(batch_meas[0]);
+    auto s1_info = controller.session_info();
+    TEST_CHECK(s1_info.has_detection_telemetry && s1_info.last_det_has_measured, "Session telemetry recorded");
+    const QString pdf_path = "test_stage1_report.pdf";
+    TEST_CHECK(ui::SessionSummaryDialog::export_official_pdf(
+        pdf_path, s1_info, controller.observer_site(), phen_now, controller.calculate_ephemeris_times(now_tp)),
+        "Stage 1 PDF export must succeed");
+    TEST_CHECK(std::filesystem::exists(pdf_path.toStdString()) && std::filesystem::file_size(pdf_path.toStdString()) > 2000,
+               "Exported PDF report must be non-empty");
+    std::filesystem::remove(pdf_path.toStdString());
+
+    controller.end_session();
+    controller.disconnect_camera();
+    controller.clear_plate_solve_reference();
+    if (std::filesystem::exists(stage1_dir)) std::filesystem::remove_all(stage1_dir);
+    std::cout << "  PASS: Stage 1 astrometric telemetry, FITS cards, sidecar CSV & PDF report verified." << std::endl;
+
+    // Test 11: Stage 2 ASCOM/Simulator Mount Integration, Measured-Mount Hierarchy, ST4 Guard & FITS Mount Cards
+    std::cout << "[Test 11] Stage 2 Mount Telemetry, Priority Hierarchy (PlateSolve > Mount > Ephem) & ST4 Guard..." << std::endl;
+    auto avail_mounts = controller.enumerate_mounts(true);
+    TEST_CHECK(!avail_mounts.empty(), "Controller must enumerate at least SimulatorMount");
+
+    mount::MountId sim_m{.driver = "sim", .id = "sabit_virtual_mount", .name = "Sabit Virtual Telescope Mount (Simulator)"};
+    auto m_conn = controller.connect_mount(sim_m);
+    TEST_CHECK(m_conn.is_ok() && controller.is_mount_connected(), "Controller connect_mount (sim) must succeed");
+    TEST_CHECK(controller.active_bbox_coord_source() == "Measured-Mount",
+               "Connected mount without PlateSolve must activate Measured-Mount");
+
+    // Enrich detection using live mount pointing
+    std::vector<detect::Detection> m_batch(1);
+    m_batch[0].label = "Hilal";
+    m_batch[0].confidence = 0.89f;
+    m_batch[0].x = 620.0f;
+    m_batch[0].y = 340.0f;
+    m_batch[0].width = 40.0f;
+    m_batch[0].height = 40.0f;
+    det_frame.timestamp_utc = core::Clock::now_utc();
+    controller.enrich_detections(det_frame, m_batch);
+    TEST_CHECK(m_batch[0].has_measured_coords, "Measured-Mount must set has_measured_coords = true");
+    TEST_CHECK(m_batch[0].coord_source == "Measured-Mount", "Coord source must be Measured-Mount");
+    TEST_CHECK(m_batch[0].ephem_residual_arcmin < 5.0, "Simulator mount near Moon must yield residual < 5 arcmin");
+
+    // Priority check: Locking real PlateSolve must supersede Measured-Mount
+    controller.set_plate_solve_reference(mock_real_sol, det_frame.timestamp_utc);
+    TEST_CHECK(controller.active_bbox_coord_source() == "Measured-PlateSolve",
+               "PlateSolve must take priority over Measured-Mount");
+    std::vector<detect::Detection> ps_over_mount = m_batch;
+    controller.enrich_detections(det_frame, ps_over_mount);
+    TEST_CHECK(ps_over_mount[0].coord_source == "Measured-PlateSolve",
+               "Enriched detection must use Measured-PlateSolve when both PlateSolve and Mount exist");
+    controller.clear_plate_solve_reference();
+    TEST_CHECK(controller.active_bbox_coord_source() == "Measured-Mount",
+               "Clearing PlateSolve must fall back cleanly to Measured-Mount");
+
+    // ST4-Only Guard check in AppController: must stay honestly in Ephem-Sync
+    mount::MountId st4_m{.driver = "sim", .id = "st4_only_test", .name = "ST4 Guider Only"};
+    TEST_CHECK(controller.connect_mount(st4_m).is_ok(), "Connect ST4-only test stub");
+    TEST_CHECK(controller.active_bbox_coord_source() == "Ephem-Sync",
+               "ST4-only mount must keep BBox telemetry in Ephem-Sync");
+    std::vector<detect::Detection> st4_batch = m_batch;
+    controller.enrich_detections(det_frame, st4_batch);
+    TEST_CHECK(!st4_batch[0].has_measured_coords && st4_batch[0].coord_source == "Ephem-Sync",
+               "ST4-only mount must never fabricate measured Alt/Az coordinates");
+
+    // Reconnect virtual mount & verify FITS TELALT/TELAZ/MOUNT header cards + PDF mount metadata
+    TEST_CHECK(controller.connect_mount(sim_m).is_ok(), "Reconnect virtual mount for FITS card check");
+    const std::string stage2_dir = "Captures_Stage2MountTest";
+    if (std::filesystem::exists(stage2_dir)) std::filesystem::remove_all(stage2_dir);
+    controller.set_captures_dir(stage2_dir);
+    TEST_CHECK(controller.connect_camera(sim_s1).is_ok(), "Connect sim camera for Stage 2 FITS check");
+    controller.start_recording("fits", 1, "HilalMount");
+    for (int i = 0; i < 60 && controller.is_recording(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    controller.stop_recording();
+
+    std::string stage2_fits;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(stage2_dir)) {
+        if (entry.is_regular_file() && entry.path().extension().string() == ".fits") {
+            stage2_fits = entry.path().string();
+            break;
+        }
+    }
+    TEST_CHECK(!stage2_fits.empty(), "Stage 2 FITS file must exist");
+    imaging::io::FitsMetadata m_fits_meta;
+    TEST_CHECK(imaging::io::FitsWriter::read_fits_16bit(stage2_fits, &m_fits_meta).is_ok(), "Read Stage 2 FITS");
+    TEST_CHECK(m_fits_meta.extra_cards.count("MOUNT") == 1, "FITS must include MOUNT card");
+    TEST_CHECK(m_fits_meta.extra_cards.count("TELALT") == 1, "FITS must include TELALT card");
+    TEST_CHECK(m_fits_meta.extra_cards.count("TELAZ") == 1, "FITS must include TELAZ card");
+    TEST_CHECK(m_fits_meta.extra_cards.count("TELRA") == 1, "FITS must include TELRA card");
+    TEST_CHECK(m_fits_meta.extra_cards.count("TELDEC") == 1, "FITS must include TELDEC card");
+
+    controller.session().record_detection_telemetry(m_batch[0]);
+    auto s2_info = controller.session_info();
+    TEST_CHECK(!s2_info.mount_name.empty(), "SessionInfo must record connected mount_name");
+    const QString pdf2_path = "test_stage2_mount_report.pdf";
+    TEST_CHECK(ui::SessionSummaryDialog::export_official_pdf(
+        pdf2_path, s2_info, controller.observer_site(), phen_now, controller.calculate_ephemeris_times(now_tp)),
+        "Stage 2 PDF export with Mount & Measured-Mount telemetry must succeed");
+    TEST_CHECK(std::filesystem::exists(pdf2_path.toStdString()) && std::filesystem::file_size(pdf2_path.toStdString()) > 2000,
+               "Stage 2 PDF report must be non-empty");
+    std::filesystem::remove(pdf2_path.toStdString());
+
+    controller.end_session();
+    controller.disconnect_camera();
+    controller.disconnect_mount();
+    if (std::filesystem::exists(stage2_dir)) std::filesystem::remove_all(stage2_dir);
+    std::cout << "  PASS: Stage 2 ASCOM/Simulator Mount, Measured-Mount hierarchy, ST4 guard & FITS cards verified." << std::endl;
 }
 
 int main(int argc, char** argv) {

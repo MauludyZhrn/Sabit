@@ -29,6 +29,7 @@ private:
     FluentBadge* camera_badge_{nullptr};
     FluentBadge* fps_badge_{nullptr};
     FluentBadge* ai_badge_{nullptr};
+    FluentBadge* mount_badge_{nullptr};
     FluentBadge* ephemeris_badge_{nullptr};
 
     QLabel* frame_title_lbl_{nullptr};
@@ -44,6 +45,7 @@ private:
     std::string last_status_text_;
     std::string last_fps_text_;
     std::string last_ai_text_;
+    std::string last_mount_text_;
     std::string last_eph_text_;
     std::string last_frame_text_;
     std::string last_res_text_;

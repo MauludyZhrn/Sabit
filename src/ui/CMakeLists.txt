@@ -33,6 +33,8 @@ add_library(sabit_ui STATIC
     panels/processing_panel.cpp
     panels/ai_panel.h
     panels/ai_panel.cpp
+    panels/mount_panel.h
+    panels/mount_panel.cpp
     panels/live_log_panel.h
     panels/live_log_panel.cpp
     status_bar.h
@@ -69,6 +71,7 @@ target_link_libraries(sabit_ui PUBLIC
     oclero::qlementine
     sabit_app
     sabit_camera
+    sabit_mount
     sabit_imaging
     sabit_detect
     sabit_astro

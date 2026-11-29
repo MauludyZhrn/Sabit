@@ -11,6 +11,7 @@ target_include_directories(sabit_app PUBLIC
 
 target_link_libraries(sabit_app PUBLIC
     sabit_camera
+    sabit_mount
     sabit_imaging
     sabit_detect
     sabit_astro

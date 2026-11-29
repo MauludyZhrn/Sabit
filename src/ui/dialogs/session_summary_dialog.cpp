@@ -66,6 +66,9 @@ SessionSummaryDialog::SessionSummaryDialog(
 
     add_row(is_id ? "ID Sesi:" : "Session ID:", QString::fromStdString(info_.session_id.empty() ? "SABIT-SESSION-LIVE" : info_.session_id));
     add_row(is_id ? "Lokasi Observasi:" : "Observation Site:", QString::fromStdString(info_.location.empty() ? site_.name : info_.location));
+    if (!info_.mount_name.empty()) {
+        add_row(is_id ? "Mount Teleskop:" : "Telescope Mount:", QString::fromStdString(info_.mount_name));
+    }
     add_row(is_id ? "Target:" : "Target:", QString::fromStdString(info_.target.empty() ? "Hilal" : info_.target));
     add_row(is_id ? "Waktu Mulai (UTC):" : "Start Time (UTC):", QString::fromStdString(info_.start_time_utc.empty() ? "N/A" : info_.start_time_utc));
     add_row(is_id ? "Waktu Selesai (UTC):" : "End Time (UTC):", QString::fromStdString(info_.end_time_utc.empty() ? (is_id ? "Aktif" : "Active") : info_.end_time_utc));
@@ -76,6 +79,23 @@ SessionSummaryDialog::SessionSummaryDialog(
     if (dropped < 0) dropped = 0;
     add_row(is_id ? "Frame Hilang (Dropped):" : "Dropped Frames:", QString::number(dropped));
     add_row(is_id ? "Deteksi Hilal AI:" : "AI Crescent Detections:", QString::number(info_.detections_count) + (is_id ? " kandidat" : " candidates"));
+    if (info_.has_detection_telemetry) {
+        const QString model_src = QString("%1 | %2")
+            .arg(QString::fromStdString(info_.ai_model.empty() ? "yolov8s" : info_.ai_model))
+            .arg(QString::fromStdString(info_.last_coord_source.empty() ? "Ephem-Sync" : info_.last_coord_source));
+        add_row(is_id ? "Model AI & Sumber Koordinat:" : "AI Model & Coord Source:", model_src);
+        add_row(is_id ? "Kepercayaan AI (Maks / Akhir):" : "AI Confidence (Max / Last):",
+                QString::asprintf("Max %.1f%% | Last %.1f%%", info_.max_det_conf * 100.0, info_.last_det_conf * 100.0));
+        if (info_.last_det_has_measured) {
+            add_row(is_id ? "Koordinat BBox Terukur (Alt/Az):" : "Measured BBox Alt/Az:",
+                    QString::asprintf("Alt %+.4f deg | Az %.4f deg (err %.2f')",
+                                      info_.last_det_alt_deg, info_.last_det_az_deg, info_.last_det_residual_arcmin));
+        } else {
+            add_row(is_id ? "Koordinat Efemeris Deteksi:" : "Ephemeris Detection Alt/Az:",
+                    QString::asprintf("Alt %+.4f deg | Az %.4f deg",
+                                      info_.last_det_alt_deg, info_.last_det_az_deg));
+        }
+    }
 
     double mb_size = static_cast<double>(info_.disk_usage_bytes) / (1024.0 * 1024.0);
     std::ostringstream size_ss;
@@ -222,6 +242,10 @@ bool SessionSummaryDialog::export_official_pdf(
                                   site.latitude, site.longitude, site.elevation_m));
     draw_kv_row(is_id ? "Objek Pengamatan" : "Target Object",
                 QString::fromStdString(info.target.empty() ? "Lunar Crescent (Hilal)" : info.target));
+    if (!info.mount_name.empty()) {
+        draw_kv_row(is_id ? "Mount Teleskop Terhubung" : "Connected Telescope Mount",
+                    QString::fromStdString(info.mount_name));
+    }
     draw_kv_row(is_id ? "Waktu Mulai / Selesai (UTC)" : "Start / End Time (UTC)",
                 QString("%1  ->  %2")
                     .arg(QString::fromStdString(info.start_time_utc.empty() ? gen_time.toStdString() : info.start_time_utc))
@@ -270,6 +294,26 @@ bool SessionSummaryDialog::export_official_pdf(
     draw_kv_row(is_id ? "Kandidat Deteksi AI Hilal (ONNX YOLO)" : "AI Crescent Candidates (ONNX YOLO)",
                 QString("%1 %2").arg(info.detections_count).arg(is_id ? "kandidat terverifikasi" : "verified candidates"),
                 true);
+    if (info.has_detection_telemetry) {
+        draw_kv_row(is_id ? "Model AI & Sumber Koordinat Deteksi" : "AI Model & Coordinate Source",
+                    QString("%1  |  %2")
+                        .arg(QString::fromStdString(info.ai_model.empty() ? "yolov8s" : info.ai_model))
+                        .arg(QString::fromStdString(info.last_coord_source.empty() ? "Ephem-Sync" : info.last_coord_source)));
+        draw_kv_row(is_id ? "Skor Kepercayaan AI (Maks / Terakhir)" : "AI Confidence Score (Max / Last)",
+                    QString::asprintf("Max: %.1f%%  |  Last: %.1f%%", info.max_det_conf * 100.0, info.last_det_conf * 100.0));
+        if (info.last_det_has_measured) {
+            const QString src_lbl = QString::fromStdString(
+                info.last_coord_source.empty() ? "Measured" : info.last_coord_source);
+            draw_kv_row(QString(is_id ? "Koordinat BBox Terukur (%1)" : "Measured Bounding Box Alt/Az (%1)").arg(src_lbl),
+                        QString::asprintf("Alt: %+.4f deg  |  Az: %.4f deg  |  Resid: %.2f arcmin",
+                                          info.last_det_alt_deg, info.last_det_az_deg, info.last_det_residual_arcmin),
+                        true);
+        } else {
+            draw_kv_row(is_id ? "Koordinat Efemeris Saat Deteksi (Ephem-Sync)" : "Ephemeris Coordinates at Detection (Ephem-Sync)",
+                        QString::asprintf("Alt: %+.4f deg  |  Az: %.4f deg  |  Elong: %.2f deg",
+                                          info.last_det_alt_deg, info.last_det_az_deg, info.last_det_elong_deg));
+        }
+    }
     draw_kv_row(is_id ? "Total Penggunaan Disk & Direktori" : "Total Disk Usage & Storage Folder",
                 QString("%1 MB  |  %2")
                     .arg(mb_size, 0, 'f', 2)

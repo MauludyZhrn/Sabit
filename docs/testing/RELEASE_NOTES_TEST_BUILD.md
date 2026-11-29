@@ -1,7 +1,7 @@
-﻿# Catatan Rilis Versi Uji Coba: SABIT v1.1.1 (Research Test Build)
+﻿# Catatan Rilis Versi Uji Coba: SABIT v1.2.0 (Research Test Build)
 
 Aplikasi: SABIT -- Scientific Astronomical Imaging & Observation Toolkit
-Versi: 1.1.1 (Release Build x64)
+Versi: 1.2.0 (Release Build x64)
 Arsitektur: Native C++20 / Qt 6.8 (Windows 64-bit)
 Tujuan: Pengujian Lapangan dan Pengumpulan Data Riset Tesis Magister Ilmu Falak
 Pengembang: Mauludy Zahron
@@ -16,8 +16,9 @@ Fokus evaluasi meliputi:
 1. **Pengujian Antarmuka & Ergonomi Pengamatan**: Keterbacaan tampilan saat observasi senja, efektivitas tema gelap (Dark) dan penglihatan malam (Night Vision Red).
 2. **Kalkulasi Efemeris & Kriteria Visibilitas**: Perhitungan toposentrik posisi Bulan dan Matahari, waktu terbenam, serta evaluasi kriteria MABIMS baru (ketinggian >= 3 derajat, elongasi >= 6.4 derajat).
 3. **Pemrosesan Citra & Live Stacking**: Responsivitas peregangan kontras MTF otomatis, CLAHE, unsharp mask, dan perataan pergeseran fase (phase correlation).
-4. **Deteksi Hilal Cerdas (ONNX Runtime Dual-Model V2)**: Pengenalan citra sabit muda berbantuan kecerdasan buatan menggunakan dua profil model terintegrasi (`YOLOv8s` Primary conf `0.30` dan `YOLOv8n` Lightweight Alternative conf `0.75`) serta visualisasi telemetry.
-5. **Perekaman Data Ilmiah**: Penyimpanan citra 16-bit berformat FITS lengkap dengan WCS header, video AVI/MP4, dan ekspor lembar verifikasi laporan PDF resmi.
+4. **Deteksi Hilal Cerdas (ONNX Runtime Dual-Model V2) & Telemetri Alt/Az**: Pengenalan citra sabit muda menggunakan dua model terintegrasi (`YOLOv8s` Primary conf `0.30` dan `YOLOv8n` Lightweight Alternative conf `0.75`), overlay koordinat `Meas Alt/Az` (Plate Solve / Mount) dan `Ephem Alt/Az`, kalibrasi optik di Settings (`Hardware & AI`), serta log Excel 33 kolom (`detections.csv` & `capture_metadata.csv`).
+5. **Integrasi ASCOM Telescope Mount & Guard ST4**: Koneksi native ASCOM `ITelescopeV3` (EQMOD, GSS, SynScan, Celestron, ZWO AM5/AM3, iOptron, Device Hub, OmniSim) dan Simulator Mount untuk `GoTo Bulan`, `Sync Bulan`, proyeksi `Measured-Mount`, serta proteksi otomatis untuk port guide ST4-only.
+6. **Perekaman Data Ilmiah**: Penyimpanan citra 16-bit berformat FITS lengkap dengan header efemeris/mount/AI tanpa mengubah piksel raw (`TC-055` = 0 diff), video AVI/MP4, dan ekspor lembar verifikasi laporan PDF resmi.
 
 ---
 

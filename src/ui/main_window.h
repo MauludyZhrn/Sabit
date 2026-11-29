@@ -21,6 +21,7 @@
 #include "src/ui/panels/camera_panel.h"
 #include "src/ui/panels/processing_panel.h"
 #include "src/ui/panels/ai_panel.h"
+#include "src/ui/panels/mount_panel.h"
 #include "src/ui/panels/live_log_panel.h"
 #include "src/ui/status_bar.h"
 
@@ -33,6 +34,8 @@ public:
     ~MainWindow() override;
 
     [[nodiscard]] QDoubleSpinBox* ai_conf_selector() const { return ai_conf_spin_; }
+    [[nodiscard]] CollapsibleSection* mount_section() const { return mount_sec_; }
+    [[nodiscard]] MountPanel* mount_panel() const { return mount_panel_; }
     [[nodiscard]] CollapsibleSection* histogram_section() const { return hist_sec_; }
     [[nodiscard]] CollapsibleSection* log_section() const { return log_sec_; }
 
@@ -81,6 +84,8 @@ private:
     void connect_camera_async(const camera::CameraId& cam);
     void disconnect_camera_async();
     void handle_camera_connected(const camera::CameraId& cam, const core::Result<camera::CameraCaps>& res);
+    void connect_mount_async(const mount::MountId& m);
+    void disconnect_mount_async();
     void refresh_theme_icons();
     void update_ai_toolbar_button(AiButtonState state);
     void load_persisted_settings();
@@ -90,6 +95,7 @@ private:
 
     app::AppController& controller_;
     std::atomic<bool> is_connecting_camera_{false};
+    std::atomic<bool> is_connecting_mount_{false};
 
     // Central Widgets
     VideoWidget* video_widget_{nullptr};
@@ -101,11 +107,13 @@ private:
     CollapsibleSection* cam_exp_sec_{nullptr};
     CollapsibleSection* gain_wb_sec_{nullptr};
     CollapsibleSection* proc_sec_{nullptr};
+    CollapsibleSection* mount_sec_{nullptr};
     CollapsibleSection* log_sec_{nullptr};
 
     EphemerisPanel* ephemeris_panel_{nullptr};
     CameraPanel* camera_panel_{nullptr};
     ProcessingPanel* processing_panel_{nullptr};
+    MountPanel* mount_panel_{nullptr};
     LiveLogPanel* live_log_panel_{nullptr};
 
     // Sidebar Header

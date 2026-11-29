@@ -833,6 +833,14 @@ void MainWindow::setup_central_layout() {
     proc_sec_->set_collapsed(false);
     right_layout->addWidget(proc_sec_);
 
+    // 4b. Telescope Mount (ASCOM / Simulator - collapsed by default)
+    mount_sec_ = new CollapsibleSection(tr_str("telescope_mount"), right_container);
+    mount_panel_ = new MountPanel(mount_sec_);
+    mount_panel_->set_available_mounts(controller_.enumerate_mounts(true));
+    mount_sec_->set_content(mount_panel_);
+    mount_sec_->set_collapsed(true);
+    right_layout->addWidget(mount_sec_);
+
     // 5. Live Histogram (Card 5 - directly above System Log)
     hist_sec_ = new CollapsibleSection(tr_str("live_histogram"), right_container);
     histogram_widget_ = new HistogramWidget(hist_sec_);
@@ -999,6 +1007,61 @@ void MainWindow::setup_central_layout() {
     connect(processing_panel_, &ProcessingPanel::offline_stack_files_requested, this, &MainWindow::on_offline_stack_files);
     connect(processing_panel_, &ProcessingPanel::offline_stack_folder_requested, this, &MainWindow::on_offline_stack_folder);
     connect(processing_panel_, &ProcessingPanel::open_calibration_wizard_requested, this, &MainWindow::on_open_calibration_wizard);
+
+    // MountPanel (ASCOM Telescope Mount & Simulator) signals
+    if (mount_panel_) {
+        connect(mount_panel_, &MountPanel::rescan_requested, this, [this]() {
+            auto list = controller_.enumerate_mounts(true);
+            mount_panel_->set_available_mounts(list);
+            bool is_id = (Translator::instance().language() == Language::Indonesian);
+            video_widget_->show_toast(QString(is_id ? "Ditemukan %1 driver mount" : "Found %1 mount drivers").arg(list.size()));
+        });
+        connect(mount_panel_, &MountPanel::setup_requested, this, [this](const QString& prog_id) {
+            auto res = app::AppController::open_mount_setup_dialog(prog_id.toStdString());
+            if (!res.is_ok()) {
+                bool is_id = (Translator::instance().language() == Language::Indonesian);
+                QMessageBox::warning(this, is_id ? "Setup Mount Gagal" : "Mount Setup Failed",
+                                     QString::fromStdString(res.error().message));
+            }
+        });
+        connect(mount_panel_, &MountPanel::connect_requested, this, [this](const mount::MountId& id) {
+            connect_mount_async(id);
+        });
+        connect(mount_panel_, &MountPanel::disconnect_requested, this, [this]() {
+            disconnect_mount_async();
+        });
+        connect(mount_panel_, &MountPanel::goto_moon_requested, this, [this]() {
+            auto res = controller_.slew_mount_to_moon();
+            bool is_id = (Translator::instance().language() == Language::Indonesian);
+            if (res.is_ok()) {
+                video_widget_->show_toast(is_id ? "Mount menuju posisi Bulan (GoTo)..." : "Slewing mount to Moon...");
+            } else {
+                video_widget_->show_toast(QString::fromStdString(res.error().message));
+            }
+        });
+        connect(mount_panel_, &MountPanel::sync_moon_requested, this, [this]() {
+            auto res = controller_.sync_mount_to_moon();
+            bool is_id = (Translator::instance().language() == Language::Indonesian);
+            if (res.is_ok()) {
+                video_widget_->show_toast(is_id ? "Mount disinkronkan ke efemeris Bulan" : "Mount synced to Moon ephemeris");
+            } else {
+                video_widget_->show_toast(QString::fromStdString(res.error().message));
+            }
+        });
+        connect(mount_panel_, &MountPanel::tracking_toggled, this, [this](bool en) {
+            auto res = controller_.set_mount_tracking(en);
+            if (!res.is_ok()) {
+                video_widget_->show_toast(QString::fromStdString(res.error().message));
+            }
+        });
+        connect(mount_panel_, &MountPanel::abort_requested, this, [this]() {
+            auto res = controller_.abort_mount_slew();
+            bool is_id = (Translator::instance().language() == Language::Indonesian);
+            if (res.is_ok()) {
+                video_widget_->show_toast(is_id ? "Pergerakan mount dihentikan (ABORT)" : "Mount slew ABORTED");
+            }
+        });
+    }
 }
 
 void MainWindow::on_reset_to_defaults_clicked() {
@@ -1021,6 +1084,8 @@ void MainWindow::on_reset_to_defaults_clicked() {
     }
     controller_.set_ai_conf_threshold(0.30f);
     controller_.set_ai_nms_threshold(0.45f);
+    controller_.set_optics_config(astro::OpticsConfig{});
+    controller_.clear_plate_solve_reference();
     if (video_widget_) {
         video_widget_->set_show_crosshair(false);
         video_widget_->set_show_grid(false);
@@ -1292,7 +1357,11 @@ void MainWindow::on_plate_solve_clicked() {
     bool is_id = (Translator::instance().language() == Language::Indonesian);
     core::Frame solve_frame;
     astro::PlateSolveConfig cfg;
+    const auto optics = controller_.optics_config();
+    cfg.focal_length_mm = optics.focal_length_mm;
+    cfg.pixel_size_um = optics.pixel_size_um;
 
+    bool used_real_camera_stars = false;
     auto preview_opt = controller_.get_latest_preview();
     if (preview_opt.has_value() && preview_opt->width > 0 && preview_opt->height > 0) {
         const auto& p = *preview_opt;
@@ -1307,7 +1376,9 @@ void MainWindow::on_plate_solve_clicked() {
         }
         // Check if current preview has enough stars; if it's a daytime/empty simulator frame, synthesize reference star field
         auto stars = astro::PlateSolver::detect_stars(solve_frame, 4.0);
-        if (stars.size() < 4) {
+        if (stars.size() >= 4) {
+            used_real_camera_stars = true;
+        } else {
             solve_frame = astro::PlateSolver::generate_synthetic_star_field(1280, 720, cfg);
         }
     } else {
@@ -1317,8 +1388,18 @@ void MainWindow::on_plate_solve_clicked() {
 
     auto sol = astro::PlateSolver::solve(solve_frame, cfg);
     if (sol.solved) {
+        if (used_real_camera_stars) {
+            controller_.set_plate_solve_reference(sol, core::Clock::now_utc());
+        }
+
         std::string ra_hms = sol.format_ra_hms();
         std::string dec_dms = sol.format_dec_dms();
+
+        QString calib_note = used_real_camera_stars
+            ? (is_id ? "<br/><br/><b>Status Telemetri BBox:</b> Kalibrasi <b>Measured-PlateSolve AKTIF</b> (proyeksi Alt/Az real diterapkan ke Bounding Box & CSV/FITS)."
+                     : "<br/><br/><b>BBox Telemetry Status:</b> <b>Measured-PlateSolve ACTIVE</b> (real Alt/Az projection applied to Bounding Box & CSV/FITS).")
+            : (is_id ? "<br/><br/><i>Catatan: Frame kamera memiliki &lt;4 bintang, sehingga uji dilakukan pada medan bintang sintetis. Telemetri BBox tetap menggunakan mode <b>Ephem-Sync</b> hingga frame bintang nyata berhasil di-solve.</i>"
+                     : "<br/><br/><i>Note: Camera frame had &lt;4 detected stars, so a synthetic test starfield was solved. BBox telemetry remains in honest <b>Ephem-Sync</b> mode until a real starfield frame is solved.</i>");
 
         QString report = QString(
             is_id ? "<b>Plate Solving Astrometri Berhasil (J2000)</b><br/><br/>"
@@ -1327,14 +1408,14 @@ void MainWindow::on_plate_solve_clicked() {
                     "<b>Rotasi Medan (PA):</b> %5 deg<br/>"
                     "<b>Skala Piksel:</b> %6 arcsec/px<br/>"
                     "<b>Bintang Terdeteksi / Cocok:</b> %7 bintang / %8 bintang katalog<br/>"
-                    "<b>Residu Astrometri (RMS):</b> %9 arcsec"
+                    "<b>Residu Astrometri (RMS):</b> %9 arcsec%10"
                   : "<b>Astrometric Plate Solve Succeeded (J2000)</b><br/><br/>"
                     "<b>Right Ascension (RA):</b> %1 (%2 deg)<br/>"
                     "<b>Declination (Dec):</b> %3 (%4 deg)<br/>"
                     "<b>Field Rotation (PA):</b> %5 deg<br/>"
                     "<b>Pixel Scale:</b> %6 arcsec/px<br/>"
                     "<b>Detected / Matched Stars:</b> %7 stars / %8 catalog stars<br/>"
-                    "<b>Astrometric RMS Residual:</b> %9 arcsec")
+                    "<b>Astrometric RMS Residual:</b> %9 arcsec%10")
             .arg(QString::fromStdString(ra_hms))
             .arg(sol.center_ra_deg, 0, 'f', 4)
             .arg(QString::fromStdString(dec_dms))
@@ -1343,11 +1424,15 @@ void MainWindow::on_plate_solve_clicked() {
             .arg(sol.pixel_scale_arcsec, 0, 'f', 2)
             .arg(sol.stars_detected)
             .arg(sol.stars_matched)
-            .arg(sol.rms_error_arcsec, 0, 'f', 2);
+            .arg(sol.rms_error_arcsec, 0, 'f', 2)
+            .arg(calib_note);
 
-        video_widget_->show_toast(QString("Plate Solved: RA %1 | Dec %2")
+        video_widget_->show_toast(QString("Plate Solved%1: RA %2 | Dec %3")
+            .arg(used_real_camera_stars ? " [Measured-PlateSolve]" : " [Synthetic Test]")
             .arg(QString::fromStdString(ra_hms), QString::fromStdString(dec_dms)));
-        SABIT_LOG_INFO("Plate Solve Succeeded: RA=" + ra_hms + " Dec=" + dec_dms);
+        SABIT_LOG_INFO(std::string("Plate Solve Succeeded (") +
+                       (used_real_camera_stars ? "Real Starfield - Calibration Active" : "Synthetic Test") +
+                       "): RA=" + ra_hms + " Dec=" + dec_dms);
         QMessageBox::information(this,
             is_id ? "Hasil Plate Solving / Astrometri" : "Plate Solving / Astrometry Result",
             report);
@@ -1392,10 +1477,10 @@ void MainWindow::on_export_pdf_clicked() {
 }
 
 void MainWindow::on_open_detection_log() {
-    std::string csv_path = "logs/detection_log.csv";
+    std::string csv_path = (std::filesystem::path(controller_.captures_dir()) / "logs" / "detections.csv").string();
     if (controller_.is_session_active()) {
         std::string sess_csv = controller_.session().get_detections_csv_filepath();
-        if (!sess_csv.empty() && std::filesystem::exists(sess_csv)) {
+        if (!sess_csv.empty()) {
             csv_path = sess_csv;
         }
     }
@@ -1406,7 +1491,7 @@ void MainWindow::on_open_detection_log() {
         }
         if (!std::filesystem::exists(p)) {
             std::ofstream ofs(p);
-            ofs << "timestamp_utc,frame_seq,class_id,confidence,cx_px,cy_px,w_px,h_px,exposure_us,gain,sensor_temp_c\n";
+            ofs << detect::DetectionLogger::csv_header() << "\n";
         }
         std::string abs_path = std::filesystem::absolute(p).string();
         QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(abs_path)));
@@ -1605,12 +1690,14 @@ void MainWindow::retranslate_ui() {
     if (cam_exp_sec_) cam_exp_sec_->set_title(tr_str("camera_exposure"));
     if (gain_wb_sec_) gain_wb_sec_->set_title(tr_str("gain_wb"));
     if (proc_sec_) proc_sec_->set_title(tr_str("processing_stacking"));
+    if (mount_sec_) mount_sec_->set_title(tr_str("telescope_mount"));
     if (log_sec_) log_sec_->set_title(tr_str("system_log"));
 
     // Child panels
     if (camera_panel_) camera_panel_->retranslate_ui();
     if (ephemeris_panel_) ephemeris_panel_->retranslate_ui();
     if (processing_panel_) processing_panel_->retranslate_ui();
+    if (mount_panel_) mount_panel_->retranslate_ui();
     if (live_log_panel_) live_log_panel_->retranslate_ui();
     if (status_bar_) status_bar_->retranslate_ui();
     if (video_widget_) video_widget_->viewport()->update();
@@ -1677,6 +1764,83 @@ void MainWindow::handle_camera_connected(const camera::CameraId& cam, const core
         QMessageBox::warning(this, is_id ? "Koneksi Gagal" : "Connection Failed", QString::fromStdString(res.error().message));
         disconnect_camera_async();
     }
+}
+
+void MainWindow::connect_mount_async(const mount::MountId& m) {
+    if (is_connecting_mount_.exchange(true)) return;
+    if (mount_panel_) mount_panel_->set_connecting(true);
+
+    bool is_id = (Translator::instance().language() == Language::Indonesian);
+    if (video_widget_) {
+        video_widget_->show_toast(QString(is_id ? "Menghubungkan mount: %1..." : "Connecting mount: %1...")
+            .arg(QString::fromStdString(m.name)));
+    }
+
+    QPointer<MainWindow> self(this);
+    auto alive = alive_flag_;
+    std::thread([this, self, alive, m]() {
+        auto res = controller_.connect_mount(m);
+        if (!alive || !alive->load()) return;
+
+        QMetaObject::invokeMethod(qApp, [self, alive, m, res]() {
+            if (!alive || !alive->load() || !self) return;
+            self->is_connecting_mount_.store(false);
+            if (self->mount_panel_) {
+                self->mount_panel_->set_connecting(false);
+                self->mount_panel_->update_telemetry(
+                    self->controller_.mount_telemetry(),
+                    self->controller_.mount_capabilities(),
+                    self->controller_.active_bbox_coord_source());
+            }
+
+            bool is_id_cb = (Translator::instance().language() == Language::Indonesian);
+            if (res.is_ok()) {
+                self->save_persisted_settings();
+                const auto& caps = res.value();
+                if (caps.is_st4_or_guider_only) {
+                    if (self->video_widget_) {
+                        self->video_widget_->show_toast(is_id_cb
+                            ? "Mount ST4-Only terdeteksi: tidak ada koordinat Alt/Az absolut"
+                            : "ST4-Only mount detected: no absolute Alt/Az pointing");
+                    }
+                } else if (self->video_widget_) {
+                    self->video_widget_->show_toast(QString(is_id_cb ? "Mount Terhubung: %1 (Measured-Mount aktif)" : "Mount Connected: %1 (Measured-Mount active)")
+                        .arg(QString::fromStdString(caps.driver_name)));
+                }
+            } else {
+                if (self->video_widget_) {
+                    self->video_widget_->show_toast(QString(is_id_cb ? "Koneksi Mount Gagal: %1" : "Mount Connection Failed: %1")
+                        .arg(QString::fromStdString(res.error().message)));
+                }
+                QMessageBox::warning(self,
+                    is_id_cb ? "Koneksi Mount Gagal" : "Mount Connection Failed",
+                    QString::fromStdString(res.error().message));
+            }
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void MainWindow::disconnect_mount_async() {
+    if (is_connecting_mount_.load()) return;
+    QPointer<MainWindow> self(this);
+    auto alive = alive_flag_;
+    std::thread([this, self, alive]() {
+        controller_.disconnect_mount();
+        if (!alive || !alive->load()) return;
+        QMetaObject::invokeMethod(qApp, [self, alive]() {
+            if (!alive || !alive->load() || !self) return;
+            if (self->mount_panel_) {
+                self->mount_panel_->update_telemetry(
+                    self->controller_.mount_telemetry(),
+                    self->controller_.mount_capabilities(),
+                    self->controller_.active_bbox_coord_source());
+            }
+            bool is_id = (Translator::instance().language() == Language::Indonesian);
+            if (self->video_widget_) {
+                self->video_widget_->show_toast(is_id ? "Mount Teleskop Terputus" : "Telescope Mount Disconnected");
+            }
+        }, Qt::QueuedConnection);
+    }).detach();
 }
 
 void MainWindow::on_connect_camera_clicked() {
@@ -1972,6 +2136,25 @@ void MainWindow::load_persisted_settings() {
         controller_.enable_stack_alignment(root["phase_correlation_align"].toBool(true));
     }
 
+    // 4b. Optics calibration (focal length, pixel pitch, camera PA)
+    if (root.contains("optics") && root["optics"].isObject()) {
+        QJsonObject opt_obj = root["optics"].toObject();
+        astro::OpticsConfig optics{};
+        optics.focal_length_mm = opt_obj["focal_length_mm"].toDouble(400.0);
+        optics.pixel_size_um = opt_obj["pixel_size_um"].toDouble(3.75);
+        optics.position_angle_deg = opt_obj["position_angle_deg"].toDouble(0.0);
+        controller_.set_optics_config(optics);
+    }
+
+    // 4c. Telescope Mount last selection
+    if (root.contains("mount") && root["mount"].isObject() && mount_panel_) {
+        QJsonObject m_obj = root["mount"].toObject();
+        const std::string last_id = m_obj["last_id"].toString().trimmed().toStdString();
+        if (!last_id.empty()) {
+            mount_panel_->set_available_mounts(controller_.enumerate_mounts(false), last_id);
+        }
+    }
+
     // 5. Update checker settings
     if (root.contains("general") && root["general"].isObject()) {
         QJsonObject gen_obj = root["general"].toObject();
@@ -2036,6 +2219,25 @@ void MainWindow::save_persisted_settings() {
     ai["nms_iou"] = static_cast<double>(controller_.ai_nms_threshold());
     ai["provider"] = QString::fromStdString(controller_.ai_execution_provider());
     root["ai"] = ai;
+
+    // Optics calibration
+    auto opt_cfg = controller_.optics_config();
+    QJsonObject opt_json;
+    opt_json["focal_length_mm"] = opt_cfg.focal_length_mm;
+    opt_json["pixel_size_um"] = opt_cfg.pixel_size_um;
+    opt_json["position_angle_deg"] = opt_cfg.position_angle_deg;
+    root["optics"] = opt_json;
+
+    // Telescope Mount
+    if (mount_panel_) {
+        auto sel_m = mount_panel_->selected_mount();
+        if (sel_m.has_value()) {
+            QJsonObject m_json;
+            m_json["last_driver"] = QString::fromStdString(sel_m->driver);
+            m_json["last_id"] = QString::fromStdString(sel_m->id);
+            root["mount"] = m_json;
+        }
+    }
 
     QString app_dir = QCoreApplication::applicationDirPath();
     QStringList targets = {
@@ -2118,11 +2320,12 @@ void MainWindow::on_open_settings_clicked() {
     bool align_en = processing_panel_ ? processing_panel_->is_align_enabled() : true;
     QString cur_cap_dir = QString::fromStdString(controller_.captures_dir());
     QString cur_model_id = QString::fromStdString(controller_.active_ai_profile().id);
-    SettingsDialog dlg(controller_.observer_site(), cur_conf, align_en, cur_cap_dir, cur_model_id, this);
+    SettingsDialog dlg(controller_.observer_site(), cur_conf, align_en, cur_cap_dir, cur_model_id, controller_.optics_config(), this);
     if (dlg.exec() == QDialog::Accepted) {
         ThemeManager::instance().apply_theme(qApp, dlg.selected_theme());
         Translator::instance().set_language(dlg.selected_language());
         controller_.set_observer_site(dlg.selected_site());
+        controller_.set_optics_config(dlg.selected_optics_config());
 
         const QString sel_model = dlg.selected_ai_model();
         if (!sel_model.isEmpty() && sel_model.toStdString() != controller_.active_ai_profile().id) {
@@ -2173,14 +2376,14 @@ void MainWindow::on_about_clicked() {
     if (is_id) {
         QMessageBox::about(this, "Tentang Sabit",
             "<h3>Sabit \xe2\x80\x94 Presisi Otomatis Pengamatan Hilal</h3>"
-            "<p>Versi 1.1.1 (Native C++20 / Qt6)</p>"
+            "<p>Versi 1.2.0 (Native C++20 / Qt6)</p>"
             "<p>Aplikasi observasi dan pembuktian rukyatul hilal terintegrasi dengan pemrosesan citra 16-bit, "
             "plate solving astrometri bintang, kalkulasi astronomi toposentrik presisi, dan deteksi kecerdasan buatan (YOLO AI) berbasis ONNX Runtime.</p>"
             "<p>Dikembangkan untuk mendukung sidang isbat dan riset ilmu falak di Indonesia.</p>");
     } else {
         QMessageBox::about(this, "About Sabit",
             "<h3>Sabit \xe2\x80\x94 Automated Precision for Lunar Sighting</h3>"
-            "<p>Version 1.1.1 (Native C++20 / Qt6)</p>"
+            "<p>Version 1.2.0 (Native C++20 / Qt6)</p>"
             "<p>Integrated crescent sighting observation application with 16-bit image processing, "
             "astrometric star plate solving, precision topocentric astronomical calculations, and ONNX Runtime YOLO AI detection.</p>"
             "<p>Developed for astronomical research and lunar crescent verification.</p>");
@@ -2229,6 +2432,12 @@ void MainWindow::on_timer_tick() {
         ephemeris_panel_->update_ephemeris(site, phen, times);
         if (status_bar_) {
             status_bar_->update_ephemeris_badge(site.latitude, site.longitude, phen.moon.altitude_deg);
+        }
+        if (mount_panel_) {
+            mount_panel_->update_telemetry(
+                controller_.mount_telemetry(),
+                controller_.mount_capabilities(),
+                controller_.active_bbox_coord_source());
         }
     }
 

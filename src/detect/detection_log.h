@@ -23,6 +23,7 @@ public:
 
     void flush();
 
+    [[nodiscard]] static const char* csv_header();
     [[nodiscard]] size_t logged_count() const { return logged_count_; }
     [[nodiscard]] std::string path() const { return csv_path_; }
 

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include "src/camera/icamera.h"
+#include "src/detect/detection.h"
 
 namespace sabit::app {
 
@@ -26,7 +27,22 @@ struct SessionInfo {
     std::string camera_driver;
     std::string camera_model;
     std::string camera_serial;
+    std::string mount_driver;
+    std::string mount_name;
+    std::string mount_prog_id;
     bool is_active{false};
+
+    // AI & Astrometric Telemetry Summary (Stage 1)
+    bool has_detection_telemetry{false};
+    std::string ai_model;
+    std::string last_coord_source{"Ephem-Sync"};
+    double last_det_conf{0.0};
+    double max_det_conf{0.0};
+    double last_det_alt_deg{0.0};
+    double last_det_az_deg{0.0};
+    bool last_det_has_measured{false};
+    double last_det_residual_arcmin{0.0};
+    double last_det_elong_deg{0.0};
 };
 
 class Session {
@@ -45,6 +61,8 @@ public:
     void finish();
 
     void update_counts(uint64_t captured, uint64_t recorded, uint64_t detections);
+    void set_mount_info(const std::string& driver, const std::string& name, const std::string& prog_id);
+    void record_detection_telemetry(const detect::Detection& det);
     void write_manifest();
     void log_event(const std::string& message);
 
@@ -52,6 +70,7 @@ public:
     void end_capture_event();
 
     [[nodiscard]] std::string get_frame_filepath(const std::string& ext, uint64_t seq) const;
+    [[nodiscard]] std::string get_capture_metadata_csv_filepath() const;
     [[nodiscard]] std::string get_log_filepath() const;
     [[nodiscard]] std::string get_detections_csv_filepath() const;
     [[nodiscard]] std::string get_manifest_filepath() const;
