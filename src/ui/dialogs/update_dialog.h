@@ -11,7 +11,7 @@
 #include <atomic>
 #include <thread>
 
-#define SABIT_CURRENT_VERSION "1.2.0"
+#define SABIT_CURRENT_VERSION "1.2.1"
 
 namespace sabit::ui {
 
