@@ -34,6 +34,7 @@ public:
     ~MainWindow() override;
 
     [[nodiscard]] QDoubleSpinBox* ai_conf_selector() const { return ai_conf_spin_; }
+    [[nodiscard]] QMenu* cameras_menu() const { return m_camera_; }
     [[nodiscard]] CollapsibleSection* mount_section() const { return mount_sec_; }
     [[nodiscard]] MountPanel* mount_panel() const { return mount_panel_; }
     [[nodiscard]] CollapsibleSection* histogram_section() const { return hist_sec_; }

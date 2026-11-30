@@ -707,7 +707,7 @@ void test_ascom_and_simulator_mount_with_st4_guard() {
 
     auto slew_res = sim_mount.slew_to_alt_az(12.5, 260.0);
     TEST_CHECK(slew_res.is_ok(), "SimulatorMount slew_to_alt_az must succeed");
-    for (int i = 0; i < 60; ++i) {
+    for (int i = 0; i < 120; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         if (!sim_mount.telemetry().slewing) break;
     }

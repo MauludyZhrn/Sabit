@@ -415,20 +415,20 @@ void MainWindow::rebuild_cameras_menu() {
     auto* cam_group = new QActionGroup(m_camera_);
     cam_group->setExclusive(true);
 
-    auto add_section_header = [&](const QString& title) {
-        auto* h = m_camera_->addAction(title);
-        QFont f = h->font();
-        f.setBold(true);
-        h->setFont(f);
-        h->setEnabled(false);
+    auto format_display_name = [](const camera::CameraId& cam) -> QString {
+        QString clean_name = QString::fromStdString(cam.name);
+        if (cam.driver == "ascom" && clean_name.startsWith("ASCOM: ")) {
+            clean_name = clean_name.mid(7);
+        }
+        return clean_name;
     };
 
-    auto add_cam_action = [&](const camera::CameraId& cam, const QString& clean_display_name) {
-        auto* act = m_camera_->addAction(clean_display_name);
+    auto add_cam_action = [&](QMenu* target_menu, const camera::CameraId& cam) {
+        auto* act = target_menu->addAction(format_display_name(cam));
         act->setCheckable(true);
         cam_group->addAction(act);
 
-        bool is_curr = (current_status.is_connected && sys_st.camera_name == cam.name);
+        const bool is_curr = (current_status.is_connected && sys_st.camera_name == cam.name);
         act->setChecked(is_curr);
 
         connect(act, &QAction::triggered, this, [this, cam]() {
@@ -436,54 +436,78 @@ void MainWindow::rebuild_cameras_menu() {
         });
     };
 
-    // 1. DirectShow Cameras (Active + Registered DirectShow Filters + PnP History)
-    add_section_header("DirectShow Cameras");
-    bool has_uvc = false;
-    for (const auto& c : cams) {
-        if (c.driver == "uvc") {
-            add_cam_action(c, QString("  %1").arg(QString::fromStdString(c.name)));
-            has_uvc = true;
-        }
-    }
-    if (!has_uvc) {
-        auto* no_uvc = m_camera_->addAction(is_id ? "  (Tidak ada kamera DirectShow/UVC terdeteksi)" : "  (No DirectShow/UVC Cameras detected)");
-        no_uvc->setEnabled(false);
-    }
-
-    m_camera_->addSeparator();
-
-    // 2. ASCOM Cameras (Installed ASCOM Drivers + Historical USB DSLR)
-    add_section_header("ASCOM Cameras");
-    for (const auto& c : cams) {
-        if (c.driver == "ascom") {
-            QString clean_name = QString::fromStdString(c.name);
-            if (clean_name.startsWith("ASCOM: ")) {
-                clean_name = clean_name.mid(7);
+    // Recursively populate at most 5-6 items per dropdown; overflow goes into a clean "More (+N)" submenu
+    constexpr size_t kMaxDirectItems = 5;
+    constexpr size_t kMaxWithoutOverflow = 6;
+    std::function<void(QMenu*, const std::vector<camera::CameraId>&, size_t)> populate_chunked =
+        [&](QMenu* target_menu, const std::vector<camera::CameraId>& items, size_t start_idx) {
+            const size_t remaining = items.size() - start_idx;
+            const size_t count_here = (remaining <= kMaxWithoutOverflow) ? remaining : kMaxDirectItems;
+            for (size_t i = 0; i < count_here; ++i) {
+                add_cam_action(target_menu, items[start_idx + i]);
             }
-            add_cam_action(c, QString("  %1").arg(clean_name));
+            if (remaining > count_here) {
+                target_menu->addSeparator();
+                const size_t more_count = remaining - count_here;
+                QString more_label = is_id
+                    ? QString("Kamera Lainnya (+%1)").arg(more_count)
+                    : QString("More Cameras (+%1)").arg(more_count);
+                auto* more_menu = target_menu->addMenu(more_label);
+                populate_chunked(more_menu, items, start_idx + count_here);
+            }
+        };
+
+    auto add_driver_submenu = [&](const QString& title, std::vector<camera::CameraId> list, const QString& empty_hint) {
+        // Promote currently connected camera to index 0 so it is immediately visible in the first dropdown
+        if (current_status.is_connected && !sys_st.camera_name.empty()) {
+            auto it = std::find_if(list.begin(), list.end(), [&](const camera::CameraId& c) {
+                return c.name == sys_st.camera_name;
+            });
+            if (it != list.end() && it != list.begin()) {
+                std::rotate(list.begin(), it, it + 1);
+            }
         }
-    }
 
-    m_camera_->addSeparator();
+        const QString menu_label = list.empty()
+            ? title
+            : QString("%1 (%2)").arg(title).arg(list.size());
+        auto* sub = m_camera_->addMenu(menu_label);
 
-    // 3. Native SDK & USB Astronomy Cameras (ZWO ASI / QHYCCD)
-    add_section_header("ZWO ASI / QHYCCD Cameras");
+        if (list.empty()) {
+            auto* empty_act = sub->addAction(empty_hint);
+            empty_act->setEnabled(false);
+            return;
+        }
+        populate_chunked(sub, list, 0);
+    };
+
+    std::vector<camera::CameraId> uvc_cams;
+    std::vector<camera::CameraId> ascom_cams;
+    std::vector<camera::CameraId> native_cams;
+    std::vector<camera::CameraId> sim_cams;
     for (const auto& c : cams) {
-        if (c.driver == "zwo" || c.driver == "qhy") {
-            add_cam_action(c, QString("  %1").arg(QString::fromStdString(c.name)));
-        }
+        if (c.driver == "uvc") uvc_cams.push_back(c);
+        else if (c.driver == "ascom") ascom_cams.push_back(c);
+        else if (c.driver == "zwo" || c.driver == "qhy") native_cams.push_back(c);
+        else if (c.driver == "sim") sim_cams.push_back(c);
     }
 
-    m_camera_->addSeparator();
-
-    // 4. Test Cameras
-    add_section_header("Test Cameras");
-    for (const auto& c : cams) {
-        if (c.driver == "sim") {
-            QString clean_name = QString::fromStdString(c.name);
-            add_cam_action(c, QString("  %1").arg(clean_name));
-        }
-    }
+    add_driver_submenu(
+        is_id ? "DirectShow / UVC Cameras" : "DirectShow / UVC Cameras",
+        std::move(uvc_cams),
+        is_id ? "(Tidak ada kamera DirectShow/UVC terdeteksi)" : "(No DirectShow/UVC cameras detected)");
+    add_driver_submenu(
+        "ASCOM Cameras",
+        std::move(ascom_cams),
+        is_id ? "(Tidak ada driver kamera ASCOM terdeteksi)" : "(No ASCOM camera drivers detected)");
+    add_driver_submenu(
+        "ZWO ASI / QHYCCD Cameras",
+        std::move(native_cams),
+        is_id ? "(Tidak ada kamera ZWO/QHY terdeteksi)" : "(No ZWO/QHY cameras detected)");
+    add_driver_submenu(
+        is_id ? "Test & Simulator Cameras" : "Test & Simulator Cameras",
+        std::move(sim_cams),
+        is_id ? "(Tidak ada kamera simulator)" : "(No simulator cameras)");
 }
 
 void MainWindow::update_ai_toolbar_button(AiButtonState state) {
@@ -2376,17 +2400,29 @@ void MainWindow::on_about_clicked() {
     if (is_id) {
         QMessageBox::about(this, "Tentang Sabit",
             "<h3>Sabit \xe2\x80\x94 Presisi Otomatis Pengamatan Hilal</h3>"
-            "<p>Versi 1.2.0 (Native C++20 / Qt6)</p>"
+            "<p><b>Versi 1.2.0</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Aplikasi observasi dan pembuktian rukyatul hilal terintegrasi dengan pemrosesan citra 16-bit, "
-            "plate solving astrometri bintang, kalkulasi astronomi toposentrik presisi, dan deteksi kecerdasan buatan (YOLO AI) berbasis ONNX Runtime.</p>"
-            "<p>Dikembangkan untuk mendukung sidang isbat dan riset ilmu falak di Indonesia.</p>");
+            "<i>plate solving</i> astrometri bintang, kontrol <b>ASCOM Telescope Mount</b>, kalkulasi astronomi toposentrik presisi, "
+            "dan deteksi kecerdasan buatan (<i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i>) berkoordinat Alt/Az nyata.</p>"
+            "<p><b>Tujuan Pengembangan:</b><br/>"
+            "Perangkat lunak ini dikembangkan sebagai instrumen riset untuk <b>Penelitian Tesis Magister Ilmu Falak</b>, "
+            "guna mendukung observasi lapangan, dokumentasi ilmiah berkoordinat Alt/Az, serta verifikasi rukyatul hilal dan sidang isbat di Indonesia.</p>"
+            "<p><b>Pengembang (Developer):</b><br/>"
+            "<b>Achmad Mauludy Zahron</b><br/>"
+            "Magister Ilmu Falak \xe2\x80\x94 Universitas Islam Negeri Walisongo Semarang</p>");
     } else {
         QMessageBox::about(this, "About Sabit",
             "<h3>Sabit \xe2\x80\x94 Automated Precision for Lunar Sighting</h3>"
-            "<p>Version 1.2.0 (Native C++20 / Qt6)</p>"
-            "<p>Integrated crescent sighting observation application with 16-bit image processing, "
-            "astrometric star plate solving, precision topocentric astronomical calculations, and ONNX Runtime YOLO AI detection.</p>"
-            "<p>Developed for astronomical research and lunar crescent verification.</p>");
+            "<p><b>Version 1.2.0</b> (Native C++20 / Qt 6.8)</p>"
+            "<p>Integrated lunar crescent (<i>hilal</i>) sighting application featuring 16-bit astronomical image processing, "
+            "astrometric star plate solving, <b>ASCOM Telescope Mount</b> integration, precision topocentric ephemeris calculations, "
+            "and <i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i> AI detection with auditable Alt/Az telemetry.</p>"
+            "<p><b>Research Purpose:</b><br/>"
+            "Developed for <b>Master's Thesis Research</b> in Islamic Astronomy (<i>Ilmu Falak</i>), "
+            "supporting field observation, scientifically auditable Alt/Az telemetry, and lunar crescent verification.</p>"
+            "<p><b>Developer:</b><br/>"
+            "<b>Achmad Mauludy Zahron</b><br/>"
+            "Master's Program in Islamic Astronomy (Magister Ilmu Falak) \xe2\x80\x94 Universitas Islam Negeri Walisongo Semarang</p>");
     }
 }
 

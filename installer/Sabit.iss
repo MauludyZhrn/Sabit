@@ -1,12 +1,12 @@
 ; ====================================================================
 ; SABIT - Scientific Astronomical Imaging & Observation Toolkit
 ; Inno Setup 7 Installer Script
-; Author: Mauludy Zahron (Master's Thesis in Ilmu Falak)
+; Author: Achmad Mauludy Zahron (Magister Ilmu Falak, UIN Walisongo Semarang)
 ; ====================================================================
 
 #define MyAppName "SABIT"
 #define MyAppVersion "1.2.0"
-#define MyAppPublisher "Mauludy Zahron"
+#define MyAppPublisher "Achmad Mauludy Zahron"
 #define MyAppURL "https://sabit-landing-page.vercel.app/"
 #define MyAppExeName "Sabit.exe"
 #define MyAppAssocName "SABIT Session Data"

@@ -10,6 +10,7 @@
 #include <QWidget>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QMenu>
 #include <QVBoxLayout>
 
 #include "src/core/frame.h"
@@ -219,6 +220,19 @@ void test_ui_offscreen_lifecycle(int argc, char** argv) {
     TEST_CHECK(controller.active_ai_profile().id == "yolov8s", "Controller default active profile must be yolov8s");
 
     TEST_CHECK(win.histogram_section() != nullptr && win.log_section() != nullptr, "Histogram and System Log sections must exist");
+    TEST_CHECK(win.cameras_menu() != nullptr, "MainWindow cameras_menu must exist");
+    int driver_submenu_count = 0;
+    for (QAction* act : win.cameras_menu()->actions()) {
+        if (QMenu* sub = act->menu()) {
+            ++driver_submenu_count;
+            int non_sep_items = 0;
+            for (QAction* sa : sub->actions()) {
+                if (!sa->isSeparator()) ++non_sep_items;
+            }
+            TEST_CHECK(non_sep_items <= 6, "Each camera driver dropdown must show at most 6 items (5 + More submenu)");
+        }
+    }
+    TEST_CHECK(driver_submenu_count == 4, "Cameras menu must organize drivers into 4 compact cascading submenus");
     TEST_CHECK(win.mount_section() != nullptr && win.mount_panel() != nullptr, "Mount section and MountPanel must exist");
     TEST_CHECK(win.mount_panel()->mount_combo() != nullptr && win.mount_panel()->mount_combo()->count() >= 1,
                "MountPanel must populate at least the virtual simulator mount");
