@@ -40,14 +40,34 @@ public:
 
     static std::vector<CameraId> enumerate_cameras();
 
+    // Pure helpers for HDMI/UVC capability detection and automatic resolution fallback (unit-testable)
+    [[nodiscard]] static std::vector<VideoMode> deduplicate_modes(const std::vector<VideoMode>& raw_modes);
+    [[nodiscard]] static std::vector<VideoMode> build_resolution_fallback_order(
+        const std::vector<VideoMode>& native_modes,
+        int preferred_w = 0,
+        int preferred_h = 0,
+        double preferred_fps = 0.0
+    );
+
 private:
     struct Command {
         CameraSettings settings;
+        bool has_mode_request{false};
         std::shared_ptr<std::promise<core::Result<CameraSettings>>> promise;
     };
 
     void worker_loop();
-    core::Result<CameraSettings> execute_apply_hardware(const CameraSettings& req);
+    core::Result<CameraSettings> execute_apply_hardware(const CameraSettings& req, bool apply_mode = false);
+    bool enumerate_native_modes(IMFSourceReader* pReader, std::vector<VideoMode>& out_raw_modes);
+    bool negotiate_media_type(
+        IMFSourceReader* pReader,
+        const std::vector<VideoMode>& fallback_order,
+        int requested_w,
+        int requested_h,
+        bool& out_fallback_used
+    );
+    bool read_current_media_type(IMFSourceReader* pReader);
+    void update_caps_from_active_mode();
     bool try_reconnect();
     void release_mf_resources();
 
@@ -63,6 +83,16 @@ private:
     bool hw_exp_supported_{false};
     bool hw_gain_supported_{false};
     bool crop_dslr_pillarbox_{false};
+
+    // Detected native modes & separate source vs capture dimensions
+    std::vector<VideoMode> raw_native_modes_;
+    int source_width_{0};
+    int source_height_{0};
+    double source_fps_{0.0};
+    std::string source_pixel_format_;
+    int capture_width_{0};
+    int capture_height_{0};
+    bool resolution_fallback_used_{false};
 
     CameraCaps caps_{};
     CameraSettings active_settings_{};

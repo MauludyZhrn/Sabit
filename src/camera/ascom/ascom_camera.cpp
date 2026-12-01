@@ -569,11 +569,14 @@ void AscomCamera::camera_worker_loop(std::shared_ptr<std::promise<core::Result<C
     HRESULT hr = CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, IID_IDispatch, reinterpret_cast<void**>(&disp));
     pump_sta_messages();
     if (FAILED(hr) || !disp) {
+        char hr_buf[32];
+        std::snprintf(hr_buf, sizeof(hr_buf), "0x%08lX", static_cast<unsigned long>(hr));
+        SABIT_LOG_ERROR("[ASCOM] CoCreateInstance failed for ", prog_id_, " hr=", hr_buf);
         worker_running_.store(false);
         if (open_promise) {
             open_promise->set_value(core::Result<CameraCaps>::err(
                 core::ErrorCode::HardwareError,
-                "Failed to instantiate ASCOM driver COM object: " + prog_id_
+                "Failed to instantiate ASCOM driver COM object: " + prog_id_ + " (HRESULT " + hr_buf + ")"
             ));
         }
         if (should_uninit) CoUninitialize();

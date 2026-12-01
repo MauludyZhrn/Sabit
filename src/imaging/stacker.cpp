@@ -313,6 +313,9 @@ core::Frame LiveStacker::process_frame(const core::Frame& incoming) {
     result.bit_depth = incoming.bit_depth;
     result.timestamp_utc = incoming.timestamp_utc;
     result.clock_sync = incoming.clock_sync;
+    result.source_width = incoming.source_width;
+    result.source_height = incoming.source_height;
+    result.source_fps = incoming.source_fps;
     return result;
 }
 

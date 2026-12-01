@@ -48,6 +48,20 @@ struct Frame {
     Clock::TimePoint timestamp_utc{};
     ClockSync clock_sync{};
 
+    // Actual input source stream metadata (e.g. HDMI/UVC source before crop/binning).
+    // A value <= 0 means identical to the captured frame dimensions.
+    int source_width{0};
+    int source_height{0};
+    double source_fps{0.0};
+
+    [[nodiscard]] int effective_source_width() const noexcept {
+        return source_width > 0 ? source_width : width;
+    }
+
+    [[nodiscard]] int effective_source_height() const noexcept {
+        return source_height > 0 ? source_height : height;
+    }
+
     [[nodiscard]] size_t pixel_count() const noexcept {
         return static_cast<size_t>(width) * static_cast<size_t>(height) * static_cast<size_t>(channels);
     }

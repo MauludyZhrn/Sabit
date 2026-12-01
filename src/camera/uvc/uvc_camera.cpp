@@ -13,9 +13,12 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <set>
+#include <tuple>
 
 #ifndef MF_LOW_LATENCY
 // {9C27891A-ED7A-40E1-88E8-B22727A024EE}
@@ -37,33 +40,6 @@ struct MFScope {
         CoUninitialize();
     }
 };
-
-} // namespace
-
-UvcCamera::UvcCamera() {
-    CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    MFStartup(MF_VERSION);
-}
-
-UvcCamera::~UvcCamera() {
-    close();
-    MFShutdown();
-    CoUninitialize();
-}
-
-void UvcCamera::release_mf_resources() {
-    if (mf_reader_) {
-        reinterpret_cast<IMFSourceReader*>(mf_reader_)->Release();
-        mf_reader_ = nullptr;
-    }
-    if (mf_source_) {
-        reinterpret_cast<IMFMediaSource*>(mf_source_)->Shutdown();
-        reinterpret_cast<IMFMediaSource*>(mf_source_)->Release();
-        mf_source_ = nullptr;
-    }
-}
-
-namespace {
 
 std::string normalize_device_name(std::string s) {
     // Normalize full-width ampersand (\xEF\xBC\x86) to standard ASCII '&'
@@ -93,6 +69,69 @@ std::string wide_to_utf8_clean(const WCHAR* wstr) {
     std::string out(static_cast<size_t>(needed - 1), '\0');
     WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), needed, NULL, NULL);
     return normalize_device_name(out);
+}
+
+std::string subtype_to_string(const GUID& sub) {
+    if (IsEqualGUID(sub, MFVideoFormat_YUY2)) return "YUY2";
+    if (IsEqualGUID(sub, MFVideoFormat_MJPG)) return "MJPG";
+    if (IsEqualGUID(sub, MFVideoFormat_NV12)) return "NV12";
+    if (IsEqualGUID(sub, MFVideoFormat_RGB32)) return "RGB32";
+    if (IsEqualGUID(sub, MFVideoFormat_ARGB32)) return "ARGB32";
+    if (IsEqualGUID(sub, MFVideoFormat_RGB24)) return "RGB24";
+
+    char fcc[5] = {
+        static_cast<char>(sub.Data1 & 0xFF),
+        static_cast<char>((sub.Data1 >> 8) & 0xFF),
+        static_cast<char>((sub.Data1 >> 16) & 0xFF),
+        static_cast<char>((sub.Data1 >> 24) & 0xFF),
+        '\0'
+    };
+    bool printable = true;
+    for (int i = 0; i < 4; ++i) {
+        unsigned char ch = static_cast<unsigned char>(fcc[i]);
+        if (!std::isalnum(ch) && ch != ' ') {
+            printable = false;
+            break;
+        }
+    }
+    if (printable) {
+        std::string s(fcc);
+        while (!s.empty() && s.back() == ' ') s.pop_back();
+        if (!s.empty()) return s;
+    }
+    return "RAW";
+}
+
+int pixel_format_priority(const std::string& fmt) {
+    if (fmt == "YUY2") return 100;
+    if (fmt == "NV12") return 90;
+    if (fmt == "RGB32" || fmt == "ARGB32") return 80;
+    if (fmt == "RGB24") return 75;
+    if (fmt == "MJPG") return 70;
+    if (fmt == "I420" || fmt == "IYUV" || fmt == "UYVY") return 60;
+    return 30;
+}
+
+std::pair<int, int> compute_uvc_capture_dims(int src_w, int src_h, bool crop_dslr_pillarbox) {
+    if (crop_dslr_pillarbox && src_w > 100 && src_h > 100) {
+        int target_w = static_cast<int>(std::round(src_h * 1.5));
+        target_w -= (target_w % 2);
+        if (target_w > 0 && target_w < src_w) {
+            return {target_w, src_h};
+        }
+    }
+    return {src_w, src_h};
+}
+
+void set_mf_frame_rate(IMFMediaType* pType, double fps) {
+    if (!pType || fps < 1.0 || fps > 240.0 || !std::isfinite(fps)) return;
+    double rounded = std::round(fps);
+    if (std::abs(fps - rounded) < 0.05) {
+        MFSetAttributeRatio(pType, MF_MT_FRAME_RATE, static_cast<UINT32>(rounded), 1);
+    } else {
+        UINT32 num = static_cast<UINT32>(std::lround(fps * 1000.0));
+        MFSetAttributeRatio(pType, MF_MT_FRAME_RATE, num, 1000);
+    }
 }
 
 void enum_registry_dshow_filters(HKEY root_key, REGSAM sam_view, std::vector<CameraId>& list, std::set<std::string>& seen_lower) {
@@ -178,6 +217,193 @@ void enum_registry_pnp_video_classes(std::vector<CameraId>& list, std::set<std::
 
 } // namespace
 
+UvcCamera::UvcCamera() {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    MFStartup(MF_VERSION);
+}
+
+UvcCamera::~UvcCamera() {
+    close();
+    MFShutdown();
+    CoUninitialize();
+}
+
+void UvcCamera::release_mf_resources() {
+    if (mf_reader_) {
+        reinterpret_cast<IMFSourceReader*>(mf_reader_)->Release();
+        mf_reader_ = nullptr;
+    }
+    if (mf_source_) {
+        reinterpret_cast<IMFMediaSource*>(mf_source_)->Shutdown();
+        reinterpret_cast<IMFMediaSource*>(mf_source_)->Release();
+        mf_source_ = nullptr;
+    }
+}
+
+std::vector<VideoMode> UvcCamera::deduplicate_modes(const std::vector<VideoMode>& raw_modes) {
+    // Key: (width, height, rounded_fps) -> best VideoMode by pixel format priority
+    std::map<std::tuple<int, int, int>, VideoMode> best_by_key;
+    for (const auto& m : raw_modes) {
+        if (m.width <= 0 || m.height <= 0) continue;
+        VideoMode clean = m;
+        if (!std::isfinite(clean.fps) || clean.fps < 0.0 || clean.fps > 240.0) {
+            clean.fps = 0.0;
+        }
+        int fps_bucket = (clean.fps > 0.5) ? static_cast<int>(std::lround(clean.fps)) : 0;
+        auto key = std::make_tuple(clean.width, clean.height, fps_bucket);
+        auto it = best_by_key.find(key);
+        if (it == best_by_key.end()) {
+            best_by_key.emplace(key, std::move(clean));
+        } else {
+            int p_new = pixel_format_priority(clean.pixel_format);
+            int p_old = pixel_format_priority(it->second.pixel_format);
+            if (p_new > p_old || (p_new == p_old && clean.fps > it->second.fps)) {
+                it->second = std::move(clean);
+            }
+        }
+    }
+
+    std::vector<VideoMode> result;
+    result.reserve(best_by_key.size());
+    for (auto& kv : best_by_key) {
+        result.push_back(std::move(kv.second));
+    }
+
+    std::sort(result.begin(), result.end(), [](const VideoMode& a, const VideoMode& b) {
+        const int64_t area_a = static_cast<int64_t>(a.width) * a.height;
+        const int64_t area_b = static_cast<int64_t>(b.width) * b.height;
+        if (area_a != area_b) return area_a > area_b;
+        if (std::abs(a.fps - b.fps) > 0.25) return a.fps > b.fps;
+        return pixel_format_priority(a.pixel_format) > pixel_format_priority(b.pixel_format);
+    });
+
+    return result;
+}
+
+std::vector<VideoMode> UvcCamera::build_resolution_fallback_order(
+    const std::vector<VideoMode>& native_modes,
+    int preferred_w,
+    int preferred_h,
+    double preferred_fps) {
+
+    std::vector<VideoMode> modes = deduplicate_modes(native_modes);
+
+    // If driver hides native media types, use a graceful multi-resolution ladder down to 480p
+    if (modes.empty()) {
+        std::vector<VideoMode> ladder;
+        if (preferred_w > 0 && preferred_h > 0) {
+            ladder.push_back(VideoMode{
+                preferred_w, preferred_h,
+                (preferred_fps >= 1.0 && preferred_fps <= 240.0) ? preferred_fps : 30.0,
+                "YUY2"
+            });
+        }
+        const VideoMode kDefaults[] = {
+            {1920, 1080, 30.0, "YUY2"},
+            {1280,  720, 30.0, "YUY2"},
+            { 800,  600, 30.0, "YUY2"},
+            { 720,  576, 25.0, "YUY2"},
+            { 720,  480, 30.0, "YUY2"},
+            { 640,  480, 30.0, "YUY2"}
+        };
+        for (const auto& d : kDefaults) {
+            bool exists = false;
+            for (const auto& m : ladder) {
+                if (m.width == d.width && m.height == d.height) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) ladder.push_back(d);
+        }
+        return ladder;
+    }
+
+    auto auto_score = [](const VideoMode& m) -> int {
+        int score = 0;
+        const int64_t area = static_cast<int64_t>(m.width) * m.height;
+
+        // Smooth real-time FPS is essential for live hilal focusing & AI tracking
+        if (m.fps >= 24.0) score += 500;
+        else if (m.fps >= 14.5) score += 360;
+        else if (m.fps <= 0.1) score += 260;
+        else if (m.fps >= 9.5) score += 160;
+
+        // Resolution ranking without assuming 1080p exists (supports 480p-only devices naturally)
+        if (m.width == 1920 && m.height == 1080) score += 400;
+        else if (m.width == 1280 && m.height == 720) score += 340;
+        else if (area > 1920LL * 1080LL) score += 280;
+        else score += std::clamp<int>(static_cast<int>(area / 6000), 60, 360);
+
+        score += pixel_format_priority(m.pixel_format);
+        score += std::clamp<int>(static_cast<int>(std::lround(m.fps)), 0, 60);
+        return score;
+    };
+
+    // Case A: Explicit requested resolution -> exact matches first, then graceful step-down fallback
+    if (preferred_w > 0 && preferred_h > 0) {
+        const int64_t pref_area = static_cast<int64_t>(preferred_w) * preferred_h;
+        std::vector<VideoMode> exact;
+        std::vector<VideoMode> step_down;
+        std::vector<VideoMode> step_up;
+
+        for (const auto& m : modes) {
+            if (m.width == preferred_w && m.height == preferred_h) {
+                exact.push_back(m);
+            } else if (static_cast<int64_t>(m.width) * m.height <= pref_area) {
+                step_down.push_back(m);
+            } else {
+                step_up.push_back(m);
+            }
+        }
+
+        std::sort(exact.begin(), exact.end(), [preferred_fps](const VideoMode& a, const VideoMode& b) {
+            if (preferred_fps >= 1.0) {
+                double da = std::abs(a.fps - preferred_fps);
+                double db = std::abs(b.fps - preferred_fps);
+                if (std::abs(da - db) > 0.25) return da < db;
+            } else if (std::abs(a.fps - b.fps) > 0.25) {
+                return a.fps > b.fps;
+            }
+            return pixel_format_priority(a.pixel_format) > pixel_format_priority(b.pixel_format);
+        });
+
+        std::sort(step_down.begin(), step_down.end(), [&](const VideoMode& a, const VideoMode& b) {
+            int64_t aa = static_cast<int64_t>(a.width) * a.height;
+            int64_t ab = static_cast<int64_t>(b.width) * b.height;
+            if (aa != ab) return aa > ab;
+            return auto_score(a) > auto_score(b);
+        });
+
+        std::sort(step_up.begin(), step_up.end(), [&](const VideoMode& a, const VideoMode& b) {
+            int64_t aa = static_cast<int64_t>(a.width) * a.height;
+            int64_t ab = static_cast<int64_t>(b.width) * b.height;
+            if (aa != ab) return aa < ab;
+            return auto_score(a) > auto_score(b);
+        });
+
+        std::vector<VideoMode> ordered;
+        ordered.reserve(modes.size());
+        ordered.insert(ordered.end(), exact.begin(), exact.end());
+        ordered.insert(ordered.end(), step_down.begin(), step_down.end());
+        ordered.insert(ordered.end(), step_up.begin(), step_up.end());
+        return ordered;
+    }
+
+    // Case B: Automatic mode selection based purely on device-advertised native modes
+    std::sort(modes.begin(), modes.end(), [&](const VideoMode& a, const VideoMode& b) {
+        int sa = auto_score(a);
+        int sb = auto_score(b);
+        if (sa != sb) return sa > sb;
+        int64_t aa = static_cast<int64_t>(a.width) * a.height;
+        int64_t ab = static_cast<int64_t>(b.width) * b.height;
+        if (aa != ab) return aa > ab;
+        return a.fps > b.fps;
+    });
+
+    return modes;
+}
+
 std::vector<CameraId> UvcCamera::enumerate_cameras() {
     std::vector<CameraId> list;
     std::set<std::string> seen_lower;
@@ -261,10 +487,246 @@ std::vector<CameraId> UvcCamera::enumerate_cameras() {
     return list;
 }
 
+bool UvcCamera::enumerate_native_modes(IMFSourceReader* pReader, std::vector<VideoMode>& out_raw_modes) {
+    out_raw_modes.clear();
+    if (!pReader) return false;
+
+    DWORD native_idx = 0;
+    IMFMediaType* pNative = nullptr;
+    while (SUCCEEDED(pReader->GetNativeMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), native_idx++, &pNative)) && pNative) {
+        UINT32 nw = 0, nh = 0;
+        if (SUCCEEDED(MFGetAttributeSize(pNative, MF_MT_FRAME_SIZE, &nw, &nh)) && nw > 0 && nh > 0) {
+            UINT32 fr_num = 0, fr_den = 1;
+            double fps = 0.0;
+            if (SUCCEEDED(MFGetAttributeRatio(pNative, MF_MT_FRAME_RATE, &fr_num, &fr_den)) && fr_den > 0 && fr_num > 0) {
+                fps = static_cast<double>(fr_num) / static_cast<double>(fr_den);
+            }
+            GUID n_sub = GUID_NULL;
+            std::string fmt = "RAW";
+            if (SUCCEEDED(pNative->GetGUID(MF_MT_SUBTYPE, &n_sub))) {
+                fmt = subtype_to_string(n_sub);
+            }
+            out_raw_modes.push_back(VideoMode{
+                static_cast<int>(nw),
+                static_cast<int>(nh),
+                fps,
+                std::move(fmt)
+            });
+        }
+        pNative->Release();
+        pNative = nullptr;
+    }
+
+    return !out_raw_modes.empty();
+}
+
+bool UvcCamera::negotiate_media_type(
+    IMFSourceReader* pReader,
+    const std::vector<VideoMode>& fallback_order,
+    int requested_w,
+    int requested_h,
+    bool& out_fallback_used) {
+
+    out_fallback_used = false;
+    if (!pReader) return false;
+
+    const GUID kPreferredOutputs[] = {
+        MFVideoFormat_YUY2,
+        MFVideoFormat_RGB32,
+        MFVideoFormat_RGB24,
+        MFVideoFormat_NV12
+    };
+
+    for (size_t idx = 0; idx < fallback_order.size(); ++idx) {
+        const auto& cand = fallback_order[idx];
+        if (cand.width <= 0 || cand.height <= 0) continue;
+
+        bool configured = false;
+
+        // Pass 1: Configure explicit frame size + frame rate (then retry without explicit FPS if rejected)
+        for (int pass = 0; pass < 2 && !configured; ++pass) {
+            const bool apply_fps = (pass == 0 && cand.fps >= 1.0);
+            if (pass == 0 && !apply_fps) continue;
+
+            for (const GUID& out_sub : kPreferredOutputs) {
+                IMFMediaType* pType = nullptr;
+                if (FAILED(MFCreateMediaType(&pType)) || !pType) continue;
+
+                pType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                pType->SetGUID(MF_MT_SUBTYPE, out_sub);
+                MFSetAttributeSize(pType, MF_MT_FRAME_SIZE, static_cast<UINT32>(cand.width), static_cast<UINT32>(cand.height));
+                if (apply_fps) {
+                    set_mf_frame_rate(pType, cand.fps);
+                }
+
+                HRESULT hr = pReader->SetCurrentMediaType(
+                    static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+                    NULL,
+                    pType
+                );
+                pType->Release();
+
+                if (SUCCEEDED(hr)) {
+                    configured = true;
+                    break;
+                }
+            }
+        }
+
+        // Pass 2: If custom decoded output failed for this resolution, bind directly to matching native media type
+        if (!configured) {
+            DWORD n_idx = 0;
+            IMFMediaType* pNative = nullptr;
+            while (SUCCEEDED(pReader->GetNativeMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), n_idx++, &pNative)) && pNative) {
+                UINT32 nw = 0, nh = 0;
+                if (SUCCEEDED(MFGetAttributeSize(pNative, MF_MT_FRAME_SIZE, &nw, &nh)) &&
+                    static_cast<int>(nw) == cand.width && static_cast<int>(nh) == cand.height) {
+                    if (SUCCEEDED(pReader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), NULL, pNative))) {
+                        // Try asking MF Video Processor to deliver RGB32/YUY2 at the same frame size
+                        for (const GUID& dec_sub : {MFVideoFormat_YUY2, MFVideoFormat_RGB32, MFVideoFormat_NV12}) {
+                            IMFMediaType* pDec = nullptr;
+                            if (SUCCEEDED(MFCreateMediaType(&pDec)) && pDec) {
+                                pDec->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                                pDec->SetGUID(MF_MT_SUBTYPE, dec_sub);
+                                MFSetAttributeSize(pDec, MF_MT_FRAME_SIZE, nw, nh);
+                                HRESULT hr_dec = pReader->SetCurrentMediaType(
+                                    static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), NULL, pDec);
+                                pDec->Release();
+                                if (SUCCEEDED(hr_dec)) break;
+                            }
+                        }
+                        configured = true;
+                        pNative->Release();
+                        break;
+                    }
+                }
+                pNative->Release();
+                pNative = nullptr;
+            }
+        }
+
+        if (configured) {
+            if (requested_w > 0 && requested_h > 0) {
+                out_fallback_used = (cand.width != requested_w || cand.height != requested_h);
+            } else {
+                out_fallback_used = (idx > 0);
+            }
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool UvcCamera::read_current_media_type(IMFSourceReader* pReader) {
+    if (!pReader) return false;
+
+    IMFMediaType* pCurType = nullptr;
+    if (FAILED(pReader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &pCurType)) || !pCurType) {
+        return false;
+    }
+
+    UINT32 width = 0;
+    UINT32 height = 0;
+    if (SUCCEEDED(MFGetAttributeSize(pCurType, MF_MT_FRAME_SIZE, &width, &height)) && width > 0 && height > 0) {
+        source_width_ = static_cast<int>(width);
+        source_height_ = static_cast<int>(height);
+    }
+
+    UINT32 fr_num = 0, fr_den = 1;
+    double detected_fps = 0.0;
+    if (SUCCEEDED(MFGetAttributeRatio(pCurType, MF_MT_FRAME_RATE, &fr_num, &fr_den)) && fr_den > 0 && fr_num > 0) {
+        detected_fps = static_cast<double>(fr_num) / static_cast<double>(fr_den);
+    }
+    if (detected_fps < 0.5 && !caps_.supported_modes.empty()) {
+        for (const auto& m : caps_.supported_modes) {
+            if (m.width == source_width_ && m.height == source_height_ && m.fps >= 0.5) {
+                detected_fps = m.fps;
+                break;
+            }
+        }
+    }
+    source_fps_ = detected_fps;
+
+    video_format_ = 0;
+    source_pixel_format_ = "AUTO";
+    GUID subtype = GUID_NULL;
+    if (SUCCEEDED(pCurType->GetGUID(MF_MT_SUBTYPE, &subtype))) {
+        source_pixel_format_ = subtype_to_string(subtype);
+        if (IsEqualGUID(subtype, MFVideoFormat_RGB32) || IsEqualGUID(subtype, MFVideoFormat_ARGB32)) {
+            video_format_ = 1;
+        } else if (IsEqualGUID(subtype, MFVideoFormat_RGB24)) {
+            video_format_ = 2;
+        } else if (IsEqualGUID(subtype, MFVideoFormat_YUY2)) {
+            video_format_ = 3;
+        } else if (IsEqualGUID(subtype, MFVideoFormat_NV12)) {
+            video_format_ = 4;
+        }
+    }
+
+    default_stride_ = 0;
+    UINT32 stride_u32 = 0;
+    if (SUCCEEDED(pCurType->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride_u32))) {
+        default_stride_ = static_cast<INT32>(stride_u32);
+    }
+
+    pCurType->Release();
+
+    auto [cap_w, cap_h] = compute_uvc_capture_dims(source_width_, source_height_, crop_dslr_pillarbox_);
+    capture_width_ = cap_w;
+    capture_height_ = cap_h;
+
+    return (source_width_ > 0 && source_height_ > 0);
+}
+
+void UvcCamera::update_caps_from_active_mode() {
+    caps_.supported_modes = deduplicate_modes(raw_native_modes_);
+
+    // Ensure the active negotiated mode is always represented in supported_modes
+    if (source_width_ > 0 && source_height_ > 0) {
+        bool found = false;
+        for (const auto& m : caps_.supported_modes) {
+            if (m.width == source_width_ && m.height == source_height_) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            caps_.supported_modes.push_back(VideoMode{
+                source_width_, source_height_, source_fps_, source_pixel_format_
+            });
+            caps_.supported_modes = deduplicate_modes(caps_.supported_modes);
+        }
+    }
+
+    int max_w = source_width_;
+    int max_h = source_height_;
+    int64_t max_area = static_cast<int64_t>(max_w) * max_h;
+    for (const auto& m : caps_.supported_modes) {
+        int64_t a = static_cast<int64_t>(m.width) * m.height;
+        if (a > max_area) {
+            max_area = a;
+            max_w = m.width;
+            max_h = m.height;
+        }
+    }
+
+    caps_.max_width = max_w > 0 ? max_w : 640;
+    caps_.max_height = max_h > 0 ? max_h : 480;
+    caps_.active_source_width = source_width_;
+    caps_.active_source_height = source_height_;
+    caps_.active_source_fps = source_fps_;
+    caps_.active_pixel_format = source_pixel_format_;
+    caps_.resolution_fallback_used = resolution_fallback_used_;
+    caps_.capabilities.can_select_resolution = (caps_.supported_modes.size() > 1);
+}
+
 core::Result<CameraCaps> UvcCamera::open(const CameraId& id) {
+    stop();
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (is_open_) {
-        close();
+        release_mf_resources();
+        is_open_ = false;
     }
 
     int requested_idx = -1;
@@ -351,7 +813,7 @@ core::Result<CameraCaps> UvcCamera::open(const CameraId& id) {
 
     IMFAttributes* pReaderAttrs = nullptr;
     if (SUCCEEDED(MFCreateAttributes(&pReaderAttrs, 4))) {
-        pReaderAttrs->SetUINT32(MF_LOW_LATENCY, TRUE); // Zero-latency buffering (equivalent to CAP_PROP_BUFFERSIZE = 1)
+        pReaderAttrs->SetUINT32(MF_LOW_LATENCY, TRUE);
         pReaderAttrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
         pReaderAttrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
     }
@@ -365,91 +827,44 @@ core::Result<CameraCaps> UvcCamera::open(const CameraId& id) {
     }
     mf_reader_ = pReader;
 
-    // Scan native formats: prioritize 1080p 60fps/30fps YUY2 or MJPG, then highest resolution
-    DWORD native_idx = 0;
-    IMFMediaType* pNative = nullptr;
-    UINT32 best_w = 0, best_h = 0;
-    int best_score = -1;
+    // 1. Automatic HDMI/UVC resolution & frame-rate detection from device native media types
+    raw_native_modes_.clear();
+    source_width_ = 0;
+    source_height_ = 0;
+    source_fps_ = 0.0;
+    source_pixel_format_.clear();
+    capture_width_ = 0;
+    capture_height_ = 0;
+    resolution_fallback_used_ = false;
 
-    while (SUCCEEDED(pReader->GetNativeMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), native_idx++, &pNative))) {
-        UINT32 nw = 0, nh = 0;
-        MFGetAttributeSize(pNative, MF_MT_FRAME_SIZE, &nw, &nh);
-        UINT32 fr_num = 0, fr_den = 1;
-        MFGetAttributeRatio(pNative, MF_MT_FRAME_RATE, &fr_num, &fr_den);
-        double fps = (fr_den > 0) ? (static_cast<double>(fr_num) / fr_den) : 30.0;
-        GUID n_sub = GUID_NULL;
-        pNative->GetGUID(MF_MT_SUBTYPE, &n_sub);
+    enumerate_native_modes(pReader, raw_native_modes_);
+    caps_.supported_modes = deduplicate_modes(raw_native_modes_);
 
-        int score = 0;
-        if (IsEqualGUID(n_sub, MFVideoFormat_YUY2)) score += 1000;
-        else if (IsEqualGUID(n_sub, MFVideoFormat_MJPG)) score += 850;
-        else if (IsEqualGUID(n_sub, MFVideoFormat_NV12)) score += 600;
-        else if (IsEqualGUID(n_sub, MFVideoFormat_RGB32) || IsEqualGUID(n_sub, MFVideoFormat_RGB24)) score += 400;
+    // 2. Automatic negotiation with graceful multi-resolution fallback (supports 480p-only devices cleanly)
+    auto fallback_order = build_resolution_fallback_order(raw_native_modes_, 0, 0, 0.0);
+    bool fallback_used = false;
+    negotiate_media_type(pReader, fallback_order, 0, 0, fallback_used);
+    resolution_fallback_used_ = fallback_used;
 
-        if (nw == 1920 && nh == 1080) score += 600;
-        else if (nw == 1280 && nh == 720) score += 300;
-        else score += std::clamp<int>(static_cast<int>(nw * nh / 10000), 0, 250);
-
-        if (fps >= 59.0) score += 200;
-        else if (fps >= 29.0) score += 100;
-
-        if (score > best_score) {
-            best_score = score;
-            best_w = nw;
-            best_h = nh;
+    // 3. Query actual negotiated HDMI/UVC resolution, FPS, pixel format, and stride
+    if (!read_current_media_type(pReader)) {
+        if (!fallback_order.empty()) {
+            source_width_ = fallback_order.front().width;
+            source_height_ = fallback_order.front().height;
+            source_fps_ = fallback_order.front().fps;
+            source_pixel_format_ = fallback_order.front().pixel_format;
+        } else {
+            source_width_ = 640;
+            source_height_ = 480;
+            source_fps_ = 30.0;
+            source_pixel_format_ = "AUTO";
         }
-        pNative->Release();
+        auto [cw, ch] = compute_uvc_capture_dims(source_width_, source_height_, crop_dslr_pillarbox_);
+        capture_width_ = cw;
+        capture_height_ = ch;
     }
 
-    // Explicitly configure YUY2, RGB32, RGB24, or NV12 with the optimal resolution
-    IMFMediaType* pType = nullptr;
-    if (SUCCEEDED(MFCreateMediaType(&pType))) {
-        pType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        if (best_w > 0 && best_h > 0) {
-            MFSetAttributeSize(pType, MF_MT_FRAME_SIZE, best_w, best_h);
-        }
-        pType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_YUY2);
-        if (FAILED(pReader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), NULL, pType))) {
-            pType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-            if (FAILED(pReader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), NULL, pType))) {
-                pType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB24);
-                if (FAILED(pReader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), NULL, pType))) {
-                    pType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-                    pReader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), NULL, pType);
-                }
-            }
-        }
-        pType->Release();
-    }
-
-    // Query current resolution, subtype, and stride
-    UINT32 width = 1280;
-    UINT32 height = 720;
-    video_format_ = 0;
-    default_stride_ = 0;
-    IMFMediaType* pCurType = nullptr;
-    if (SUCCEEDED(pReader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &pCurType))) {
-        MFGetAttributeSize(pCurType, MF_MT_FRAME_SIZE, &width, &height);
-        GUID subtype = GUID_NULL;
-        if (SUCCEEDED(pCurType->GetGUID(MF_MT_SUBTYPE, &subtype))) {
-            if (IsEqualGUID(subtype, MFVideoFormat_RGB32) || IsEqualGUID(subtype, MFVideoFormat_ARGB32)) {
-                video_format_ = 1;
-            } else if (IsEqualGUID(subtype, MFVideoFormat_RGB24)) {
-                video_format_ = 2;
-            } else if (IsEqualGUID(subtype, MFVideoFormat_YUY2)) {
-                video_format_ = 3;
-            } else if (IsEqualGUID(subtype, MFVideoFormat_NV12)) {
-                video_format_ = 4;
-            }
-        }
-        UINT32 stride_u32 = 0;
-        if (SUCCEEDED(pCurType->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride_u32))) {
-            default_stride_ = static_cast<INT32>(stride_u32);
-        }
-        pCurType->Release();
-    }
-
-    // Probe hardware IAMCameraControl / IAMVideoProcAmp capabilities
+    // 4. Probe hardware IAMCameraControl / IAMVideoProcAmp capabilities
     hw_exp_supported_ = false;
     hw_gain_supported_ = false;
     {
@@ -474,9 +889,7 @@ core::Result<CameraCaps> UvcCamera::open(const CameraId& id) {
     caps_.model = device_name_;
     caps_.serial = "UVC-" + std::to_string(device_index_);
     caps_.driver = "uvc";
-    caps_.sdk_version = "MediaFoundation-1.0";
-    caps_.max_width = static_cast<int>(width);
-    caps_.max_height = static_cast<int>(height);
+    caps_.sdk_version = "MediaFoundation-2.0";
     caps_.min_exposure_us = 1000;
     caps_.max_exposure_us = 1000000;
     caps_.min_gain = 0.0;
@@ -499,7 +912,11 @@ core::Result<CameraCaps> UvcCamera::open(const CameraId& id) {
     caps_.capabilities.can_auto_gain = hw_gain_supported_;
     caps_.capabilities.can_crop_dslr_aspect = true;
 
-    active_settings_.exposure_us = 33333; // ~30 fps nominal
+    update_caps_from_active_mode();
+
+    active_settings_.exposure_us = (source_fps_ >= 1.0)
+        ? static_cast<int64_t>(std::lround(1000000.0 / source_fps_))
+        : 33333;
     active_settings_.auto_exposure = false;
     active_settings_.gain = 0.0;
     active_settings_.auto_gain = false;
@@ -507,10 +924,23 @@ core::Result<CameraCaps> UvcCamera::open(const CameraId& id) {
     active_settings_.wb_blue = 50;
     active_settings_.binning = 1;
     active_settings_.bit_depth = 8;
-    active_settings_.roi = Roi{0, 0, caps_.max_width, caps_.max_height};
+    active_settings_.roi = Roi{0, 0, source_width_, source_height_};
+    active_settings_.target_width = source_width_;
+    active_settings_.target_height = source_height_;
+    active_settings_.target_fps = source_fps_;
 
     is_open_ = true;
     is_disconnected_.store(false);
+
+    char log_buf[320];
+    std::snprintf(log_buf, sizeof(log_buf),
+        "UVC/HDMI connected '%s': detected %zu native modes | active Src=%dx%d @ %.1f fps (%s) | Cap=%dx%d%s",
+        device_name_.c_str(),
+        caps_.supported_modes.size(),
+        source_width_, source_height_, source_fps_, source_pixel_format_.c_str(),
+        capture_width_, capture_height_,
+        resolution_fallback_used_ ? " [Auto-Fallback]" : "");
+    SABIT_LOG_INFO(log_buf);
 
     return core::Result<CameraCaps>::ok(caps_);
 }
@@ -519,6 +949,14 @@ void UvcCamera::close() {
     stop();
     std::lock_guard<std::mutex> lock(state_mutex_);
     release_mf_resources();
+    raw_native_modes_.clear();
+    source_width_ = 0;
+    source_height_ = 0;
+    source_fps_ = 0.0;
+    source_pixel_format_.clear();
+    capture_width_ = 0;
+    capture_height_ = 0;
+    resolution_fallback_used_ = false;
     is_open_ = false;
 }
 
@@ -535,15 +973,22 @@ CameraStatus UvcCamera::status() const {
     st.actual_fps = actual_fps_;
     st.frames_captured = frames_captured_;
     st.frames_dropped_hw = frames_dropped_hw_;
+    st.source_width = source_width_;
+    st.source_height = source_height_;
+    st.source_fps = source_fps_;
+    st.source_pixel_format = source_pixel_format_;
+    st.capture_width = capture_width_;
+    st.capture_height = capture_height_;
     return st;
 }
 
-core::Result<CameraSettings> UvcCamera::execute_apply_hardware(const CameraSettings& req) {
+core::Result<CameraSettings> UvcCamera::execute_apply_hardware(const CameraSettings& req, bool apply_mode) {
     if (!is_open_ || !mf_source_) {
         return core::Result<CameraSettings>::err(core::Error(core::ErrorCode::InvalidState, "Camera not open"));
     }
 
     IMFMediaSource* pSource = reinterpret_cast<IMFMediaSource*>(mf_source_);
+    IMFSourceReader* pReader = reinterpret_cast<IMFSourceReader*>(mf_reader_);
 
     if (req.wb_red.has_value()) {
         active_settings_.wb_red = std::clamp(*req.wb_red, 0, 100);
@@ -566,9 +1011,49 @@ core::Result<CameraSettings> UvcCamera::execute_apply_hardware(const CameraSetti
     if (req.crop_dslr_pillarbox.has_value()) {
         crop_dslr_pillarbox_ = *req.crop_dslr_pillarbox;
         active_settings_.crop_dslr_pillarbox = crop_dslr_pillarbox_;
+        auto [cw, ch] = compute_uvc_capture_dims(source_width_, source_height_, crop_dslr_pillarbox_);
+        capture_width_ = cw;
+        capture_height_ = ch;
     }
 
-    // Only apply hardware calls if hardware exposure is genuinely supported (prevents driver freezes on webcams/capture cards)
+    // Live HDMI/UVC resolution & FPS mode switch with automatic fallback
+    if (apply_mode && pReader && req.target_width.has_value() && req.target_height.has_value()) {
+        const int req_w = std::max(0, *req.target_width);
+        const int req_h = std::max(0, *req.target_height);
+        const double req_fps = req.target_fps.value_or(0.0);
+
+        const bool auto_mode = (req_w == 0 || req_h == 0);
+        const bool differs = auto_mode ||
+            (req_w != source_width_) ||
+            (req_h != source_height_) ||
+            (req_fps >= 1.0 && std::abs(req_fps - source_fps_) > 0.8);
+
+        if (differs) {
+            pReader->Flush(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM));
+            auto order = build_resolution_fallback_order(raw_native_modes_, req_w, req_h, req_fps);
+            bool fallback_used = false;
+            negotiate_media_type(pReader, order, req_w, req_h, fallback_used);
+            resolution_fallback_used_ = fallback_used;
+            read_current_media_type(pReader);
+            update_caps_from_active_mode();
+
+            active_settings_.target_width = source_width_;
+            active_settings_.target_height = source_height_;
+            active_settings_.target_fps = source_fps_;
+            active_settings_.roi = Roi{0, 0, source_width_, source_height_};
+
+            char mode_buf[256];
+            std::snprintf(mode_buf, sizeof(mode_buf),
+                "UVC/HDMI mode applied: requested %dx%d @ %.1f fps -> active Src=%dx%d @ %.1f fps (%s) | Cap=%dx%d%s",
+                req_w, req_h, req_fps,
+                source_width_, source_height_, source_fps_, source_pixel_format_.c_str(),
+                capture_width_, capture_height_,
+                resolution_fallback_used_ ? " [Fallback]" : "");
+            SABIT_LOG_INFO(mode_buf);
+        }
+    }
+
+    // Only apply hardware calls if hardware exposure is genuinely supported
     if (hw_exp_supported_) {
         IAMCameraControl* pCamControl = nullptr;
         if (SUCCEEDED(pSource->QueryInterface(IID_PPV_ARGS(&pCamControl))) && pCamControl) {
@@ -608,6 +1093,8 @@ core::Result<CameraSettings> UvcCamera::apply(const CameraSettings& settings) {
         return core::Result<CameraSettings>::err(core::Error(core::ErrorCode::InvalidState, "UVC Camera is not connected"));
     }
 
+    const bool mode_requested = settings.target_width.has_value() && settings.target_height.has_value();
+
     if (is_streaming_.load()) {
         std::lock_guard<std::mutex> lock(cmd_mutex_);
         if (settings.wb_red.has_value()) {
@@ -632,21 +1119,28 @@ core::Result<CameraSettings> UvcCamera::apply(const CameraSettings& settings) {
             crop_dslr_pillarbox_ = *settings.crop_dslr_pillarbox;
             active_settings_.crop_dslr_pillarbox = crop_dslr_pillarbox_;
         }
+        if (mode_requested) {
+            active_settings_.target_width = settings.target_width;
+            active_settings_.target_height = settings.target_height;
+            active_settings_.target_fps = settings.target_fps;
+        }
 
-        // Coalesce pending commands so rapid slider movements never backlog hardware I/O
+        // Preserve any pending resolution switch flag when coalescing rapid slider edits
+        bool pending_mode = mode_requested;
         while (!cmd_queue_.empty()) {
             auto stale = std::move(cmd_queue_.front());
             cmd_queue_.pop();
+            if (stale.has_mode_request) pending_mode = true;
             if (stale.promise) {
                 stale.promise->set_value(core::Result<CameraSettings>::ok(active_settings_));
             }
         }
-        cmd_queue_.push(Command{active_settings_, nullptr});
+        cmd_queue_.push(Command{active_settings_, pending_mode, nullptr});
         return core::Result<CameraSettings>::ok(active_settings_);
     }
 
     std::lock_guard<std::mutex> lock(state_mutex_);
-    return execute_apply_hardware(settings);
+    return execute_apply_hardware(settings, mode_requested);
 }
 
 core::Result<void> UvcCamera::start(FrameCallback on_frame) {
@@ -681,6 +1175,7 @@ void UvcCamera::stop() {
 
 bool UvcCamera::try_reconnect() {
     const int delays_sec[] = {1, 2, 4, 8, 8};
+    const CameraSettings saved_settings = active_settings_;
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (!is_streaming_.load()) return false;
         SABIT_LOG_INFO("Reconnecting UVC Camera in ", delays_sec[attempt], " s (attempt ", attempt + 1, "/5)...");
@@ -689,16 +1184,83 @@ bool UvcCamera::try_reconnect() {
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             release_mf_resources();
+            is_open_ = false;
         }
 
         CameraId id{.driver = "uvc", .id = std::to_string(device_index_), .name = device_name_};
-        auto res = open(id);
-        if (res.is_ok()) {
-            SABIT_LOG_INFO("UVC Camera reconnected successfully!");
-            execute_apply_hardware(active_settings_);
-            is_disconnected_.store(false);
-            return true;
+        // Note: cannot call open() directly here because open() calls stop() which would join our own worker thread!
+        // Re-activate MF resources inline safely.
+        IMFAttributes* pAttributes = nullptr;
+        if (FAILED(MFCreateAttributes(&pAttributes, 1)) || !pAttributes) continue;
+        pAttributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+        IMFActivate** ppDevices = nullptr;
+        UINT32 count = 0;
+        HRESULT hr = MFEnumDeviceSources(pAttributes, &ppDevices, &count);
+        pAttributes->Release();
+        if (FAILED(hr) || count == 0) continue;
+
+        int matched = -1;
+        std::string key = lower_ascii(device_name_);
+        for (UINT32 i = 0; i < count; ++i) {
+            WCHAR* wname = nullptr;
+            UINT32 len = 0;
+            if (SUCCEEDED(ppDevices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &wname, &len)) && wname) {
+                std::string clean = wide_to_utf8_clean(wname);
+                CoTaskMemFree(wname);
+                if (!key.empty() && lower_ascii(clean) == key) {
+                    matched = static_cast<int>(i);
+                    break;
+                }
+            }
         }
+        if (matched < 0 && device_index_ >= 0 && static_cast<UINT32>(device_index_) < count) {
+            matched = device_index_;
+        }
+
+        IMFMediaSource* pSource = nullptr;
+        if (matched >= 0) {
+            hr = ppDevices[matched]->ActivateObject(IID_PPV_ARGS(&pSource));
+        }
+        for (UINT32 i = 0; i < count; ++i) ppDevices[i]->Release();
+        CoTaskMemFree(ppDevices);
+        if (matched < 0 || FAILED(hr) || !pSource) continue;
+
+        IMFAttributes* pReaderAttrs = nullptr;
+        if (SUCCEEDED(MFCreateAttributes(&pReaderAttrs, 4)) && pReaderAttrs) {
+            pReaderAttrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+            pReaderAttrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+            pReaderAttrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+        }
+        IMFSourceReader* pReader = nullptr;
+        hr = MFCreateSourceReaderFromMediaSource(pSource, pReaderAttrs, &pReader);
+        if (pReaderAttrs) pReaderAttrs->Release();
+        if (FAILED(hr) || !pReader) {
+            pSource->Shutdown();
+            pSource->Release();
+            continue;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            mf_source_ = pSource;
+            mf_reader_ = pReader;
+            is_open_ = true;
+            enumerate_native_modes(pReader, raw_native_modes_);
+            int pref_w = saved_settings.target_width.value_or(0);
+            int pref_h = saved_settings.target_height.value_or(0);
+            double pref_fps = saved_settings.target_fps.value_or(0.0);
+            auto order = build_resolution_fallback_order(raw_native_modes_, pref_w, pref_h, pref_fps);
+            bool fb = false;
+            negotiate_media_type(pReader, order, pref_w, pref_h, fb);
+            resolution_fallback_used_ = fb;
+            read_current_media_type(pReader);
+            update_caps_from_active_mode();
+            execute_apply_hardware(saved_settings, false);
+        }
+
+        SABIT_LOG_INFO("UVC Camera reconnected successfully! Src=", source_width_, "x", source_height_, " @ ", source_fps_, " fps");
+        is_disconnected_.store(false);
+        return true;
     }
     return false;
 }
@@ -711,12 +1273,8 @@ void UvcCamera::worker_loop() {
     uint64_t frames_in_second = 0;
     uint64_t seq = 0;
 
-    const int width = caps_.max_width;
-    const int height = caps_.max_height;
-    const size_t pixel_count = static_cast<size_t>(width) * height;
-
     while (is_streaming_.load()) {
-        // 1. Process queued commands
+        // 1. Process queued commands (exposure, gain, WB, crop, and live resolution switches)
         {
             std::unique_lock<std::mutex> lock(cmd_mutex_);
             while (!cmd_queue_.empty()) {
@@ -724,7 +1282,11 @@ void UvcCamera::worker_loop() {
                 cmd_queue_.pop();
                 lock.unlock();
 
-                auto res = execute_apply_hardware(cmd.settings);
+                core::Result<CameraSettings> res = core::Result<CameraSettings>::ok(active_settings_);
+                {
+                    std::lock_guard<std::mutex> state_lock(state_mutex_);
+                    res = execute_apply_hardware(cmd.settings, cmd.has_mode_request);
+                }
                 if (cmd.promise) {
                     cmd.promise->set_value(res);
                 }
@@ -748,7 +1310,27 @@ void UvcCamera::worker_loop() {
             &pSample
         );
 
+        // Handle dynamic HDMI source resolution/format changes cleanly without stalling or corrupting memory
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+            std::lock_guard<std::mutex> state_lock(state_mutex_);
+            if (read_current_media_type(pReader)) {
+                update_caps_from_active_mode();
+                char chg_buf[256];
+                std::snprintf(chg_buf, sizeof(chg_buf),
+                    "HDMI/UVC stream changed dynamically: Src=%dx%d @ %.1f fps (%s) | Cap=%dx%d",
+                    source_width_, source_height_, source_fps_, source_pixel_format_.c_str(),
+                    capture_width_, capture_height_);
+                SABIT_LOG_INFO(chg_buf);
+            }
+            if (pSample) {
+                pSample->Release();
+                pSample = nullptr;
+            }
+            continue;
+        }
+
         if (flags & MF_SOURCE_READERF_STREAMTICK) {
+            if (pSample) pSample->Release();
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             continue;
         }
@@ -773,30 +1355,58 @@ void UvcCamera::worker_loop() {
         }
 
         if (pSample) {
+            // Snapshot current negotiated stream parameters (always reflects live switches & HDMI signal changes)
+            int width = 0;
+            int height = 0;
+            double cur_source_fps = 0.0;
+            int cur_video_format = 0;
+            int cur_default_stride = 0;
+            bool cur_crop_32 = false;
+            CameraSettings cur_settings{};
+            {
+                std::lock_guard<std::mutex> state_lock(state_mutex_);
+                width = source_width_;
+                height = source_height_;
+                cur_source_fps = source_fps_;
+                cur_video_format = video_format_;
+                cur_default_stride = default_stride_;
+                cur_crop_32 = crop_dslr_pillarbox_;
+                cur_settings = active_settings_;
+            }
+
+            if (width <= 0 || height <= 0) {
+                pSample->Release();
+                continue;
+            }
+            const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
+
             IMFMediaBuffer* pBuffer = nullptr;
             if (SUCCEEDED(pSample->ConvertToContiguousBuffer(&pBuffer)) && pBuffer) {
                 BYTE* pData = nullptr;
                 DWORD maxLen = 0, currentLen = 0;
-                if (SUCCEEDED(pBuffer->Lock(&pData, &maxLen, &currentLen)) && pData) {
+                if (SUCCEEDED(pBuffer->Lock(&pData, &maxLen, &currentLen)) && pData && currentLen > 0) {
                     core::Frame frame = core::Frame::create_allocated(width, height, 3, 16);
                     frame.seq = ++seq;
                     frame.bayer = core::BayerPattern::None;
+                    frame.source_width = width;
+                    frame.source_height = height;
+                    frame.source_fps = cur_source_fps;
                     uint16_t* dst = frame.pixels.get();
 
-                    // Compute software WB + fallback exposure/gain multipliers (for virtual webcams like Iriun)
-                    float wb_r_mult = 1.0f + (active_settings_.wb_red.value_or(50) - 50) * 0.016f;
-                    float wb_b_mult = 1.0f + (active_settings_.wb_blue.value_or(50) - 50) * 0.016f;
+                    // Compute software WB + fallback exposure/gain multipliers
+                    float wb_r_mult = 1.0f + (cur_settings.wb_red.value_or(50) - 50) * 0.016f;
+                    float wb_b_mult = 1.0f + (cur_settings.wb_blue.value_or(50) - 50) * 0.016f;
                     float exp_gain_mult = 1.0f;
 
-                    if (!active_settings_.auto_gain.value_or(false)) {
-                        double g_db = active_settings_.gain.value_or(0.0);
+                    if (!cur_settings.auto_gain.value_or(false)) {
+                        double g_db = cur_settings.gain.value_or(0.0);
                         if (g_db > 0.1) {
                             float div = hw_gain_supported_ ? 300.0f : 200.0f;
                             exp_gain_mult *= std::pow(10.0f, static_cast<float>(g_db) / div);
                         }
                     }
-                    if (!active_settings_.auto_exposure.value_or(false)) {
-                        int64_t exp_us = active_settings_.exposure_us.value_or(33333);
+                    if (!cur_settings.auto_exposure.value_or(false)) {
+                        int64_t exp_us = cur_settings.exposure_us.value_or(33333);
                         float ratio = static_cast<float>(exp_us) / 33333.0f;
                         if (!hw_exp_supported_) {
                             exp_gain_mult *= std::clamp(std::sqrt(ratio), 0.12f, 6.0f);
@@ -823,12 +1433,14 @@ void UvcCamera::worker_loop() {
                         dst[px_idx * 3 + 2] = static_cast<uint16_t>((b8 << 8) | b8);
                     };
 
-                    const bool flip_v = (default_stride_ < 0);
-                    const int abs_stride = (default_stride_ != 0) ? std::abs(default_stride_) : 0;
+                    const bool flip_v = (cur_default_stride < 0);
+                    const int abs_stride = (cur_default_stride != 0) ? std::abs(cur_default_stride) : 0;
 
-                    if (video_format_ == 1 || currentLen >= pixel_count * 4) {
+                    if ((cur_video_format == 1 || (cur_video_format == 0 && currentLen >= pixel_count * 4)) &&
+                        currentLen >= pixel_count * 4) {
                         // RGB32 (BGRA in memory)
                         int row_stride = (abs_stride >= width * 4) ? abs_stride : (width * 4);
+                        if (static_cast<size_t>(row_stride) * height > currentLen) row_stride = width * 4;
                         for (int y = 0; y < height; ++y) {
                             int src_y = flip_v ? (height - 1 - y) : y;
                             const BYTE* row = pData + static_cast<size_t>(src_y) * row_stride;
@@ -840,9 +1452,11 @@ void UvcCamera::worker_loop() {
                                 write_rgb_pixel(dst_row + x, r, g, b);
                             }
                         }
-                    } else if (video_format_ == 2 || currentLen >= pixel_count * 3) {
+                    } else if ((cur_video_format == 2 || (cur_video_format == 0 && currentLen >= pixel_count * 3)) &&
+                               currentLen >= pixel_count * 3) {
                         // RGB24 (BGR in memory)
                         int row_stride = (abs_stride >= width * 3) ? abs_stride : (width * 3);
+                        if (static_cast<size_t>(row_stride) * height > currentLen) row_stride = width * 3;
                         for (int y = 0; y < height; ++y) {
                             int src_y = flip_v ? (height - 1 - y) : y;
                             const BYTE* row = pData + static_cast<size_t>(src_y) * row_stride;
@@ -854,25 +1468,34 @@ void UvcCamera::worker_loop() {
                                 write_rgb_pixel(dst_row + x, r, g, b);
                             }
                         }
-                    } else if (video_format_ == 3 || currentLen >= pixel_count * 2) {
-                        // YUY2 (Y0 U0 Y1 V0)
-                        for (size_t i = 0; i + 1 < pixel_count; i += 2) {
-                            int y0 = pData[i * 2 + 0];
-                            int u  = pData[i * 2 + 1] - 128;
-                            int y1 = pData[i * 2 + 2];
-                            int v  = pData[i * 2 + 3] - 128;
-                            auto yuv_to_rgb = [&](int y_val, size_t px_idx) {
-                                int r = std::clamp(y_val + ((359 * v) >> 8), 0, 255);
-                                int g = std::clamp(y_val - ((88 * u + 183 * v) >> 8), 0, 255);
-                                int b = std::clamp(y_val + ((454 * u) >> 8), 0, 255);
-                                write_rgb_pixel(px_idx, r, g, b);
-                            };
-                            yuv_to_rgb(y0, i);
-                            yuv_to_rgb(y1, i + 1);
+                    } else if ((cur_video_format == 3 || (cur_video_format == 0 && currentLen >= pixel_count * 2)) &&
+                               currentLen >= pixel_count * 2) {
+                        // YUY2 (Y0 U0 Y1 V0), stride-aware
+                        int row_stride = (abs_stride >= width * 2) ? abs_stride : (width * 2);
+                        if (static_cast<size_t>(row_stride) * height > currentLen) row_stride = width * 2;
+                        for (int y = 0; y < height; ++y) {
+                            const BYTE* row = pData + static_cast<size_t>(y) * row_stride;
+                            size_t dst_row = static_cast<size_t>(y) * width;
+                            for (int x = 0; x + 1 < width; x += 2) {
+                                int y0 = row[x * 2 + 0];
+                                int u  = row[x * 2 + 1] - 128;
+                                int y1 = row[x * 2 + 2];
+                                int v  = row[x * 2 + 3] - 128;
+                                auto yuv_to_rgb = [&](int y_val, size_t px_idx) {
+                                    int r = std::clamp(y_val + ((359 * v) >> 8), 0, 255);
+                                    int g = std::clamp(y_val - ((88 * u + 183 * v) >> 8), 0, 255);
+                                    int b = std::clamp(y_val + ((454 * u) >> 8), 0, 255);
+                                    write_rgb_pixel(px_idx, r, g, b);
+                                };
+                                yuv_to_rgb(y0, dst_row + x);
+                                yuv_to_rgb(y1, dst_row + x + 1);
+                            }
                         }
-                    } else if (video_format_ == 4 || currentLen >= (pixel_count * 3) / 2) {
+                    } else if ((cur_video_format == 4 || cur_video_format == 0) &&
+                               currentLen >= (pixel_count * 3) / 2) {
                         // NV12 (Y plane followed by interleaved UV plane)
                         int row_stride = (abs_stride >= width) ? abs_stride : width;
+                        if (static_cast<size_t>(row_stride) * (height + height / 2) > currentLen) row_stride = width;
                         const BYTE* y_plane = pData;
                         const BYTE* uv_plane = pData + static_cast<size_t>(row_stride) * height;
                         for (int y = 0; y < height; ++y) {
@@ -893,24 +1516,19 @@ void UvcCamera::worker_loop() {
 
                     pBuffer->Unlock();
 
-                    frame.exposure_us = active_settings_.exposure_us.value_or(33333);
-                    frame.gain = active_settings_.gain.value_or(0.0);
+                    frame.exposure_us = cur_settings.exposure_us.value_or(33333);
+                    frame.gain = cur_settings.gain.value_or(0.0);
                     frame.binning = 1;
                     frame.timestamp_utc = core::Clock::now_utc();
                     frame.clock_sync = core::Clock::get_sync();
 
-                    ++frames_captured_;
-                    ++frames_in_second;
-
-                    // Auto-Crop ROI / Aspect Ratio: Crop black pillarbox bars from 16:9 HDMI output (e.g. 1920x1080 -> 1620x1080) for 3:2 DSLR sensors
-                    if (crop_dslr_pillarbox_ && width > 100 && height > 100) {
-                        int target_w = static_cast<int>(std::round(height * 1.5));
-                        target_w -= (target_w % 2); // ensure even width
-                        if (target_w < width) {
-                            int crop_x = (width - target_w) / 2;
-                            crop_x -= (crop_x % 2); // ensure even offset
-                            int crop_w = target_w;
-                            int crop_h = height;
+                    // Auto-Crop ROI / Aspect Ratio: Crop black pillarbox bars from 16:9 HDMI output for 3:2 DSLR sensors
+                    // Preserves actual HDMI source_width/source_height/source_fps separately from cropped capture width/height.
+                    if (cur_crop_32 && width > 100 && height > 100) {
+                        auto [crop_w, crop_h] = compute_uvc_capture_dims(width, height, true);
+                        if (crop_w < width) {
+                            int crop_x = (width - crop_w) / 2;
+                            crop_x -= (crop_x % 2);
 
                             core::Frame cropped = core::Frame::create_allocated(crop_w, crop_h, 3, 16);
                             cropped.seq = frame.seq;
@@ -920,6 +1538,9 @@ void UvcCamera::worker_loop() {
                             cropped.binning = frame.binning;
                             cropped.timestamp_utc = frame.timestamp_utc;
                             cropped.clock_sync = frame.clock_sync;
+                            cropped.source_width = frame.source_width;
+                            cropped.source_height = frame.source_height;
+                            cropped.source_fps = frame.source_fps;
 
                             const uint16_t* src_ptr = frame.pixels.get();
                             uint16_t* dst_ptr = cropped.pixels.get();
@@ -933,10 +1554,22 @@ void UvcCamera::worker_loop() {
                         }
                     }
 
+                    {
+                        std::lock_guard<std::mutex> state_lock(state_mutex_);
+                        ++frames_captured_;
+                        capture_width_ = frame.width;
+                        capture_height_ = frame.height;
+                    }
+                    ++frames_in_second;
+
                     auto now = std::chrono::steady_clock::now();
                     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_fps_time).count();
                     if (elapsed >= 1000) {
-                        actual_fps_ = (static_cast<double>(frames_in_second) * 1000.0) / elapsed;
+                        double measured = (static_cast<double>(frames_in_second) * 1000.0) / elapsed;
+                        {
+                            std::lock_guard<std::mutex> state_lock(state_mutex_);
+                            actual_fps_ = measured;
+                        }
                         frames_in_second = 0;
                         last_fps_time = now;
                     }

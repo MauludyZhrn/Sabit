@@ -343,10 +343,17 @@ core::Result<camera::CameraSettings> AppController::apply_camera_settings(const 
     if (!camera_) {
         return core::Result<camera::CameraSettings>::err(core::Error(core::ErrorCode::InvalidState, "No camera connected"));
     }
-    return camera_->apply(settings);
+    auto res = camera_->apply(settings);
+    if (res.is_ok()) {
+        camera_caps_ = camera_->caps();
+    }
+    return res;
 }
 
 camera::CameraCaps AppController::camera_caps() const {
+    if (camera_) {
+        return camera_->caps();
+    }
     return camera_caps_;
 }
 
@@ -932,6 +939,9 @@ void AppController::processing_worker() {
         proc_frame.timestamp_utc = frame.timestamp_utc;
         proc_frame.bayer = frame.bayer;
         proc_frame.binning = frame.binning;
+        proc_frame.source_width = frame.effective_source_width();
+        proc_frame.source_height = frame.effective_source_height();
+        proc_frame.source_fps = frame.source_fps;
         std::memcpy(proc_frame.pixels.get(), frame.pixels.get(), frame.byte_size());
 
         calibration_.apply(proc_frame);
@@ -951,6 +961,9 @@ void AppController::processing_worker() {
         PreviewData preview{};
         preview.width = proc_frame.width;
         preview.height = proc_frame.height;
+        preview.source_width = proc_frame.effective_source_width();
+        preview.source_height = proc_frame.effective_source_height();
+        preview.source_fps = proc_frame.source_fps;
         preview.seq = frame.seq;
         preview.exposure_us = frame.exposure_us;
         preview.gain = frame.gain;
@@ -978,7 +991,11 @@ void AppController::processing_worker() {
                     vis_frame.exposure_us = proc_frame.exposure_us;
                     vis_frame.gain = proc_frame.gain;
                     vis_frame.sensor_temp_c = proc_frame.sensor_temp_c;
+                    vis_frame.binning = proc_frame.binning;
                     vis_frame.timestamp_utc = proc_frame.timestamp_utc;
+                    vis_frame.source_width = proc_frame.effective_source_width();
+                    vis_frame.source_height = proc_frame.effective_source_height();
+                    vis_frame.source_fps = proc_frame.source_fps;
                     uint16_t* vdst = vis_frame.pixels.get();
                     const size_t n = std::min(vis_frame.pixel_count(), stretched8.size());
                     for (size_t i = 0; i < n; ++i) {
@@ -1012,7 +1029,18 @@ void AppController::processing_worker() {
         preview.histogram_b.assign(hist.bins256_b.begin(), hist.bins256_b.end());
 
         if (camera_) {
-            preview.actual_fps = camera_->status().actual_fps;
+            auto cam_st = camera_->status();
+            if (cam_st.actual_fps > 0.1) {
+                preview.actual_fps = cam_st.actual_fps;
+            }
+            if (preview.source_fps <= 0.1 && cam_st.source_fps > 0.1) {
+                preview.source_fps = cam_st.source_fps;
+            }
+            if (cam_st.source_width > 0 && cam_st.source_height > 0 && frame.source_width <= 0) {
+                preview.source_width = cam_st.source_width;
+                preview.source_height = cam_st.source_height;
+            }
+            preview.source_pixel_format = cam_st.source_pixel_format;
         }
 
         preview_slot_.put(std::move(preview));
@@ -1080,6 +1108,18 @@ void AppController::writer_worker() {
             meta.site_elevation_m = site_snap.elevation_m;
 
             // Astronomical & Optical FITS header cards (all keys <= 8 chars, values <= 18 chars)
+            const auto cam_st_snap = camera_status();
+            const int src_w = frame.effective_source_width();
+            const int src_h = frame.effective_source_height();
+            const double src_fps = (frame.source_fps > 0.1) ? frame.source_fps : cam_st_snap.source_fps;
+            meta.extra_cards["SRCWIDTH"] = std::to_string(src_w);
+            meta.extra_cards["SRCHEIGT"] = std::to_string(src_h);
+            if (src_fps > 0.1) {
+                meta.extra_cards["SRCFPS"] = fmt_num(src_fps, 2);
+            }
+            if (!cam_st_snap.source_pixel_format.empty()) {
+                meta.extra_cards["SRCFMT"] = cam_st_snap.source_pixel_format.substr(0, 18);
+            }
             meta.extra_cards["MOONALT"]  = fmt_num(phen.moon.altitude_deg, 4, true);
             meta.extra_cards["MOONAZ"]   = fmt_num(phen.moon.azimuth_deg, 4);
             meta.extra_cards["SUNALT"]   = fmt_num(phen.sun.altitude_deg, 4, true);
@@ -1272,7 +1312,7 @@ void AppController::append_capture_metadata_csv(
     if (!out.is_open()) return;
 
     if (write_header) {
-        out << "timestamp_utc,frame_id,filename,format,width,height,exposure_us,gain,sensor_temp_c,"
+        out << "timestamp_utc,frame_id,filename,format,width,height,source_width,source_height,source_fps,exposure_us,gain,sensor_temp_c,"
             << "site_lat_deg,site_lon_deg,site_elev_m,"
             << "ephem_moon_alt_deg,ephem_moon_az_deg,ephem_sun_alt_deg,ephem_sun_az_deg,"
             << "elongation_deg,arcv_deg,daz_deg,"
@@ -1288,6 +1328,9 @@ void AppController::append_capture_metadata_csv(
     const double eff_scale = (best_det && best_det->pixel_scale_arcsec > 0.0)
         ? best_det->pixel_scale_arcsec
         : optics.pixel_scale_arcsec(std::max(1, frame.binning));
+    const int src_w = frame.effective_source_width();
+    const int src_h = frame.effective_source_height();
+    const double src_fps = (frame.source_fps > 0.1) ? frame.source_fps : camera_status().source_fps;
 
     out << ts << ","
         << frame.seq << ","
@@ -1295,6 +1338,9 @@ void AppController::append_capture_metadata_csv(
         << record_format_ << ","
         << frame.width << ","
         << frame.height << ","
+        << src_w << ","
+        << src_h << ","
+        << std::fixed << std::setprecision(2) << src_fps << ","
         << frame.exposure_us << ","
         << std::fixed << std::setprecision(2) << frame.gain << ","
         << std::fixed << std::setprecision(2) << frame.sensor_temp_c << ","

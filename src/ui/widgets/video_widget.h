@@ -19,7 +19,9 @@ public:
 
     void update_frame(const std::vector<uint8_t>& rgb_data, int width, int height);
     void update_detections(const std::vector<detect::Detection>& detections);
-    void update_hud_info(int64_t exp_us, double gain, double temp_c, double fps, int binning);
+    void update_hud_info(int64_t exp_us, double gain, double temp_c, double fps, int binning,
+                         int source_w = 0, int source_h = 0, double source_fps = 0.0,
+                         const QString& source_fmt = QString());
     void clear_frame();
     [[nodiscard]] bool is_empty() const;
 
@@ -71,6 +73,10 @@ private:
     double hud_temp_c_{0.0};
     double hud_fps_{0.0};
     int hud_binning_{1};
+    int hud_source_w_{0};
+    int hud_source_h_{0};
+    double hud_source_fps_{0.0};
+    QString hud_source_fmt_;
 
     // Zoom & Pan
     double zoom_factor_{0.0}; // 0.0 indicates Fit-to-Window (KeepAspectRatio)

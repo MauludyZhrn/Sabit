@@ -15,9 +15,9 @@
 #if defined(_WIN32)
 #include <windows.h>
 static void harden_dll_search() {
-    // 09b-Security-Plan.md: Restrict DLL search order to prevent DLL hijacking
+    // Remove CWD from DLL search path to prevent CWD hijacking while still allowing
+    // Windows COM / .NET CLR and ASCOM Common Files in-process drivers (e.g. ASCOM.DSLR.Camera) to load.
     SetDllDirectoryW(L"");
-    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 #else
 static void harden_dll_search() {}
@@ -36,7 +36,7 @@ int main(int argc, char* argv[]) {
         QApplication app(argc, argv);
         app.setOrganizationName("Sabit");
         app.setApplicationName("Sabit Observation System");
-        app.setApplicationVersion("1.2.1");
+        app.setApplicationVersion("1.2.2");
 
         QString app_dir = QCoreApplication::applicationDirPath();
 

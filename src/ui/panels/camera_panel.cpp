@@ -2,9 +2,11 @@
 #include "src/ui/fluent/fluent_toggle_switch.h"
 #include "src/ui/theme/theme_manager.h"
 #include "src/ui/i18n/translator.h"
+#include <QAbstractItemView>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QVBoxLayout>
+#include <QVariantList>
 #include <cmath>
 #include <cstdio>
 #include <algorithm>
@@ -38,6 +40,40 @@ void CameraPanel::create_exposure_ui() {
     driver_info_lbl_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     driver_info_lbl_->setMinimumWidth(0);
     layout->addWidget(driver_info_lbl_);
+
+    // Row 0: Device-capability Resolution / FPS Selector (auto-populated from supported_modes)
+    auto res_row = new QHBoxLayout();
+    res_row->setContentsMargins(0, 0, 0, 0);
+    res_row->setSpacing(6);
+
+    resolution_lbl_ = new QLabel(tr_str("resolution"), exposure_container_);
+    resolution_lbl_->setObjectName("FieldLabel");
+
+    resolution_combo_ = new QComboBox(exposure_container_);
+    resolution_combo_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    resolution_combo_->setMinimumWidth(0);
+    resolution_combo_->setToolTip(tr_str("resolution_tooltip"));
+    resolution_combo_->addItem(tr_str("resolution_auto"), QVariantList{0, 0, 0.0});
+    resolution_combo_->setEnabled(false);
+
+    res_row->addWidget(resolution_lbl_);
+    res_row->addWidget(resolution_combo_, 1);
+    layout->addLayout(res_row);
+
+    // Separate live readback: actual HDMI/UVC Source resolution & FPS vs Captured frame resolution
+    res_readback_lbl_ = new MarqueeLabel(tr_str("res_standby"), exposure_container_);
+    res_readback_lbl_->setObjectName("FieldLabel");
+    res_readback_lbl_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    res_readback_lbl_->setMinimumWidth(0);
+    layout->addWidget(res_readback_lbl_);
+
+    connect(resolution_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (updating_ui_ || !is_connected_ || idx < 0) return;
+        if (apply_debounce_timer_ && apply_debounce_timer_->isActive()) {
+            apply_debounce_timer_->stop();
+        }
+        emit_settings_internal(true);
+    });
 
     // Row 1: Exposure label + Numeric SpinBox (ms) + LX Mode checkbox (SharpCap Reference Image 1)
     auto row1 = new QHBoxLayout();
@@ -447,6 +483,18 @@ void CameraPanel::set_gamma_display(double gamma) {
 }
 
 void CameraPanel::retranslate_ui() {
+    if (resolution_lbl_) {
+        resolution_lbl_->setText(tr_str("resolution"));
+    }
+    if (resolution_combo_) {
+        resolution_combo_->setToolTip(tr_str("resolution_tooltip"));
+        if (resolution_combo_->count() > 0) {
+            resolution_combo_->setItemText(0, tr_str("resolution_auto"));
+        }
+    }
+    if (res_readback_lbl_ && !is_connected_) {
+        res_readback_lbl_->setText(tr_str("res_standby"));
+    }
     if (exp_val_lbl_) {
         exp_val_lbl_->setText(tr_str("exposure"));
     }
@@ -482,6 +530,10 @@ void CameraPanel::reset_to_defaults() {
     int def_exp_ms = is_uvc ? 33 : 100;
     int def_gain = is_uvc ? 0 : 100;
 
+    if (resolution_combo_ && resolution_combo_->count() > 0) {
+        resolution_combo_->setCurrentIndex(0);
+    }
+
     if (lx_mode_chk_) lx_mode_chk_->setChecked(false);
     exp_slider_->setRange(1, 2000);
     exp_slider_->setValue(def_exp_ms);
@@ -513,7 +565,7 @@ void CameraPanel::reset_to_defaults() {
     emit gamma_changed(1.00);
     emit exp_gain_shift_changed(0.00);
     emit fps_limit_changed(0.0);
-    emit_current_settings();
+    emit_settings_internal(true);
 }
 
 void CameraPanel::apply_preset(int64_t exp_us, double gain) {
@@ -595,14 +647,47 @@ void CameraPanel::set_caps(const camera::CameraCaps& caps) {
             ? QString("Color (%1)").arg(core::bayer_pattern_to_string(caps.bayer))
             : (caps.is_color ? "RGB Color" : "Mono 16-bit");
         QString hw_str = caps.capabilities.has_hardware_exposure ? "HW-Exp" : "SW-Trim";
-        driver_info_lbl_->setText(QString("%1 [%2 | %3 | %4 | %5x%6]")
+        driver_info_lbl_->setText(QString("%1 [%2 | %3 | %4]")
             .arg(QString::fromStdString(caps.model))
             .arg(drv)
             .arg(mode)
-            .arg(hw_str)
-            .arg(caps.max_width)
-            .arg(caps.max_height));
+            .arg(hw_str));
     }
+
+    const int active_src_w = (caps.active_source_width > 0) ? caps.active_source_width : caps.max_width;
+    const int active_src_h = (caps.active_source_height > 0) ? caps.active_source_height : caps.max_height;
+    if (resolution_combo_) {
+        resolution_combo_->clear();
+        resolution_combo_->addItem(tr_str("resolution_auto"), QVariantList{0, 0, 0.0});
+        int selected_idx = 0;
+        for (const auto& m : caps.supported_modes) {
+            QString label;
+            if (m.fps >= 0.5) {
+                if (!m.pixel_format.empty()) {
+                    label = QString("%1x%2 @ %3 fps (%4)")
+                        .arg(m.width).arg(m.height).arg(m.fps, 0, 'f', 0)
+                        .arg(QString::fromStdString(m.pixel_format));
+                } else {
+                    label = QString("%1x%2 @ %3 fps").arg(m.width).arg(m.height).arg(m.fps, 0, 'f', 0);
+                }
+            } else {
+                label = !m.pixel_format.empty()
+                    ? QString("%1x%2 (%3)").arg(m.width).arg(m.height).arg(QString::fromStdString(m.pixel_format))
+                    : QString("%1x%2").arg(m.width).arg(m.height);
+            }
+            resolution_combo_->addItem(label, QVariantList{m.width, m.height, m.fps});
+            if (selected_idx == 0 && m.width == active_src_w && m.height == active_src_h &&
+                (caps.active_source_fps < 0.5 || m.fps < 0.5 || std::abs(m.fps - caps.active_source_fps) < 1.5)) {
+                selected_idx = resolution_combo_->count() - 1;
+            }
+        }
+        resolution_combo_->setCurrentIndex(selected_idx);
+        resolution_combo_->setEnabled(caps.capabilities.can_select_resolution || caps.supported_modes.size() > 1);
+    }
+    update_resolution_readback_label(
+        active_src_w, active_src_h, caps.active_source_fps, caps.active_pixel_format,
+        active_src_w, active_src_h, 0.0
+    );
 
     int def_exp = (caps.driver == "uvc") ? 33 : 100;
     int def_gain = (caps.driver == "uvc") ? 0 : 100;
@@ -671,6 +756,15 @@ void CameraPanel::set_disconnected() {
 
     if (driver_info_lbl_) {
         driver_info_lbl_->setText("Driver: Standby (No Camera Connected)");
+    }
+    if (resolution_combo_) {
+        resolution_combo_->clear();
+        resolution_combo_->addItem(tr_str("resolution_auto"), QVariantList{0, 0, 0.0});
+        resolution_combo_->setCurrentIndex(0);
+        resolution_combo_->setEnabled(false);
+    }
+    if (res_readback_lbl_) {
+        res_readback_lbl_->setText(tr_str("res_standby"));
     }
 
     if (exp_slider_) {
@@ -767,6 +861,10 @@ void CameraPanel::on_controls_edited() {
 }
 
 void CameraPanel::emit_current_settings() {
+    emit_settings_internal(false);
+}
+
+void CameraPanel::emit_settings_internal(bool include_resolution_mode) {
     if (updating_ui_ || !is_connected_) return;
 
     double exp_ms = exp_spin_ ? exp_spin_->value() : static_cast<double>(exp_slider_->value());
@@ -784,15 +882,83 @@ void CameraPanel::emit_current_settings() {
     s.auto_exposure = (auto_exp_chk_ && auto_exp_chk_->isVisible()) ? auto_exp_chk_->isChecked() : false;
     s.auto_gain = (auto_gain_chk_ && auto_gain_chk_->isVisible()) ? auto_gain_chk_->isChecked() : false;
     if (dslr_crop_chk_ && dslr_crop_chk_->isVisible()) s.crop_dslr_pillarbox = dslr_crop_chk_->isChecked();
+    if (include_resolution_mode && resolution_combo_ && resolution_combo_->currentIndex() >= 0) {
+        QVariantList data = resolution_combo_->currentData().toList();
+        if (data.size() >= 3) {
+            s.target_width = data[0].toInt();
+            s.target_height = data[1].toInt();
+            double fps = data[2].toDouble();
+            if (fps >= 0.5) s.target_fps = fps;
+        }
+    }
 
     emit full_settings_changed(s);
 }
 
+void CameraPanel::update_resolution_readback_label(
+    int src_w, int src_h, double src_fps, const std::string& fmt,
+    int cap_w, int cap_h, double live_fps) {
+
+    if (!res_readback_lbl_) return;
+    if (src_w <= 0 && cap_w <= 0) {
+        res_readback_lbl_->setText(tr_str("res_standby"));
+        return;
+    }
+
+    const int eff_src_w = (src_w > 0) ? src_w : cap_w;
+    const int eff_src_h = (src_h > 0) ? src_h : cap_h;
+    const int eff_cap_w = (cap_w > 0) ? cap_w : eff_src_w;
+    const int eff_cap_h = (cap_h > 0) ? cap_h : eff_src_h;
+
+    QString src_part = QString("Src: %1x%2").arg(eff_src_w).arg(eff_src_h);
+    if (src_fps >= 0.5) {
+        src_part += QString(" @ %1fps").arg(src_fps, 0, 'f', 0);
+    }
+    if (!fmt.empty() && fmt != "AUTO") {
+        src_part += QString(" (%1)").arg(QString::fromStdString(fmt));
+    }
+
+    QString cap_part = QString("Cap: %1x%2").arg(eff_cap_w).arg(eff_cap_h);
+    if (live_fps >= 0.1) {
+        cap_part += QString(" @ %1fps").arg(live_fps, 0, 'f', 1);
+    }
+
+    res_readback_lbl_->setText(QString("%1 | %2").arg(src_part, cap_part));
+}
+
 void CameraPanel::update_readback(const camera::CameraStatus& status, int64_t exp_us, double gain, int binning) {
-    (void)status;
     (void)binning;
 
     if (!is_connected_ || updating_ui_) return;
+
+    // Update separate actual Source vs Capture resolution telemetry label
+    const int src_w = (status.source_width > 0) ? status.source_width : current_caps_.active_source_width;
+    const int src_h = (status.source_height > 0) ? status.source_height : current_caps_.active_source_height;
+    const double src_fps = (status.source_fps > 0.1) ? status.source_fps : current_caps_.active_source_fps;
+    const std::string& src_fmt = !status.source_pixel_format.empty()
+        ? status.source_pixel_format
+        : current_caps_.active_pixel_format;
+    const int cap_w = (status.capture_width > 0) ? status.capture_width : src_w;
+    const int cap_h = (status.capture_height > 0) ? status.capture_height : src_h;
+    update_resolution_readback_label(src_w, src_h, src_fps, src_fmt, cap_w, cap_h, status.actual_fps);
+
+    // Sync resolution selector if source stream changed dynamically (e.g. HDMI mode change)
+    if (resolution_combo_ && !resolution_combo_->view()->isVisible() && src_w > 0 && src_h > 0) {
+        QVariantList cur_data = resolution_combo_->currentData().toList();
+        int cur_w = (cur_data.size() >= 2) ? cur_data[0].toInt() : 0;
+        int cur_h = (cur_data.size() >= 2) ? cur_data[1].toInt() : 0;
+        if (cur_w != 0 && (cur_w != src_w || cur_h != src_h)) {
+            for (int i = 1; i < resolution_combo_->count(); ++i) {
+                QVariantList d = resolution_combo_->itemData(i).toList();
+                if (d.size() >= 2 && d[0].toInt() == src_w && d[1].toInt() == src_h) {
+                    updating_ui_ = true;
+                    resolution_combo_->setCurrentIndex(i);
+                    updating_ui_ = false;
+                    break;
+                }
+            }
+        }
+    }
 
     const bool is_auto_exp = (auto_exp_chk_ && auto_exp_chk_->isVisible() && auto_exp_chk_->isChecked());
     if (is_auto_exp && exp_slider_ && !exp_slider_->isSliderDown()) {

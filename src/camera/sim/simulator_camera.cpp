@@ -6,18 +6,20 @@
 namespace sabit::camera {
 
 SimulatorCamera::SimulatorCamera(SimulatorMode mode, int width, int height, bool is_color)
-    : mode_(mode), base_width_(width), base_height_(height), is_color_(is_color) {}
+    : mode_(mode), base_width_(width), base_height_(height), active_width_(width), active_height_(height), is_color_(is_color) {}
 
 SimulatorCamera::~SimulatorCamera() {
     close();
 }
 
 core::Result<CameraCaps> SimulatorCamera::open(const CameraId& /*id*/) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (is_open_) {
-        return core::Result<CameraCaps>::err(core::ErrorCode::Busy, "Simulator camera already open");
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (is_open_) {
+            return core::Result<CameraCaps>::err(core::ErrorCode::Busy, "Simulator camera already open");
+        }
+        is_open_ = true;
     }
-    is_open_ = true;
     return caps();
 }
 
@@ -28,13 +30,14 @@ void SimulatorCamera::close() {
 }
 
 CameraCaps SimulatorCamera::caps() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     CameraCaps c;
     c.model = "Sabit Synthetic Simulator Camera";
     c.serial = "SIM-2026-001";
     c.driver = "sim";
     c.sdk_version = "1.0.0-native";
-    c.max_width = base_width_;
-    c.max_height = base_height_;
+    c.max_width = std::max(base_width_, active_width_);
+    c.max_height = std::max(base_height_, active_height_);
     c.min_exposure_us = 1000;
     c.max_exposure_us = 60000000LL; // 60s
     c.min_gain = 0.0;
@@ -48,6 +51,26 @@ CameraCaps SimulatorCamera::caps() const {
         c.model = "Sabit Synthetic Color Camera (RGGB)";
     }
 
+    const std::string fmt = is_color_ ? "RGGB16" : "MONO16";
+    auto add_mode = [&](int mw, int mh, double mfps) {
+        if (mw <= 0 || mh <= 0) return;
+        for (const auto& existing : c.supported_modes) {
+            if (existing.width == mw && existing.height == mh) return;
+        }
+        c.supported_modes.push_back(VideoMode{mw, mh, mfps, fmt});
+    };
+    if (base_width_ >= 1920 && base_height_ >= 1080) add_mode(1920, 1080, 30.0);
+    if (base_width_ >= 1280 && base_height_ >= 720)  add_mode(1280,  720, 30.0);
+    if (base_width_ >= 720  && base_height_ >= 480)  add_mode( 720,  480, 30.0);
+    if (base_width_ >= 640  && base_height_ >= 480)  add_mode( 640,  480, 30.0);
+    add_mode(base_width_, base_height_, target_fps_);
+    add_mode(active_width_, active_height_, target_fps_);
+
+    c.active_source_width = active_width_;
+    c.active_source_height = active_height_;
+    c.active_source_fps = target_fps_;
+    c.active_pixel_format = fmt;
+
     c.capabilities.can_control_exposure = true;
     c.capabilities.can_control_gain = true;
     c.capabilities.can_control_wb = is_color_;
@@ -59,6 +82,7 @@ CameraCaps SimulatorCamera::caps() const {
     c.capabilities.can_auto_exposure = false;
     c.capabilities.can_auto_gain = false;
     c.capabilities.can_crop_dslr_aspect = false;
+    c.capabilities.can_select_resolution = (c.supported_modes.size() > 1);
 
     return c;
 }
@@ -73,6 +97,12 @@ CameraStatus SimulatorCamera::status() const {
     s.actual_fps = actual_fps_;
     s.frames_captured = frames_captured_;
     s.frames_dropped_hw = 0;
+    s.source_width = active_width_;
+    s.source_height = active_height_;
+    s.source_fps = target_fps_;
+    s.source_pixel_format = is_color_ ? "RGGB16" : "MONO16";
+    s.capture_width = std::max(1, active_width_ / std::max(1, binning_));
+    s.capture_height = std::max(1, active_height_ / std::max(1, binning_));
     return s;
 }
 
@@ -123,12 +153,33 @@ core::Result<CameraSettings> SimulatorCamera::apply(const CameraSettings& settin
         }
     }
 
+    if (settings.target_width.has_value() && settings.target_height.has_value()) {
+        int tw = *settings.target_width;
+        int th = *settings.target_height;
+        if (tw <= 0 || th <= 0) {
+            active_width_ = base_width_;
+            active_height_ = base_height_;
+        } else if (tw >= 160 && tw <= 4096 && th >= 120 && th <= 4096) {
+            active_width_ = tw - (tw % 2);
+            active_height_ = th - (th % 2);
+        } else {
+            return core::Result<CameraSettings>::err(core::ErrorCode::OutOfRange, "Target resolution out of range [160..4096]");
+        }
+    }
+
+    if (settings.target_fps.has_value() && *settings.target_fps >= 1.0) {
+        target_fps_ = std::clamp(*settings.target_fps, 1.0, 120.0);
+    }
+
     CameraSettings applied;
     applied.exposure_us = exposure_us_;
     applied.gain = gain_;
     applied.binning = binning_;
     applied.bit_depth = bit_depth_;
     applied.cooler = cooler_;
+    applied.target_width = active_width_;
+    applied.target_height = active_height_;
+    applied.target_fps = target_fps_;
     return applied;
 }
 
@@ -217,9 +268,9 @@ void SimulatorCamera::capture_loop() {
 }
 
 core::Frame SimulatorCamera::generate_frame(uint64_t seq) {
-    int w = 0, h = 0, b = 1, bd = 16;
+    int w = 0, h = 0, src_w = 0, src_h = 0, b = 1, bd = 16;
     int64_t exp = 0;
-    double g = 0.0, temp = 0.0;
+    double g = 0.0, temp = 0.0, src_fps = 10.0;
     SimulatorMode cur_mode = SimulatorMode::Hilal;
     int hpx = -1, hpy = -1;
     uint16_t hpval = 65535;
@@ -228,8 +279,11 @@ core::Frame SimulatorCamera::generate_frame(uint64_t seq) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         b = binning_;
-        w = base_width_ / b;
-        h = base_height_ / b;
+        src_w = active_width_;
+        src_h = active_height_;
+        src_fps = target_fps_;
+        w = std::max(2, src_w / b);
+        h = std::max(2, src_h / b);
         bd = bit_depth_;
         exp = exposure_us_;
         g = gain_;
@@ -251,6 +305,9 @@ core::Frame SimulatorCamera::generate_frame(uint64_t seq) {
     frame.bayer = (b == 1 && is_col) ? core::BayerPattern::RGGB : core::BayerPattern::None;
     frame.timestamp_utc = core::Clock::now_utc();
     frame.clock_sync = core::Clock::get_sync();
+    frame.source_width = src_w;
+    frame.source_height = src_h;
+    frame.source_fps = src_fps;
 
     uint16_t* buf = frame.pixels.get();
     if (!buf) return frame;

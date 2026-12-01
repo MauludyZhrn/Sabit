@@ -1776,9 +1776,24 @@ void MainWindow::handle_camera_connected(const camera::CameraId& cam, const core
     bool is_id = (Translator::instance().language() == Language::Indonesian);
 
     if (res.is_ok()) {
-        camera_panel_->set_caps(res.value());
+        const auto& caps = res.value();
+        camera_panel_->set_caps(caps);
         if (video_widget_) {
-            video_widget_->show_toast(QString("%1: %2").arg(is_id ? "Kamera Terhubung" : "Camera Connected").arg(QString::fromStdString(cam.name)));
+            const int sw = (caps.active_source_width > 0) ? caps.active_source_width : caps.max_width;
+            const int sh = (caps.active_source_height > 0) ? caps.active_source_height : caps.max_height;
+            QString mode_note;
+            if (sw > 0 && sh > 0) {
+                mode_note = (caps.active_source_fps >= 0.5)
+                    ? QString(" (%1x%2 @ %3 fps)").arg(sw).arg(sh).arg(caps.active_source_fps, 0, 'f', 0)
+                    : QString(" (%1x%2)").arg(sw).arg(sh);
+                if (caps.resolution_fallback_used) {
+                    mode_note += is_id ? " [Fallback]" : " [Auto-Fallback]";
+                }
+            }
+            video_widget_->show_toast(QString("%1: %2%3")
+                .arg(is_id ? "Kamera Terhubung" : "Camera Connected")
+                .arg(QString::fromStdString(cam.name))
+                .arg(mode_note));
         }
         rebuild_cameras_menu();
     } else {
@@ -2400,7 +2415,7 @@ void MainWindow::on_about_clicked() {
     if (is_id) {
         QMessageBox::about(this, "Tentang Sabit",
             "<h3>Sabit \xe2\x80\x94 Presisi Otomatis Pengamatan Hilal</h3>"
-            "<p><b>Versi 1.2.1</b> (Native C++20 / Qt 6.8)</p>"
+            "<p><b>Versi 1.2.2</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Aplikasi observasi dan pembuktian rukyatul hilal terintegrasi dengan pemrosesan citra 16-bit, "
             "<i>plate solving</i> astrometri bintang, kontrol <b>ASCOM Telescope Mount</b>, kalkulasi astronomi toposentrik presisi, "
             "dan deteksi kecerdasan buatan (<i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i>) berkoordinat Alt/Az nyata.</p>"
@@ -2413,7 +2428,7 @@ void MainWindow::on_about_clicked() {
     } else {
         QMessageBox::about(this, "About Sabit",
             "<h3>Sabit \xe2\x80\x94 Automated Precision for Lunar Sighting</h3>"
-            "<p><b>Version 1.2.1</b> (Native C++20 / Qt 6.8)</p>"
+            "<p><b>Version 1.2.2</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Integrated lunar crescent (<i>hilal</i>) sighting application featuring 16-bit astronomical image processing, "
             "astrometric star plate solving, <b>ASCOM Telescope Mount</b> integration, precision topocentric ephemeris calculations, "
             "and <i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i> AI detection with auditable Alt/Az telemetry.</p>"
@@ -2437,9 +2452,19 @@ void MainWindow::on_timer_tick() {
         histogram_widget_->set_stretch_state(p.stretch_black_pt, p.stretch_white_pt, p.stretch_gamma, p.stretch_enabled);
 
         auto cam_st = controller_.camera_status();
+        if (cam_st.capture_width <= 0) cam_st.capture_width = p.width;
+        if (cam_st.capture_height <= 0) cam_st.capture_height = p.height;
+        if (cam_st.source_width <= 0) cam_st.source_width = p.source_width;
+        if (cam_st.source_height <= 0) cam_st.source_height = p.source_height;
+        if (cam_st.source_fps <= 0.1) cam_st.source_fps = p.source_fps;
+        if (cam_st.source_pixel_format.empty()) cam_st.source_pixel_format = p.source_pixel_format;
         camera_panel_->update_readback(cam_st, p.exposure_us, p.gain, 1);
 
-        video_widget_->update_hud_info(p.exposure_us, p.gain, p.sensor_temp_c, p.actual_fps, 1);
+        video_widget_->update_hud_info(
+            p.exposure_us, p.gain, p.sensor_temp_c, p.actual_fps, 1,
+            p.source_width, p.source_height, p.source_fps,
+            QString::fromStdString(p.source_pixel_format)
+        );
     } else {
         auto cam_st = controller_.camera_status();
         if (!cam_st.is_connected) {

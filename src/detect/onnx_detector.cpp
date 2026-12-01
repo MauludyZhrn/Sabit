@@ -1050,6 +1050,11 @@ core::Result<DetectionResult> OnnxDetector::detect(const core::Frame& frame) {
     res.frame_index = frame.seq;
     res.timestamp_utc_ms = ts_ms;
     res.inference_time_ms = inference_ms;
+    res.input_frame_width = meta.orig_w;
+    res.input_frame_height = meta.orig_h;
+    res.model_input_width = meta.input_w;
+    res.model_input_height = meta.input_h;
+    res.letterbox_scale = meta.scale;
     res.detections = restoreBoundingBoxes(kept, meta, ts_ms);
 
     return core::Result<DetectionResult>::ok(res);

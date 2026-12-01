@@ -50,6 +50,8 @@ private:
     SimulatorMode mode_{SimulatorMode::Hilal};
     int base_width_{1280};
     int base_height_{720};
+    int active_width_{1280};
+    int active_height_{720};
     bool is_color_{false};
 
     // Current settings

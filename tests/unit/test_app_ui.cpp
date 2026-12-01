@@ -429,17 +429,17 @@ void test_ui_offscreen_lifecycle(int argc, char** argv) {
                "Formatted release notes must contain rendered Markdown HTML tags");
 
     m_info.update_available = false;
-    m_info.latest_version = "1.2.1";
+    m_info.latest_version = "1.2.2";
     ui::UpdateDialog dlg_uptodate(m_info);
     TEST_CHECK(!dlg_uptodate.windowTitle().isEmpty(), "UpdateDialog (up to date) title check");
 
     ui::LiveLogPanel log_panel;
     TEST_CHECK(log_panel.log_view() != nullptr, "LiveLogPanel log view must exist");
     TEST_CHECK(log_panel.log_view()->objectName() == "TerminalLogView", "LiveLogPanel must use TerminalLogView objectName");
-    log_panel.append_log_line("[12:00:00] [INFO ] [System] Version=v1.2.1 FPS=30.0");
+    log_panel.append_log_line("[12:00:00] [INFO ] [System] Version=v1.2.2 FPS=30.0");
     log_panel.append_log_line("[12:00:01] [WARN ] [UVC] Frame drop detected Count=1");
     log_panel.append_log_line("[12:00:02] [ERROR] [AI] Test error telemetry Code=500");
-    TEST_CHECK(log_panel.log_view()->toPlainText().contains("Version=v1.2.1"), "LiveLogPanel append check");
+    TEST_CHECK(log_panel.log_view()->toPlainText().contains("Version=v1.2.2"), "LiveLogPanel append check");
 
     std::cout << "  PASS: Check for Updates, Release Notes HTML & Terminal LiveLogPanel verified." << std::endl;
 
@@ -519,6 +519,9 @@ void test_ui_offscreen_lifecycle(int argc, char** argv) {
     imaging::io::FitsMetadata fits_meta_out;
     auto fits_read = imaging::io::FitsWriter::read_fits_16bit(found_fits, &fits_meta_out);
     TEST_CHECK(fits_read.is_ok(), "Recorded FITS file must read cleanly");
+    TEST_CHECK(fits_meta_out.extra_cards.count("SRCWIDTH") == 1, "Recorded FITS must include SRCWIDTH card");
+    TEST_CHECK(fits_meta_out.extra_cards.count("SRCHEIGT") == 1, "Recorded FITS must include SRCHEIGT card");
+    TEST_CHECK(fits_meta_out.extra_cards.count("SRCFPS") == 1, "Recorded FITS must include SRCFPS card");
     TEST_CHECK(fits_meta_out.extra_cards.count("MOONALT") == 1, "Recorded FITS must include MOONALT card");
     TEST_CHECK(fits_meta_out.extra_cards.count("MOONAZ") == 1, "Recorded FITS must include MOONAZ card");
     TEST_CHECK(fits_meta_out.extra_cards.count("FOCALLEN") == 1, "Recorded FITS must include FOCALLEN card");
@@ -534,8 +537,10 @@ void test_ui_offscreen_lifecycle(int argc, char** argv) {
             for (char ch : s) if (ch == ',') ++c;
             return c;
         };
-        TEST_CHECK(count_c(hdr) == 32, "capture_metadata.csv header must have 33 columns (32 commas)");
-        TEST_CHECK(count_c(row1) == 32, "capture_metadata.csv row must have 33 columns (32 commas)");
+        TEST_CHECK(count_c(hdr) == 35, "capture_metadata.csv header must have 36 columns (35 commas)");
+        TEST_CHECK(count_c(row1) == 35, "capture_metadata.csv row must have 36 columns (35 commas)");
+        TEST_CHECK(hdr.find("source_width,source_height,source_fps") != std::string::npos,
+                   "capture_metadata.csv header must include separate source resolution & FPS columns");
         TEST_CHECK(row1.find("fits") != std::string::npos, "capture_metadata.csv row must record format");
     }
 
@@ -648,6 +653,94 @@ void test_ui_offscreen_lifecycle(int argc, char** argv) {
     controller.disconnect_mount();
     if (std::filesystem::exists(stage2_dir)) std::filesystem::remove_all(stage2_dir);
     std::cout << "  PASS: Stage 2 ASCOM/Simulator Mount, Measured-Mount hierarchy, ST4 guard & FITS cards verified." << std::endl;
+
+    // Test 12: Adaptive 480p Mode Switching, Separate Source vs Capture Telemetry, CameraPanel Selector & FITS/CSV Separation
+    std::cout << "[Test 12] Adaptive 480p Switching, Separate Source vs Capture Resolution & CameraPanel Selector..." << std::endl;
+    const std::string res_test_dir = "Captures_ResSeparationTest";
+    if (std::filesystem::exists(res_test_dir)) std::filesystem::remove_all(res_test_dir);
+    controller.set_captures_dir(res_test_dir);
+
+    auto conn_res_test = controller.connect_camera(sim_s1);
+    TEST_CHECK(conn_res_test.is_ok(), "Simulator connect for adaptive resolution test");
+    const auto init_caps = conn_res_test.value();
+    TEST_CHECK(init_caps.capabilities.can_select_resolution, "Simulator must support device-capability resolution selection");
+    TEST_CHECK(init_caps.supported_modes.size() >= 3, "Simulator must expose multiple selectable modes including 480p");
+
+    // Verify CameraPanel populates resolution dropdown from device capabilities & displays separate Src vs Cap
+    ui::CameraPanel cam_panel;
+    cam_panel.set_caps(init_caps);
+    TEST_CHECK(cam_panel.resolution_combo() != nullptr, "CameraPanel resolution_combo must exist");
+    TEST_CHECK(cam_panel.resolution_combo()->count() == static_cast<int>(init_caps.supported_modes.size()) + 1,
+               "CameraPanel resolution_combo must list Auto + all device supported_modes");
+    TEST_CHECK(cam_panel.resolution_readback_text().contains("Src:") && cam_panel.resolution_readback_text().contains("Cap:"),
+               "CameraPanel readback must show Src and Cap resolutions separately");
+
+    // Switch live camera to 640x480 @ 30fps with binning=2 so Source (640x480) != Capture (320x240)
+    camera::CameraSettings mode_480_req;
+    mode_480_req.target_width = 640;
+    mode_480_req.target_height = 480;
+    mode_480_req.target_fps = 30.0;
+    mode_480_req.binning = 2;
+    auto apply_480 = controller.apply_camera_settings(mode_480_req);
+    TEST_CHECK(apply_480.is_ok(), "Switching to 640x480 @ 30fps with bin 2x2 must succeed");
+
+    std::optional<app::PreviewData> prev_480;
+    for (int i = 0; i < 60; ++i) {
+        prev_480 = controller.get_latest_preview();
+        if (prev_480.has_value() && prev_480->width == 320 && prev_480->height == 240) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    TEST_CHECK(prev_480.has_value(), "Preview frame after 480p mode switch must arrive");
+    TEST_CHECK(prev_480->source_width == 640 && prev_480->source_height == 480,
+               "PreviewData must preserve actual 640x480 source resolution");
+    TEST_CHECK(std::abs(prev_480->source_fps - 30.0) < 0.5, "PreviewData must report 30fps detected source rate");
+    TEST_CHECK(prev_480->width == 320 && prev_480->height == 240,
+               "PreviewData must report separate 320x240 captured output frame resolution");
+
+    auto cam_st_480 = controller.camera_status();
+    cam_panel.update_readback(cam_st_480, prev_480->exposure_us, prev_480->gain, 2);
+    TEST_CHECK(cam_panel.resolution_readback_text().contains("Src: 640x480") &&
+               cam_panel.resolution_readback_text().contains("Cap: 320x240"),
+               "CameraPanel live readback must display Src: 640x480 separately from Cap: 320x240");
+
+    // Record 1 FITS frame and verify FITS NAXIS1/2 vs SRCWIDTH/SRCHEIGT/SRCFPS & CSV separation
+    controller.start_recording("fits", 1, "Hilal480p");
+    for (int i = 0; i < 60 && controller.is_recording(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    controller.stop_recording();
+
+    std::string fits_480_path, csv_480_path;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(res_test_dir)) {
+        if (!entry.is_regular_file()) continue;
+        if (entry.path().extension().string() == ".fits") fits_480_path = entry.path().string();
+        if (entry.path().filename().string() == "capture_metadata.csv") csv_480_path = entry.path().string();
+    }
+    TEST_CHECK(!fits_480_path.empty() && !csv_480_path.empty(), "480p FITS & capture_metadata.csv must be written");
+
+    imaging::io::FitsMetadata fits_480_meta;
+    auto fits_480_read = imaging::io::FitsWriter::read_fits_16bit(fits_480_path, &fits_480_meta);
+    TEST_CHECK(fits_480_read.is_ok(), "Read 480p FITS file");
+    TEST_CHECK(fits_480_read.value().width == 320 && fits_480_read.value().height == 240,
+               "FITS NAXIS1/NAXIS2 must store captured 320x240 dimensions");
+    TEST_CHECK(fits_480_meta.extra_cards["SRCWIDTH"] == "640" && fits_480_meta.extra_cards["SRCHEIGT"] == "480",
+               "FITS SRCWIDTH/SRCHEIGT must store separate actual 640x480 source dimensions");
+    TEST_CHECK(fits_480_meta.extra_cards["SRCFPS"] == "30.00",
+               "FITS SRCFPS must store 30.00 detected source frame rate");
+
+    {
+        std::ifstream cin_480(csv_480_path);
+        std::string h, r;
+        std::getline(cin_480, h);
+        std::getline(cin_480, r);
+        TEST_CHECK(r.find(",320,240,640,480,30.00,") != std::string::npos,
+                   "capture_metadata.csv must separate capture (320x240) and source (640x480 @ 30.00fps)");
+    }
+
+    controller.end_session();
+    controller.disconnect_camera();
+    if (std::filesystem::exists(res_test_dir)) std::filesystem::remove_all(res_test_dir);
+    std::cout << "  PASS: Adaptive 480p mode switching, CameraPanel selector & Src/Cap telemetry separation verified." << std::endl;
 }
 
 int main(int argc, char** argv) {

@@ -37,6 +37,7 @@ public:
     [[nodiscard]] QMenu* cameras_menu() const { return m_camera_; }
     [[nodiscard]] CollapsibleSection* mount_section() const { return mount_sec_; }
     [[nodiscard]] MountPanel* mount_panel() const { return mount_panel_; }
+    [[nodiscard]] CameraPanel* camera_panel() const { return camera_panel_; }
     [[nodiscard]] CollapsibleSection* histogram_section() const { return hist_sec_; }
     [[nodiscard]] CollapsibleSection* log_section() const { return log_sec_; }
 

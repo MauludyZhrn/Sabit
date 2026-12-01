@@ -32,6 +32,8 @@ public:
 
     [[nodiscard]] QWidget* exposure_widget() const { return exposure_container_; }
     [[nodiscard]] QWidget* gain_wb_widget() const { return gain_wb_container_; }
+    [[nodiscard]] QComboBox* resolution_combo() const { return resolution_combo_; }
+    [[nodiscard]] QString resolution_readback_text() const { return res_readback_lbl_ ? res_readback_lbl_->text() : QString(); }
 
 signals:
     void settings_changed(int64_t exposure_us, double gain, int binning);
@@ -45,6 +47,8 @@ private slots:
     void emit_current_settings();
 
 private:
+    void emit_settings_internal(bool include_resolution_mode);
+    void update_resolution_readback_label(int src_w, int src_h, double src_fps, const std::string& fmt, int cap_w, int cap_h, double live_fps);
     void create_exposure_ui();
     void create_gain_wb_ui();
 
@@ -52,8 +56,11 @@ private:
     QWidget* gain_wb_container_{nullptr};
     QTimer* apply_debounce_timer_{nullptr};
 
-    // Exposure Controls (SharpCap Reference Image 1)
+    // Exposure & Resolution Controls (SharpCap Reference Image 1 + HDMI/UVC capability selector)
     MarqueeLabel* driver_info_lbl_{nullptr};
+    QLabel* resolution_lbl_{nullptr};
+    QComboBox* resolution_combo_{nullptr};
+    MarqueeLabel* res_readback_lbl_{nullptr};
     QLabel* exp_val_lbl_{nullptr};
     QDoubleSpinBox* exp_spin_{nullptr};
     QCheckBox* lx_mode_chk_{nullptr};

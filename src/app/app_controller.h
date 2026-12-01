@@ -42,6 +42,10 @@ namespace sabit::app {
 struct PreviewData {
     int width{0};
     int height{0};
+    int source_width{0};
+    int source_height{0};
+    double source_fps{0.0};
+    std::string source_pixel_format;
     std::vector<uint8_t> rgb_pixels; // 8-bit RGB preview
     std::vector<uint32_t> histogram_256;
     std::vector<uint32_t> histogram_r;

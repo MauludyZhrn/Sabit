@@ -77,12 +77,17 @@ void VideoWidget::set_show_timestamp(bool show) {
     viewport()->update();
 }
 
-void VideoWidget::update_hud_info(int64_t exp_us, double gain, double temp_c, double fps, int binning) {
+void VideoWidget::update_hud_info(int64_t exp_us, double gain, double temp_c, double fps, int binning,
+                                  int source_w, int source_h, double source_fps, const QString& source_fmt) {
     hud_exp_us_ = exp_us;
     hud_gain_ = gain;
     hud_temp_c_ = temp_c;
     hud_fps_ = fps;
     hud_binning_ = binning;
+    hud_source_w_ = source_w;
+    hud_source_h_ = source_h;
+    hud_source_fps_ = source_fps;
+    hud_source_fmt_ = source_fmt;
 }
 
 void VideoWidget::clear_frame() {
@@ -346,19 +351,31 @@ void VideoWidget::drawForeground(QPainter* painter, const QRectF& /*rect*/) {
         painter->setFont(f2);
         painter->drawText((vp_rect.width() - text2_w) / 2, start_y + text1_h + 10 + text2_h, t2);
     } else if (show_sensor_ar_) {
-        // Sensor AR HUD (omit temperature if camera has no thermal sensor / NaN)
-        char hud_buf[256];
+        // Sensor AR HUD: explicitly separates actual HDMI/UVC source resolution & FPS from captured frame resolution
+        const int cap_w = current_image_.width();
+        const int cap_h = current_image_.height();
+        const int src_w = (hud_source_w_ > 0) ? hud_source_w_ : cap_w;
+        const int src_h = (hud_source_h_ > 0) ? hud_source_h_ : cap_h;
+
+        char src_part[96];
+        if (hud_source_fps_ >= 0.5) {
+            std::snprintf(src_part, sizeof(src_part), "Src:%dx%d@%.0ffps", src_w, src_h, hud_source_fps_);
+        } else {
+            std::snprintf(src_part, sizeof(src_part), "Src:%dx%d", src_w, src_h);
+        }
+
+        char hud_buf[320];
         const QString zoom_str = (zoom_factor_ <= 0.0) ? "Fit" : QString::asprintf("%.1fx", zoom_factor_);
         if (std::isnan(hud_temp_c_)) {
             std::snprintf(hud_buf, sizeof(hud_buf),
-                " %dx%d | %.1fms | G:%.0f | B:%dx%d | %.1f FPS | %s ",
-                current_image_.width(), current_image_.height(),
-                hud_exp_us_ / 1000.0, hud_gain_, hud_binning_, hud_binning_,
+                " %s | Cap:%dx%d | %.1fms | G:%.0f | %.1f FPS | %s ",
+                src_part, cap_w, cap_h,
+                hud_exp_us_ / 1000.0, hud_gain_,
                 hud_fps_, zoom_str.toUtf8().constData());
         } else {
             std::snprintf(hud_buf, sizeof(hud_buf),
-                " %dx%d | %.1fms | G:%.0f | B:%dx%d | %.1f FPS | %.1f°C | %s ",
-                current_image_.width(), current_image_.height(),
+                " %s | Cap:%dx%d | %.1fms | G:%.0f | B:%dx%d | %.1f FPS | %.1f\xc2\xb0""C | %s ",
+                src_part, cap_w, cap_h,
                 hud_exp_us_ / 1000.0, hud_gain_, hud_binning_, hud_binning_,
                 hud_fps_, hud_temp_c_, zoom_str.toUtf8().constData());
         }

@@ -739,6 +739,158 @@ void test_ascom_and_simulator_mount_with_st4_guard() {
     std::cout << "  PASS: ASCOM registry scan, SimulatorMount GoTo/Sync & ST4-Only guard verified." << std::endl;
 }
 
+void test_adaptive_resolution_fallback_and_480p_yolov8_pipeline() {
+    std::cout << "[Test 9] Adaptive HDMI/UVC Resolution Detection, 480p Fallback & YOLOv8 Internal Scaling..." << std::endl;
+
+    // 1. Mode deduplication & format priority (YUY2 preferred over MJPG for same WxH@FPS)
+    std::vector<camera::VideoMode> noisy_modes = {
+        {0, 0, 30.0, "YUY2"},
+        {1920, 1080, 30.0, "MJPG"},
+        {1920, 1080, 30.0, "YUY2"},
+        {1920, 1080, 60.0, "MJPG"},
+        {1280,  720, 30.0, "NV12"},
+        { 640,  480, 30.0, "YUY2"}
+    };
+    auto deduped = camera::UvcCamera::deduplicate_modes(noisy_modes);
+    TEST_CHECK(deduped.size() == 4, "Deduplication must drop 0x0 and merge duplicate 1920x1080@30 modes");
+    TEST_CHECK(deduped[0].width == 1920 && deduped[0].height == 1080 && std::abs(deduped[0].fps - 60.0) < 0.5,
+               "Highest res & FPS mode must be sorted first");
+    TEST_CHECK(deduped[1].width == 1920 && deduped[1].height == 1080 && deduped[1].pixel_format == "YUY2",
+               "YUY2 must beat MJPG for duplicate 1920x1080@30");
+
+    // 2. 480p-only HDMI capture device (NO 1080p, NO 720p) -> must auto-select 480p cleanly with fallback
+    std::vector<camera::VideoMode> modes_480p_only = {
+        {640, 480, 15.0, "YUY2"},
+        {640, 480, 30.0, "YUY2"},
+        {720, 480, 30.0, "MJPG"}
+    };
+    auto order_480p = camera::UvcCamera::build_resolution_fallback_order(modes_480p_only);
+    TEST_CHECK(order_480p.size() == 3, "480p-only fallback order must preserve all 3 native modes");
+    TEST_CHECK(order_480p[0].height == 480 && std::abs(order_480p[0].fps - 30.0) < 0.5,
+               "480p-only auto-detection must pick 30fps 480p mode without assuming 1080p");
+    TEST_CHECK(order_480p[2].width == 640 && order_480p[2].height == 480 && std::abs(order_480p[2].fps - 15.0) < 0.5,
+               "Lowest FPS 480p mode must sit at end of fallback chain");
+
+    // 3. Multi-res device with sluggish 4K@5fps -> auto must prefer smooth 1080p@60fps and step down to 480p
+    std::vector<camera::VideoMode> multi_modes = {
+        {3840, 2160,  5.0, "MJPG"},
+        {1920, 1080, 60.0, "YUY2"},
+        {1280,  720, 60.0, "YUY2"},
+        { 720,  480, 30.0, "YUY2"},
+        { 640,  480, 30.0, "YUY2"}
+    };
+    auto auto_multi = camera::UvcCamera::build_resolution_fallback_order(multi_modes);
+    TEST_CHECK(auto_multi.size() == 5, "Multi-mode fallback order must keep all 5 modes");
+    TEST_CHECK(auto_multi[0].width == 1920 && auto_multi[0].height == 1080,
+               "Auto mode must prefer smooth 1080p@60fps over sluggish 4K@5fps");
+    TEST_CHECK(auto_multi[1].width == 1280 && auto_multi[1].height == 720,
+               "First fallback step after 1080p must be 720p");
+
+    // Explicit preference for 720x480 -> exact match first, then 640x480 step-down
+    auto pref_480 = camera::UvcCamera::build_resolution_fallback_order(multi_modes, 720, 480, 30.0);
+    TEST_CHECK(pref_480[0].width == 720 && pref_480[0].height == 480, "Requested 720x480 must be first");
+    TEST_CHECK(pref_480[1].width == 640 && pref_480[1].height == 480, "Step-down fallback from 720x480 must try 640x480 next");
+
+    // Empty native list fallback ladder must reach 640x480 cleanly
+    auto empty_ladder = camera::UvcCamera::build_resolution_fallback_order({});
+    TEST_CHECK(!empty_ladder.empty() && empty_ladder.back().width == 640 && empty_ladder.back().height == 480,
+               "Empty native mode list must still provide fallback ladder down to 640x480");
+
+    // 4. 480p (640x480, 720x480) & 240p (320x240) internal scaling into YOLOv8s [1, 3, 640, 640] + bbox restore
+    detect::OnnxDetector detector;
+    detect::OnnxDetectorConfig cfg;
+    cfg.model_path = "models/hilal/yolov8s/hilal_yolov8s_640.onnx";
+    cfg.manifest_path = "models/manifest.json";
+    cfg.profiles_path = "models/hilal/model_profiles.json";
+    cfg.model_id = "yolov8s";
+    cfg.conf_threshold = 0.30f;
+    cfg.nms_threshold = 0.45f;
+    cfg.verify_hash = true;
+    cfg.prefer_cuda = false;
+    TEST_CHECK(detector.init(cfg).is_ok(), "YOLOv8s init for 480p pipeline test failed");
+
+    // Load real validated 640x640 Hilal sample and construct realistic 480p (640x480 & 720x480) camera frames
+    auto img_res = detect::OnnxDetector::load_image_file("models/hilal/yolov8s/samples/sample_input.jpg");
+    TEST_CHECK(img_res.is_ok(), "Failed to load sample_input.jpg for 480p test");
+    const core::Frame& src640 = img_res.value();
+
+    auto make_scaled_frame = [&](int dst_w, int dst_h) {
+        core::Frame out = core::Frame::create_allocated(dst_w, dst_h, 3, 8);
+        out.source_width = dst_w;
+        out.source_height = dst_h;
+        out.source_fps = 30.0;
+        out.timestamp_utc = core::Clock::now_utc();
+        // Place centered aspect-preserved image on twilight canvas
+        int fit_h = dst_h;
+        int fit_w = std::min(dst_w, dst_h);
+        int ox = (dst_w - fit_w) / 2;
+        std::fill_n(out.pixels.get(), out.pixel_count(), uint16_t(12));
+        for (int y = 0; y < fit_h; ++y) {
+            int sy = std::clamp((y * src640.height) / fit_h, 0, src640.height - 1);
+            for (int x = 0; x < fit_w; ++x) {
+                int sx = std::clamp((x * src640.width) / fit_w, 0, src640.width - 1);
+                size_t si = (static_cast<size_t>(sy) * src640.width + sx) * 3;
+                size_t di = (static_cast<size_t>(y) * dst_w + (ox + x)) * 3;
+                out.pixels[di + 0] = src640.pixels[si + 0];
+                out.pixels[di + 1] = src640.pixels[si + 1];
+                out.pixels[di + 2] = src640.pixels[si + 2];
+            }
+        }
+        return out;
+    };
+
+    // 4a. 640x480 (4:3 480p)
+    core::Frame f_640x480 = make_scaled_frame(640, 480);
+    detect::LetterboxMeta meta_480{};
+    auto pre_480 = detector.preprocessImage(f_640x480, meta_480);
+    TEST_CHECK(pre_480.is_ok() && pre_480.value().size() == static_cast<size_t>(1 * 3 * 640 * 640),
+               "640x480 frame must scale cleanly into [1, 3, 640, 640] tensor");
+    TEST_CHECK(std::abs(meta_480.scale - 1.0f) < 1e-4f && meta_480.new_unpad_w == 640 &&
+               meta_480.new_unpad_h == 480 && meta_480.top == 80 && meta_480.left == 0,
+               "640x480 letterbox geometry mismatch");
+
+    auto det_480 = detector.detect(f_640x480);
+    TEST_CHECK(det_480.is_ok() && det_480.value().is_valid, "YOLOv8s detect() on 640x480 must succeed");
+    TEST_CHECK(det_480.value().input_frame_width == 640 && det_480.value().input_frame_height == 480,
+               "DetectionResult must record 640x480 input dimensions");
+    TEST_CHECK(det_480.value().model_input_width == 640 && det_480.value().model_input_height == 640,
+               "DetectionResult must record 640x640 YOLOv8 model input dimensions");
+    for (const auto& d : det_480.value().detections) {
+        TEST_CHECK(d.x >= 0.0f && d.y >= 0.0f && d.x + d.width <= 640.5f && d.y + d.height <= 480.5f,
+                   "Restored 640x480 detection box must remain within frame bounds");
+    }
+
+    // 4b. 720x480 (NTSC 480p)
+    core::Frame f_720x480 = make_scaled_frame(720, 480);
+    detect::LetterboxMeta meta_720{};
+    auto pre_720 = detector.preprocessImage(f_720x480, meta_720);
+    TEST_CHECK(pre_720.is_ok() && pre_720.value().size() == static_cast<size_t>(1 * 3 * 640 * 640),
+               "720x480 frame must scale cleanly into [1, 3, 640, 640] tensor");
+    TEST_CHECK(std::abs(meta_720.scale - (640.0f / 720.0f)) < 1e-4f && meta_720.new_unpad_w == 640 &&
+               meta_720.new_unpad_h == 427 && meta_720.top == 106,
+               "720x480 letterbox geometry mismatch");
+
+    auto det_720 = detector.detect(f_720x480);
+    TEST_CHECK(det_720.is_ok() && det_720.value().is_valid, "YOLOv8s detect() on 720x480 must succeed");
+    TEST_CHECK(det_720.value().input_frame_width == 720 && det_720.value().input_frame_height == 480,
+               "DetectionResult must record 720x480 input dimensions");
+    for (const auto& d : det_720.value().detections) {
+        TEST_CHECK(d.x >= 0.0f && d.y >= 0.0f && d.x + d.width <= 720.5f && d.y + d.height <= 480.5f,
+                   "Restored 720x480 detection box must remain within frame bounds");
+    }
+
+    // 4c. Sub-480p upscaling (320x240 -> 640x480 inside 640x640 canvas)
+    core::Frame f_320x240 = make_scaled_frame(320, 240);
+    detect::LetterboxMeta meta_240{};
+    auto pre_240 = detector.preprocessImage(f_320x240, meta_240);
+    TEST_CHECK(pre_240.is_ok() && std::abs(meta_240.scale - 2.0f) < 1e-4f &&
+               meta_240.new_unpad_w == 640 && meta_240.new_unpad_h == 480 && meta_240.top == 80,
+               "320x240 frame must upscale cleanly by 2.0x into 640x640 letterbox");
+
+    detector.close();
+    std::cout << "  PASS: Adaptive HDMI/UVC resolution detection, 480p fallback & YOLOv8 scaling verified." << std::endl;
+}
+
 int main() {
     std::cout << "=== Sabit Batch 3 Integration Tests (Hardware & AI) ===" << std::endl;
 
@@ -751,8 +903,9 @@ int main() {
         test_detection_logging_csv();
         test_hilal_v2_dual_model_validation();
         test_ascom_and_simulator_mount_with_st4_guard();
+        test_adaptive_resolution_fallback_and_480p_yolov8_pipeline();
 
-        std::cout << "\n>>> ALL BATCH 3 INTEGRATION TESTS PASSED (8/8) <<<" << std::endl;
+        std::cout << "\n>>> ALL BATCH 3 INTEGRATION TESTS PASSED (9/9) <<<" << std::endl;
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << std::endl;

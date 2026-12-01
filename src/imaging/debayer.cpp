@@ -68,6 +68,9 @@ core::Frame debayer_bilinear(const core::Frame& mosaic) {
     out.binning = mosaic.binning;
     out.timestamp_utc = mosaic.timestamp_utc;
     out.clock_sync = mosaic.clock_sync;
+    out.source_width = mosaic.source_width;
+    out.source_height = mosaic.source_height;
+    out.source_fps = mosaic.source_fps;
     out.bayer = core::BayerPattern::None;
 
     const Cfa cfa = make_cfa(mosaic.bayer);

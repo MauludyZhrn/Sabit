@@ -31,6 +31,13 @@ struct Cooler {
     std::optional<double> target_c;
 };
 
+struct VideoMode {
+    int width{0};
+    int height{0};
+    double fps{0.0};
+    std::string pixel_format; // e.g. "YUY2", "MJPG", "NV12", "RGB32", "RAW16"
+};
+
 struct CameraCapabilities {
     bool can_control_exposure{true};
     bool can_control_gain{true};
@@ -43,6 +50,7 @@ struct CameraCapabilities {
     bool can_auto_exposure{true};
     bool can_auto_gain{true};
     bool can_crop_dslr_aspect{false};
+    bool can_select_resolution{false};
 };
 
 struct CameraCaps {
@@ -58,6 +66,12 @@ struct CameraCaps {
     double max_gain{600.0};
     std::vector<int> supported_bins{1, 2, 4};
     std::vector<int> supported_bit_depths{8, 16};
+    std::vector<VideoMode> supported_modes;
+    int active_source_width{0};
+    int active_source_height{0};
+    double active_source_fps{0.0};
+    std::string active_pixel_format;
+    bool resolution_fallback_used{false};
     bool has_cooler{false};
     bool is_color{false};
     core::BayerPattern bayer{core::BayerPattern::None};
@@ -76,6 +90,9 @@ struct CameraSettings {
     std::optional<bool>    auto_exposure;
     std::optional<bool>    auto_gain;
     std::optional<bool>    crop_dslr_pillarbox;
+    std::optional<int>     target_width;
+    std::optional<int>     target_height;
+    std::optional<double>  target_fps;
 };
 
 struct CameraStatus {
@@ -86,6 +103,13 @@ struct CameraStatus {
     double actual_fps{0.0};
     uint64_t frames_captured{0};
     uint64_t frames_dropped_hw{0};
+    // Separate actual HDMI/UVC/sensor source vs captured output frame resolution
+    int source_width{0};
+    int source_height{0};
+    double source_fps{0.0};
+    std::string source_pixel_format;
+    int capture_width{0};
+    int capture_height{0};
 };
 
 using FrameCallback = std::function<void(const core::Frame&)>;

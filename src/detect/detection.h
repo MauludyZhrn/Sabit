@@ -50,6 +50,12 @@ struct DetectionResult {
     int64_t timestamp_utc_ms{0};
     double inference_time_ms{0.0};
     bool is_valid{false};
+    // Internal frame scaling telemetry (captured frame -> YOLOv8 input tensor)
+    int input_frame_width{0};
+    int input_frame_height{0};
+    int model_input_width{640};
+    int model_input_height{640};
+    float letterbox_scale{1.0f};
 };
 
 } // namespace sabit::detect
