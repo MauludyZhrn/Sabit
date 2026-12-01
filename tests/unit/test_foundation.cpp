@@ -338,6 +338,55 @@ void test_ascom_scale_to_u16() {
     TEST_ASSERT(scale_to_u16(-5, 0) == 0, "Negative with MaxADU=0 must clamp to 0");
 }
 
+// 9. ASCOM DSLR Diagnostic Error Formatting, Gains Index Clamping & Default Telemetry
+void test_ascom_error_and_gain_helpers() {
+    using sabit::camera::AscomCamera;
+
+    // Actionable DSLR diagnostic hints + COM EXCEPINFO forwarding
+    std::string e_port = AscomCamera::format_ascom_error(
+        "ASCOM.DSLR.Camera", "Connected = True", "COMM_PORT_IS_IN_USE", 0x80020009u);
+    TEST_ASSERT(e_port.find("COMM_PORT_IS_IN_USE") != std::string::npos, "COMM_PORT_IS_IN_USE must be preserved");
+    TEST_ASSERT(e_port.find("EOS Utility") != std::string::npos, "COMM_PORT_IS_IN_USE must include EOS Utility hint");
+
+    std::string e_dial = AscomCamera::format_ascom_error(
+        "ASCOM.DSLR.Camera", "Connected = True",
+        "For old cameras the wheel needs to be (M) position and for newer cameras the wheel needs to be (B) position",
+        0x80020009u);
+    TEST_ASSERT(e_dial.find("mode dial to M") != std::string::npos, "Mode dial error must include M/B hint");
+
+    std::string e_iso = AscomCamera::format_ascom_error(
+        "ASCOM.DSLR.Camera", "Connected = True",
+        "Sequence contains no elements", 0x80020009u);
+    TEST_ASSERT(e_iso.find("manual ISO") != std::string::npos, "Empty ISO list error must include manual ISO hint");
+
+    std::string e_conn = AscomCamera::format_ascom_error(
+        "ASCOM.DSLR.Camera", "Connected = True",
+        "Camera not connected", 0x80020009u);
+    TEST_ASSERT(e_conn.find("USB data cable") != std::string::npos, "NotConnected error must include USB/Wi-Fi hint");
+
+    std::string e_hr = AscomCamera::format_ascom_error(
+        "ASCOM.DSLR.Camera", "CoCreateInstance", "", 0x80070057u);
+    TEST_ASSERT(e_hr.find("0x80070057") != std::string::npos, "Empty detail must surface hex HRESULT");
+
+    // Gains string array index clamping (ASCOM.DSLR.Camera has 29 ISO entries: 0..28)
+    TEST_ASSERT(AscomCamera::clamp_ascom_gain(100.0, 0.0, 400.0, 29) == 28, "Gain 100.0 must clamp to index 28");
+    TEST_ASSERT(AscomCamera::clamp_ascom_gain(-5.0, 0.0, 400.0, 29) == 0, "Negative gain must clamp to index 0");
+    TEST_ASSERT(AscomCamera::clamp_ascom_gain(4.0, 0.0, 400.0, 29) == 4, "Default ISO 100 index 4 must stay 4");
+    TEST_ASSERT(AscomCamera::clamp_ascom_gain(4.6, 0.0, 400.0, 29) == 5, "Fractional gain index must round cleanly");
+
+    // Numeric GainMin..GainMax clamping (standard CCD/CMOS driver without Gains list)
+    TEST_ASSERT(AscomCamera::clamp_ascom_gain(500.0, 0.0, 400.0, 0) == 400, "Numeric gain must clamp to GainMax");
+    TEST_ASSERT(AscomCamera::clamp_ascom_gain(-10.0, 0.0, 400.0, 0) == 0, "Numeric gain must clamp to GainMin");
+    TEST_ASSERT(AscomCamera::clamp_ascom_gain(125.0, 0.0, 400.0, 0) == 125, "In-range numeric gain must stay exact");
+
+    // Disconnected AscomCamera status telemetry defaults
+    AscomCamera ascom;
+    auto st = ascom.status();
+    TEST_ASSERT(!st.is_connected, "New AscomCamera must start disconnected");
+    TEST_ASSERT(st.source_width == 0 && st.source_height == 0, "Disconnected AscomCamera source dims must be 0");
+    TEST_ASSERT(st.capture_width == 0 && st.capture_height == 0, "Disconnected AscomCamera capture dims must be 0");
+}
+
 int main() {
     std::cout << "========================================================\n";
     std::cout << " Sabit Foundation C++20 Unit Test Suite\n";
@@ -351,6 +400,7 @@ int main() {
     RUN_TEST(test_latest_slot);
     RUN_TEST(test_simulator_camera);
     RUN_TEST(test_ascom_scale_to_u16);
+    RUN_TEST(test_ascom_error_and_gain_helpers);
 
     std::cout << "========================================================\n";
     std::cout << " Summary: " << g_tests_passed << " passed, " << g_tests_failed << " failed.\n";

@@ -18,4 +18,8 @@ target_link_libraries(sabit_app PUBLIC
     sabit_core
 )
 
+if(WIN32)
+    target_link_libraries(sabit_app PUBLIC setupapi)
+endif()
+
 target_compile_features(sabit_app PUBLIC cxx_std_20)

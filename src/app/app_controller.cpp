@@ -5,11 +5,16 @@
 #include "src/imaging/debayer.h"
 
 #include <windows.h>
+#if defined(_WIN32)
+#include <setupapi.h>
+#endif
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -156,80 +161,117 @@ std::vector<camera::CameraId> AppController::enumerate_cameras(bool force_rescan
         }
     }
 
-    // 4. ASCOM Camera COM Drivers
-    auto ascom_list = camera::AscomCamera::enumerate_cameras(true);
-    list.insert(list.end(), ascom_list.begin(), ascom_list.end());
-
+    // 4. ASCOM Camera COM Drivers & Currently Connected USB Astronomy / DSLR Devices
+    std::vector<camera::CameraId> present_usb_dslrs;
 #if defined(_WIN32)
-    // 4b. Scan Windows USB Registry History for astronomy & DSLR cameras previously connected to this PC
-    // (ZWO VID_03C3, QHYCCD VID_1618, Canon VID_04A9, Nikon VID_04B0, Sony VID_054C, SVBONY VID_F266, Touptek VID_0547)
-    HKEY h_usb = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Enum\\USB", 0, KEY_READ, &h_usb) == ERROR_SUCCESS) {
-        wchar_t vid_key[256];
-        DWORD idx = 0;
-        while (RegEnumKeyW(h_usb, idx++, vid_key, 256) == ERROR_SUCCESS) {
-            std::wstring wvid(vid_key);
-            for (auto& ch : wvid) ch = static_cast<wchar_t>(towupper(ch));
+    // Enumerate ONLY currently attached (present) USB devices via SetupAPI so offline/historical
+    // cameras no longer clutter the Cameras menu.
+    // Vendor IDs: ZWO (03C3), QHYCCD (1618), Canon (04A9), Nikon (04B0).
+    // Intentionally excludes Sony (054C) to avoid matching PlayStation DualShock controllers.
+    HDEVINFO dev_info = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (dev_info != INVALID_HANDLE_VALUE) {
+        SP_DEVINFO_DATA dev_data{};
+        dev_data.cbSize = sizeof(SP_DEVINFO_DATA);
+        for (DWORD idx = 0; SetupDiEnumDeviceInfo(dev_info, idx, &dev_data); ++idx) {
+            wchar_t hwid_buf[1024] = {0};
+            DWORD reg_type = 0;
+            DWORD bytes_needed = 0;
+            if (!SetupDiGetDeviceRegistryPropertyW(
+                    dev_info, &dev_data, SPDRP_HARDWAREID, &reg_type,
+                    reinterpret_cast<PBYTE>(hwid_buf), sizeof(hwid_buf) - sizeof(wchar_t), &bytes_needed)) {
+                continue;
+            }
+            size_t wchar_count = bytes_needed / sizeof(wchar_t);
+            std::wstring hwid_upper;
+            hwid_upper.reserve(wchar_count);
+            for (size_t i = 0; i < wchar_count; ++i) {
+                wchar_t c = hwid_buf[i];
+                hwid_upper.push_back(c == L'\0' ? L' ' : static_cast<wchar_t>(towupper(c)));
+            }
+
             std::string mapped_driver;
-            if (wvid.find(L"VID_03C3") != std::wstring::npos) mapped_driver = "zwo";
-            else if (wvid.find(L"VID_1618") != std::wstring::npos) mapped_driver = "qhy";
-            else if (wvid.find(L"VID_04A9") != std::wstring::npos || wvid.find(L"VID_04B0") != std::wstring::npos) mapped_driver = "ascom_dslr_usb";
+            if (hwid_upper.find(L"VID_03C3") != std::wstring::npos) {
+                mapped_driver = "zwo";
+            } else if (hwid_upper.find(L"VID_1618") != std::wstring::npos) {
+                mapped_driver = "qhy";
+            } else if (hwid_upper.find(L"VID_04A9") != std::wstring::npos ||
+                       hwid_upper.find(L"VID_04B0") != std::wstring::npos) {
+                mapped_driver = "ascom_dslr_usb";
+            }
             if (mapped_driver.empty()) continue;
 
-            HKEY h_dev = nullptr;
-            if (RegOpenKeyExW(h_usb, vid_key, 0, KEY_READ, &h_dev) == ERROR_SUCCESS) {
-                wchar_t inst_key[256];
-                DWORD inst_idx = 0;
-                while (RegEnumKeyW(h_dev, inst_idx++, inst_key, 256) == ERROR_SUCCESS) {
-                    HKEY h_inst = nullptr;
-                    if (RegOpenKeyExW(h_dev, inst_key, 0, KEY_READ, &h_inst) == ERROR_SUCCESS) {
-                        wchar_t fname[512] = {0};
-                        DWORD fname_sz = sizeof(fname);
-                        DWORD type = 0;
-                        bool ok = (RegQueryValueExW(h_inst, L"FriendlyName", nullptr, &type, reinterpret_cast<LPBYTE>(fname), &fname_sz) == ERROR_SUCCESS && fname[0] != L'\0');
-                        if (!ok) {
-                            fname_sz = sizeof(fname);
-                            ok = (RegQueryValueExW(h_inst, L"DeviceDesc", nullptr, &type, reinterpret_cast<LPBYTE>(fname), &fname_sz) == ERROR_SUCCESS && fname[0] != L'\0');
-                        }
-                        if (ok) {
-                            int len = WideCharToMultiByte(CP_UTF8, 0, fname, -1, nullptr, 0, nullptr, nullptr);
-                            std::string name_utf8;
-                            if (len > 1) {
-                                name_utf8.resize(len - 1);
-                                WideCharToMultiByte(CP_UTF8, 0, fname, -1, name_utf8.data(), len, nullptr, nullptr);
-                            }
-                            auto semi = name_utf8.find_last_of(';');
-                            if (semi != std::string::npos && semi + 1 < name_utf8.size()) {
-                                name_utf8 = name_utf8.substr(semi + 1);
-                            }
-                            if (!name_utf8.empty() && name_utf8.find("Composite") == std::string::npos) {
-                                std::string display_name = (mapped_driver == "zwo" || mapped_driver == "qhy")
-                                    ? name_utf8
-                                    : (name_utf8 + " (USB / DSLR)");
-                                bool dup = false;
-                                for (const auto& existing : list) {
-                                    if (existing.name == display_name || existing.name == name_utf8) { dup = true; break; }
-                                }
-                                if (!dup) {
-                                    if (mapped_driver == "zwo") {
-                                        list.push_back(camera::CameraId{.driver = "zwo", .id = "auto", .name = display_name});
-                                    } else if (mapped_driver == "qhy") {
-                                        list.push_back(camera::CameraId{.driver = "qhy", .id = "auto", .name = display_name});
-                                    } else {
-                                        list.push_back(camera::CameraId{.driver = "ascom", .id = "ASCOM.DSLR.Camera", .name = display_name});
-                                    }
-                                }
-                            }
-                        }
-                        RegCloseKey(h_inst);
-                    }
+            wchar_t fname[512] = {0};
+            DWORD fname_bytes = 0;
+            bool ok = SetupDiGetDeviceRegistryPropertyW(
+                dev_info, &dev_data, SPDRP_FRIENDLYNAME, &reg_type,
+                reinterpret_cast<PBYTE>(fname), sizeof(fname) - sizeof(wchar_t), &fname_bytes) && fname[0] != L'\0';
+            if (!ok) {
+                fname[0] = L'\0';
+                ok = SetupDiGetDeviceRegistryPropertyW(
+                    dev_info, &dev_data, SPDRP_DEVICEDESC, &reg_type,
+                    reinterpret_cast<PBYTE>(fname), sizeof(fname) - sizeof(wchar_t), &fname_bytes) && fname[0] != L'\0';
+            }
+            if (!ok) continue;
+
+            int len = WideCharToMultiByte(CP_UTF8, 0, fname, -1, nullptr, 0, nullptr, nullptr);
+            std::string name_utf8;
+            if (len > 1) {
+                name_utf8.resize(len - 1);
+                WideCharToMultiByte(CP_UTF8, 0, fname, -1, name_utf8.data(), len, nullptr, nullptr);
+            }
+            auto semi = name_utf8.find_last_of(';');
+            if (semi != std::string::npos && semi + 1 < name_utf8.size()) {
+                name_utf8 = name_utf8.substr(semi + 1);
+            }
+            if (name_utf8.empty()) continue;
+
+            std::string lower_name = name_utf8;
+            std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lower_name.find("composite") != std::string::npos ||
+                lower_name.find("hub") != std::string::npos ||
+                lower_name.find("printer") != std::string::npos ||
+                lower_name.find("scanner") != std::string::npos) {
+                continue;
+            }
+
+            std::string display_name = (mapped_driver == "zwo" || mapped_driver == "qhy")
+                ? name_utf8
+                : (name_utf8 + " (USB / DSLR)");
+
+            auto is_duplicate = [&](const std::vector<camera::CameraId>& vec) {
+                for (const auto& existing : vec) {
+                    if (existing.name == display_name || existing.name == name_utf8) return true;
                 }
-                RegCloseKey(h_dev);
+                return false;
+            };
+
+            if (mapped_driver == "zwo") {
+                if (!is_duplicate(list)) {
+                    list.push_back(camera::CameraId{.driver = "zwo", .id = "auto", .name = display_name});
+                }
+            } else if (mapped_driver == "qhy") {
+                if (!is_duplicate(list)) {
+                    list.push_back(camera::CameraId{.driver = "qhy", .id = "auto", .name = display_name});
+                }
+            } else {
+                if (!is_duplicate(present_usb_dslrs)) {
+                    present_usb_dslrs.push_back(camera::CameraId{
+                        .driver = "ascom",
+                        .id = "ASCOM.DSLR.Camera",
+                        .name = display_name
+                    });
+                }
             }
         }
-        RegCloseKey(h_usb);
+        SetupDiDestroyDeviceInfoList(dev_info);
     }
 #endif
+
+    // Place actively connected USB DSLR cameras ahead of generic ASCOM drivers
+    list.insert(list.end(), present_usb_dslrs.begin(), present_usb_dslrs.end());
+    auto ascom_list = camera::AscomCamera::enumerate_cameras(true);
+    list.insert(list.end(), ascom_list.begin(), ascom_list.end());
 
     // 5. Simulator & Test Cameras (SharpCap-compatible Test Cameras + Hilal Simulator)
     list.push_back(camera::CameraId{.driver = "sim", .id = "starfield", .name = "Test Camera 1 (Deep Sky)"});

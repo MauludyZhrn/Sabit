@@ -14,6 +14,7 @@
 #include "src/ui/dialogs/update_dialog.h"
 #include "src/astro/criteria.h"
 #include "src/astro/plate_solver.h"
+#include "src/camera/ascom/ascom_camera.h"
 #include "src/imaging/io/fits_writer.h"
 #include "src/imaging/io/image_writer.h"
 #include "src/core/logger.h"
@@ -41,6 +42,7 @@
 #include <QFileInfo>
 #include <QMetaObject>
 #include <QPointer>
+#include <algorithm>
 #include <filesystem>
 #include <iostream>
 #include <thread>
@@ -410,6 +412,23 @@ void MainWindow::rebuild_cameras_menu() {
     act_connect_cam_ = m_camera_->addAction(tr_str("advanced_camera_dialog"), this, &MainWindow::on_connect_camera_clicked);
     act_connect_cam_->setShortcut(QKeySequence("Ctrl+K"));
 
+    const bool has_ascom_dslr = std::any_of(cams.begin(), cams.end(), [](const camera::CameraId& c) {
+        return c.driver == "ascom" && c.id == "ASCOM.DSLR.Camera";
+    });
+    if (has_ascom_dslr) {
+        m_camera_->addAction(is_id ? "Pengaturan ASCOM DSLR..." : "ASCOM DSLR Setup...", this, [this, is_id]() {
+            auto res = camera::AscomCamera::show_driver_setup("ASCOM.DSLR.Camera");
+            if (!res.is_ok()) {
+                QMessageBox::warning(
+                    this,
+                    is_id ? "Pengaturan ASCOM DSLR" : "ASCOM DSLR Setup",
+                    QString::fromStdString(res.error().message));
+            } else {
+                video_widget_->show_toast(is_id ? "Pengaturan ASCOM DSLR selesai" : "ASCOM DSLR Setup completed");
+            }
+        });
+    }
+
     m_camera_->addSeparator();
 
     auto* cam_group = new QActionGroup(m_camera_);
@@ -458,6 +477,12 @@ void MainWindow::rebuild_cameras_menu() {
         };
 
     auto add_driver_submenu = [&](const QString& title, std::vector<camera::CameraId> list, const QString& empty_hint) {
+        // Promote actively connected USB DSLR entries to the front of ASCOM Cameras so they appear
+        // immediately in the primary dropdown instead of being buried under "More Cameras".
+        std::stable_partition(list.begin(), list.end(), [](const camera::CameraId& c) {
+            return c.name.find("(USB / DSLR)") != std::string::npos;
+        });
+
         // Promote currently connected camera to index 0 so it is immediately visible in the first dropdown
         if (current_status.is_connected && !sys_st.camera_name.empty()) {
             auto it = std::find_if(list.begin(), list.end(), [&](const camera::CameraId& c) {
@@ -2415,7 +2440,7 @@ void MainWindow::on_about_clicked() {
     if (is_id) {
         QMessageBox::about(this, "Tentang Sabit",
             "<h3>Sabit \xe2\x80\x94 Presisi Otomatis Pengamatan Hilal</h3>"
-            "<p><b>Versi 1.2.2</b> (Native C++20 / Qt 6.8)</p>"
+            "<p><b>Versi 1.2.3</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Aplikasi observasi dan pembuktian rukyatul hilal terintegrasi dengan pemrosesan citra 16-bit, "
             "<i>plate solving</i> astrometri bintang, kontrol <b>ASCOM Telescope Mount</b>, kalkulasi astronomi toposentrik presisi, "
             "dan deteksi kecerdasan buatan (<i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i>) berkoordinat Alt/Az nyata.</p>"
@@ -2428,7 +2453,7 @@ void MainWindow::on_about_clicked() {
     } else {
         QMessageBox::about(this, "About Sabit",
             "<h3>Sabit \xe2\x80\x94 Automated Precision for Lunar Sighting</h3>"
-            "<p><b>Version 1.2.2</b> (Native C++20 / Qt 6.8)</p>"
+            "<p><b>Version 1.2.3</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Integrated lunar crescent (<i>hilal</i>) sighting application featuring 16-bit astronomical image processing, "
             "astrometric star plate solving, <b>ASCOM Telescope Mount</b> integration, precision topocentric ephemeris calculations, "
             "and <i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i> AI detection with auditable Alt/Az telemetry.</p>"

@@ -40,6 +40,20 @@ public:
         return sabit::camera::scale_to_u16(value, max_adu);
     }
 
+    // Pure helpers for COM diagnostic formatting & ASCOM Gain/ISO range clamping (unit-testable)
+    [[nodiscard]] static std::string format_ascom_error(
+        const std::string& prog_id,
+        const std::string& operation,
+        const std::string& raw_detail,
+        uint32_t hresult = 0
+    );
+    [[nodiscard]] static short clamp_ascom_gain(
+        double requested_gain,
+        double min_gain,
+        double max_gain,
+        size_t gains_count = 0
+    );
+
 private:
     struct Command {
         CameraSettings settings;
@@ -56,7 +70,15 @@ private:
     CameraSettings active_settings_{};
     bool is_open_{false};
     bool can_abort_exposure_{false};
+    bool uses_gain_index_{false};
+    bool is_dslr_raw_mode_{false};
     int32_t max_adu_{65535};
+    std::vector<std::string> gain_names_;
+    int source_width_{0};
+    int source_height_{0};
+    std::string source_pixel_format_;
+    int capture_width_{0};
+    int capture_height_{0};
     std::atomic<bool> worker_running_{false};
     std::atomic<bool> is_streaming_{false};
     std::atomic<bool> is_disconnected_{false};
