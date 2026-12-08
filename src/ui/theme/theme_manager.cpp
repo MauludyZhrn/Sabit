@@ -22,30 +22,30 @@ ThemeManager::ThemeManager() {
 }
 
 void ThemeManager::set_fallback_tokens() {
-    // 1. Dark Sabit (Warm Charcoal & Sand — Design.md Section 2)
+    // 1. Dark Mode (Monochrome Graphite — Visux Minimalist Dark)
     themes_[ThemeType::Dark] = ThemeColors{
-        .bg = "#121110",
-        .surface = "#1B1917",
-        .surface2 = "#252220",
-        .hover = "#302C29",
-        .border = "#38332F",
-        .border_subtle = "#2A2724",
-        .border_control = "#80766C",
-        .text = "#F7F5F2",
-        .muted = "#B3AAA0",
-        .accent = "#D4C4B0",
-        .accent_secondary = "#B89A82",
-        .on_accent = "#1B1410",
-        .focus = "#D4C4B0",
-        .danger = "#F87168",
-        .danger_bg = "#3A1714",
-        .on_danger = "#1B0A08",
-        .success = "#6FCF7C",
-        .warn = "#F5B545",
-        .info = "#78AEFA",
-        .video_bg = "#0A0908",
-        .overlay = "#D4C4B0",
-        .console_fg = "#E4DCD2"
+        .bg = "#0E0E0E",
+        .surface = "#181818",
+        .surface2 = "#242424",
+        .hover = "#2F2F2F",
+        .border = "#2E2E2E",
+        .border_subtle = "#222222",
+        .border_control = "#787878",
+        .text = "#F5F5F5",
+        .muted = "#9E9E9E",
+        .accent = "#F5F5F5",
+        .accent_secondary = "#D4D4D4",
+        .on_accent = "#111111",
+        .focus = "#F5F5F5",
+        .danger = "#F87171",
+        .danger_bg = "#3A1616",
+        .on_danger = "#140606",
+        .success = "#4ADE80",
+        .warn = "#FBBF24",
+        .info = "#60A5FA",
+        .video_bg = "#050505",
+        .overlay = "#F5F5F5",
+        .console_fg = "#E5E5E5"
     };
 
     // 2. Night Vision Red (Zero blue/green light emission - FR-28 / NFR-12)
@@ -74,30 +74,30 @@ void ThemeManager::set_fallback_tokens() {
         .console_fg = "#FF2A2A"
     };
 
-    // 3. Light Sabit (Warm Alabaster & Espresso — Design.md Section 2)
+    // 3. Light Mode (Monochrome Crisp Light — Visux Minimalist Light)
     themes_[ThemeType::Light] = ThemeColors{
-        .bg = "#F7F5F2",
+        .bg = "#F2F2F2",
         .surface = "#FFFFFF",
-        .surface2 = "#F1ECE5",
-        .hover = "#E9E1D7",
-        .border = "#E3DBD0",
-        .border_subtle = "#EEE9E2",
-        .border_control = "#8F8275",
-        .text = "#111827",
-        .muted = "#5F574F",
-        .accent = "#7C5E4A",
-        .accent_secondary = "#6B5040",
+        .surface2 = "#EBEBEB",
+        .hover = "#E2E2E2",
+        .border = "#E0E0E0",
+        .border_subtle = "#EAEAEA",
+        .border_control = "#737373",
+        .text = "#111111",
+        .muted = "#666666",
+        .accent = "#111111",
+        .accent_secondary = "#333333",
         .on_accent = "#FFFFFF",
-        .focus = "#7C5E4A",
-        .danger = "#B42318",
-        .danger_bg = "#FDECEA",
+        .focus = "#111111",
+        .danger = "#C62828",
+        .danger_bg = "#FDECEC",
         .on_danger = "#FFFFFF",
-        .success = "#276B32",
-        .warn = "#8A5300",
-        .info = "#1D5FBF",
-        .video_bg = "#0F1115",
-        .overlay = "#D4C4B0",
-        .console_fg = "#3D3630"
+        .success = "#1E7E34",
+        .warn = "#9A5B00",
+        .info = "#1A5FB4",
+        .video_bg = "#0A0A0A",
+        .overlay = "#F5F5F5",
+        .console_fg = "#262626"
     };
 }
 
@@ -524,12 +524,12 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             border-radius: 3px;
         }
 
-        /* ---------- Fluent Controls ---------- */
+        /* ---------- Fluent Controls (Monochrome Primary & Secondary Hierarchy) ---------- */
         QPushButton {
             background-color: @SURFACE2@;
             color: @TEXT@;
             border: 1px solid @BORDER@;
-            border-radius: 8px;
+            border-radius: 7px;
             padding: 5px 14px;
             min-height: 20px;
             font-weight: 500;
@@ -539,23 +539,28 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             border-color: @BORDER_CONTROL@;
         }
         QPushButton:pressed {
-            background-color: @BORDER_SUBTLE@;
+            background-color: @BORDER@;
         }
         QPushButton[class="primary"] {
-            background-color: @TEXT@;
-            color: @BG@;
-            border-color: @TEXT@;
+            background-color: @ACCENT@;
+            color: @ON_ACCENT@;
+            border: 1px solid @ACCENT@;
             font-weight: 600;
         }
         QPushButton[class="primary"]:hover {
-            background-color: @ACCENT@;
+            background-color: @ACCENT_SECONDARY@;
             color: @ON_ACCENT@;
-            border-color: @ACCENT@;
+            border-color: @ACCENT_SECONDARY@;
+        }
+        QPushButton[class="primary"]:pressed {
+            background-color: @MUTED@;
+            color: @ON_ACCENT@;
+            border-color: @MUTED@;
         }
         QPushButton[class="danger"] {
             background-color: @DANGER_BG@;
             color: @DANGER@;
-            border-color: @DANGER@;
+            border: 1px solid @DANGER@;
             font-weight: 600;
         }
         QPushButton[class="danger"]:hover {
@@ -716,14 +721,15 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             border-radius: 3px;
         }
         QSlider::handle:horizontal {
-            background: @TEXT@;
-            border: 2px solid @ACCENT@;
+            background: @ACCENT@;
+            border: 2px solid @SURFACE@;
             width: 14px;
             margin: -5px 0;
             border-radius: 8px;
         }
         QSlider::handle:horizontal:hover {
-            background: @ACCENT@;
+            background: @ACCENT_SECONDARY@;
+            border-color: @ACCENT@;
         }
         QSlider::groove:horizontal:disabled {
             border-color: @BORDER_SUBTLE@;

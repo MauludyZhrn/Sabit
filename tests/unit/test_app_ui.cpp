@@ -221,7 +221,7 @@ void test_theme_and_translator() {
     // Verify all 3 stylesheets generate valid QSS (Design.md Section 2)
     QString dark_qss = tm.generate_stylesheet(ui::ThemeType::Dark);
     TEST_CHECK(!dark_qss.isEmpty(), "Dark stylesheet empty");
-    TEST_CHECK(dark_qss.contains("#121110") && dark_qss.contains("#D4C4B0"), "Dark Sabit palette missing");
+    TEST_CHECK(dark_qss.contains("#0E0E0E") && dark_qss.contains("#F5F5F5"), "Dark Sabit palette missing");
 
     QString red_qss = tm.generate_stylesheet(ui::ThemeType::NightRed);
     TEST_CHECK(!red_qss.isEmpty(), "Night Red stylesheet empty");
@@ -230,7 +230,7 @@ void test_theme_and_translator() {
 
     QString light_qss = tm.generate_stylesheet(ui::ThemeType::Light);
     TEST_CHECK(!light_qss.isEmpty(), "Light stylesheet empty");
-    TEST_CHECK(light_qss.contains("#F7F5F2") && light_qss.contains("#7C5E4A"), "Light Sabit palette missing");
+    TEST_CHECK(light_qss.contains("#F2F2F2") && light_qss.contains("#111111"), "Light Sabit palette missing");
 
     // Test Translator
     auto& tr = ui::Translator::instance();
