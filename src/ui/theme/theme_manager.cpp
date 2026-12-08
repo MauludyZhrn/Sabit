@@ -22,70 +22,82 @@ ThemeManager::ThemeManager() {
 }
 
 void ThemeManager::set_fallback_tokens() {
-    // 1. Dark Sabit (Obsidian Violet-Black & Electric Purple — FlowDash Dark Reference)
+    // 1. Dark Sabit (Warm Charcoal & Sand — Design.md Section 2)
     themes_[ThemeType::Dark] = ThemeColors{
-        .bg = "#0B0B14",
-        .surface = "#121220",
-        .surface2 = "#1A1A2E",
-        .hover = "#24223E",
-        .border = "#222238",
-        .border_subtle = "#19192B",
-        .text = "#F8FAFC",
-        .muted = "#94A3B8",
-        .accent = "#8B5CF6",
-        .accent_secondary = "#A78BFA",
-        .on_accent = "#FFFFFF",
-        .focus = "#A78BFA",
-        .danger = "#EF4444",
-        .danger_bg = "#3B1018",
-        .success = "#10B981",
-        .warn = "#F59E0B",
-        .video_bg = "#07070E",
-        .console_fg = "#A78BFA"
+        .bg = "#121110",
+        .surface = "#1B1917",
+        .surface2 = "#252220",
+        .hover = "#302C29",
+        .border = "#38332F",
+        .border_subtle = "#2A2724",
+        .border_control = "#80766C",
+        .text = "#F7F5F2",
+        .muted = "#B3AAA0",
+        .accent = "#D4C4B0",
+        .accent_secondary = "#B89A82",
+        .on_accent = "#1B1410",
+        .focus = "#D4C4B0",
+        .danger = "#F87168",
+        .danger_bg = "#3A1714",
+        .on_danger = "#1B0A08",
+        .success = "#6FCF7C",
+        .warn = "#F5B545",
+        .info = "#78AEFA",
+        .video_bg = "#0A0908",
+        .overlay = "#D4C4B0",
+        .console_fg = "#E4DCD2"
     };
 
-    // 2. Night Vision Red (Zero blue/green light emission - NFR-12)
+    // 2. Night Vision Red (Zero blue/green light emission - FR-28 / NFR-12)
     themes_[ThemeType::NightRed] = ThemeColors{
         .bg = "#050000",
-        .surface = "#120202",
-        .surface2 = "#1C0404",
-        .hover = "#2D0808",
-        .border = "#380606",
+        .surface = "#100101",
+        .surface2 = "#170202",
+        .hover = "#220303",
+        .border = "#3A0606",
         .border_subtle = "#240404",
+        .border_control = "#BF1515",
         .text = "#FF2A2A",
-        .muted = "#991B1B",
-        .accent = "#DC2626",
-        .accent_secondary = "#991B1B",
+        .muted = "#EA1F1F",
+        .accent = "#FF2A2A",
+        .accent_secondary = "#EA1F1F",
         .on_accent = "#050000",
         .focus = "#FF2A2A",
         .danger = "#FF2A2A",
-        .danger_bg = "#240404",
-        .success = "#DC2626",
-        .warn = "#B91C1C",
+        .danger_bg = "#220303",
+        .on_danger = "#050000",
+        .success = "#FF2A2A",
+        .warn = "#FF2A2A",
+        .info = "#FF2A2A",
         .video_bg = "#020000",
+        .overlay = "#FF2A2A",
         .console_fg = "#FF2A2A"
     };
 
-    // 3. Light Theme (Crisp White, Soft Lavender-Gray & Royal Indigo — FlowDash Light Reference)
+    // 3. Light Sabit (Warm Alabaster & Espresso — Design.md Section 2)
     themes_[ThemeType::Light] = ThemeColors{
-        .bg = "#F8F9FE",
+        .bg = "#F7F5F2",
         .surface = "#FFFFFF",
-        .surface2 = "#F1F0FB",
-        .hover = "#E4E2F5",
-        .border = "#E2E8F0",
-        .border_subtle = "#EDF0F7",
-        .text = "#0F172A",
-        .muted = "#64748B",
-        .accent = "#6366F1",
-        .accent_secondary = "#8B5CF6",
+        .surface2 = "#F1ECE5",
+        .hover = "#E9E1D7",
+        .border = "#E3DBD0",
+        .border_subtle = "#EEE9E2",
+        .border_control = "#8F8275",
+        .text = "#111827",
+        .muted = "#5F574F",
+        .accent = "#7C5E4A",
+        .accent_secondary = "#6B5040",
         .on_accent = "#FFFFFF",
-        .focus = "#6366F1",
-        .danger = "#EF4444",
-        .danger_bg = "#FEE2E2",
-        .success = "#10B981",
-        .warn = "#F59E0B",
-        .video_bg = "#0B0B14",
-        .console_fg = "#6366F1"
+        .focus = "#7C5E4A",
+        .danger = "#B42318",
+        .danger_bg = "#FDECEA",
+        .on_danger = "#FFFFFF",
+        .success = "#276B32",
+        .warn = "#8A5300",
+        .info = "#1D5FBF",
+        .video_bg = "#0F1115",
+        .overlay = "#D4C4B0",
+        .console_fg = "#3D3630"
     };
 }
 
@@ -128,6 +140,7 @@ void ThemeManager::load_tokens(const std::string& json_path) {
         dst.hover = get_str("hover", dst.hover);
         dst.border = get_str("border", dst.border);
         dst.border_subtle = get_str("border_subtle", dst.border_subtle);
+        dst.border_control = get_str("border_control", dst.border_control);
         dst.text = get_str("text", dst.text);
         dst.muted = get_str("muted", dst.muted);
         dst.accent = get_str("accent", dst.accent);
@@ -136,9 +149,12 @@ void ThemeManager::load_tokens(const std::string& json_path) {
         dst.focus = get_str("focus", dst.focus);
         dst.danger = get_str("danger", dst.danger);
         dst.danger_bg = get_str("danger_bg", dst.danger_bg);
+        dst.on_danger = get_str("on_danger", dst.on_danger);
         dst.success = get_str("success", dst.success);
         dst.warn = get_str("warn", dst.warn);
+        dst.info = get_str("info", dst.info);
         dst.video_bg = get_str("video_bg", dst.video_bg);
+        dst.overlay = get_str("overlay", dst.overlay);
         dst.console_fg = get_str("console_fg", dst.console_fg);
     };
 
@@ -153,8 +169,8 @@ oclero::qlementine::Theme ThemeManager::to_qlementine_theme(ThemeType type) cons
 
     oclero::qlementine::Theme qt;
     qt.meta.name = (type == ThemeType::NightRed) ? "Night Vision Red"
-                 : (type == ThemeType::Light)    ? "Light System"
-                                                 : "Deep Space Fluent";
+                 : (type == ThemeType::Light)    ? "Light Sabit"
+                                                 : "Dark Sabit";
     qt.backgroundColorMain1 = QColor(c.bg);
     qt.backgroundColorMain2 = QColor(c.surface);
     qt.backgroundColorMain3 = QColor(c.surface2);
@@ -164,19 +180,19 @@ oclero::qlementine::Theme ThemeManager::to_qlementine_theme(ThemeType type) cons
     qt.neutralColorHovered = QColor(c.hover);
     qt.neutralColorPressed = QColor(c.border);
     qt.primaryColor = QColor(c.accent);
-    qt.primaryColorHovered = QColor(c.accent).lighter(115);
-    qt.primaryColorPressed = QColor(c.accent).darker(115);
+    qt.primaryColorHovered = QColor(c.accent_secondary);
+    qt.primaryColorPressed = QColor(c.accent_secondary);
     qt.primaryColorForeground = QColor(c.on_accent);
     qt.secondaryColor = QColor(c.accent_secondary);
     qt.primaryTextColor = QColor(c.text);
     qt.secondaryTextColor = QColor(c.muted);
-    qt.borderColor = QColor(c.border);
+    qt.borderColor = QColor(c.border_control);
     qt.borderColorFocused = QColor(c.focus);
     qt.focusColor = QColor(c.focus);
     qt.statusColorSuccess = QColor(c.success);
     qt.statusColorWarning = QColor(c.warn);
     qt.statusColorError = QColor(c.danger);
-    qt.borderRadius = 6.0;
+    qt.borderRadius = 8.0;
     return qt;
 }
 
@@ -788,6 +804,7 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
     qss.replace("@SURFACE2@", c.surface2);
     qss.replace("@SURFACE@", c.surface);
     qss.replace("@HOVER@", c.hover);
+    qss.replace("@BORDER_CONTROL@", c.border_control);
     qss.replace("@BORDER_SUBTLE@", c.border_subtle);
     qss.replace("@BORDER@", c.border);
     qss.replace("@TEXT@", c.text);
@@ -796,11 +813,14 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
     qss.replace("@ACCENT@", c.accent);
     qss.replace("@ON_ACCENT@", c.on_accent);
     qss.replace("@FOCUS@", c.focus);
+    qss.replace("@ON_DANGER@", c.on_danger);
     qss.replace("@DANGER_BG@", c.danger_bg);
     qss.replace("@DANGER@", c.danger);
     qss.replace("@SUCCESS@", c.success);
     qss.replace("@WARN@", c.warn);
+    qss.replace("@INFO@", c.info);
     qss.replace("@VIDEO_BG@", c.video_bg);
+    qss.replace("@OVERLAY@", c.overlay);
     qss.replace("@CONSOLE_FG@", c.console_fg);
 
     return qss;

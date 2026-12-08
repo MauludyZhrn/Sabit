@@ -25,6 +25,7 @@ struct ThemeColors {
     QString hover;
     QString border;
     QString border_subtle;
+    QString border_control;
     QString text;
     QString muted;
     QString accent;
@@ -33,9 +34,12 @@ struct ThemeColors {
     QString focus;
     QString danger;
     QString danger_bg;
+    QString on_danger;
     QString success;
     QString warn;
+    QString info;
     QString video_bg;
+    QString overlay;
     QString console_fg;
 };
 
