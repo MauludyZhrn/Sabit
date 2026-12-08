@@ -20,12 +20,13 @@
 #include "src/ui/panels/ephemeris_panel.h"
 #include "src/ui/panels/camera_panel.h"
 #include "src/ui/panels/processing_panel.h"
-#include "src/ui/panels/ai_panel.h"
 #include "src/ui/panels/mount_panel.h"
 #include "src/ui/panels/live_log_panel.h"
 #include "src/ui/status_bar.h"
 
 namespace sabit::ui {
+
+enum class AiButtonState { Off, Loading, On };
 
 class MainWindow : public QMainWindow {
     Q_OBJECT

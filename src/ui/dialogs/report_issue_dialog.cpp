@@ -19,6 +19,7 @@
 #include <QMessageBox>
 #include <QMetaObject>
 #include <QPointer>
+#include <QStyle>
 #include <QSysInfo>
 #include <QUrl>
 #include <QUrlQuery>
@@ -114,9 +115,7 @@ void ReportIssueDialog::setup_ui() {
         is_id ? "Tujuan Laporan Langsung: mauludyzahron.24@gmail.com (Tanpa Login Email)"
               : "Direct Report Target: mauludyzahron.24@gmail.com (No Email Login Required)",
         this);
-    email_banner->setStyleSheet(
-        "background-color: #2D2244; color: #D8B4FE; border: 1px solid #635985; "
-        "border-radius: 4px; padding: 6px 10px; font-weight: bold;");
+    email_banner->setProperty("alert", "info");
     main_layout->addWidget(email_banner);
 
     // 2. Issue Form Card
@@ -184,12 +183,12 @@ void ReportIssueDialog::setup_ui() {
         this);
 
     env_info_edit_ = new QPlainTextEdit(env_card);
+    env_info_edit_->setObjectName("TerminalLogView");
     env_info_edit_->setReadOnly(true);
     env_info_edit_->setMaximumHeight(105);
-    QFont mono_font("Courier New", 9);
+    QFont mono_font("Cascadia Mono", 9);
     mono_font.setStyleHint(QFont::Monospace);
     env_info_edit_->setFont(mono_font);
-    env_info_edit_->setStyleSheet("background-color: #120D1D; color: #C4B5FD; border: 1px solid #443C68;");
 
     auto* diag_hint = new QLabel(
         is_id ? "Data diagnostik sistem dan cuplikan log sesi aktif otomatis dilampirkan saat pengiriman laporan."
@@ -204,7 +203,6 @@ void ReportIssueDialog::setup_ui() {
     // Status label for feedback
     status_lbl_ = new QLabel("", this);
     status_lbl_->setObjectName("FieldValue");
-    status_lbl_->setStyleSheet("color: #34D399; font-weight: bold;");
     status_lbl_->setWordWrap(true);
     main_layout->addWidget(status_lbl_);
 
@@ -596,7 +594,9 @@ void ReportIssueDialog::on_send_direct() {
 
     send_in_progress_.store(true);
     if (send_direct_btn_) send_direct_btn_->setEnabled(false);
-    status_lbl_->setStyleSheet("color: #FBBF24; font-weight: bold;");
+    status_lbl_->setProperty("state", "warn");
+    status_lbl_->style()->unpolish(status_lbl_);
+    status_lbl_->style()->polish(status_lbl_);
     status_lbl_->setText(
         is_id ? "Mengirim laporan langsung ke email pengembang (mauludyzahron.24@gmail.com)..."
               : "Sending report directly to developer email (mauludyzahron.24@gmail.com)...");
@@ -627,7 +627,9 @@ void ReportIssueDialog::on_send_direct() {
             if (self->send_direct_btn_) self->send_direct_btn_->setEnabled(true);
 
             if (result.success) {
-                self->status_lbl_->setStyleSheet("color: #34D399; font-weight: bold;");
+                self->status_lbl_->setProperty("state", "ok");
+                self->status_lbl_->style()->unpolish(self->status_lbl_);
+                self->status_lbl_->style()->polish(self->status_lbl_);
                 self->status_lbl_->setText(
                     is_id ? "[OK] Laporan berhasil terkirim langsung ke mauludyzahron.24@gmail.com!"
                           : "[OK] Report successfully delivered directly to mauludyzahron.24@gmail.com!");
@@ -644,7 +646,9 @@ void ReportIssueDialog::on_send_direct() {
                                     "Server Status: %1")
                                 .arg(result.message));
             } else {
-                self->status_lbl_->setStyleSheet("color: #F87171; font-weight: bold;");
+                self->status_lbl_->setProperty("state", "bad");
+                self->status_lbl_->style()->unpolish(self->status_lbl_);
+                self->status_lbl_->style()->polish(self->status_lbl_);
                 self->status_lbl_->setText(
                     is_id ? QString("Pengiriman langsung gagal (%1). Teks laporan sudah disalin ke clipboard.").arg(result.message)
                           : QString("Direct send failed (%1). Report text has been copied to clipboard.").arg(result.message));
@@ -686,7 +690,9 @@ void ReportIssueDialog::on_send_email() {
 
     bool opened = QDesktopServices::openUrl(mail_url);
 
-    status_lbl_->setStyleSheet("color: #34D399; font-weight: bold;");
+    status_lbl_->setProperty("state", "ok");
+    status_lbl_->style()->unpolish(status_lbl_);
+    status_lbl_->style()->polish(status_lbl_);
     status_lbl_->setText(
         is_id ? "Teks laporan disalin ke clipboard! Membuka klien email..."
               : "Report text copied to clipboard! Opening email client...");
@@ -713,7 +719,9 @@ void ReportIssueDialog::on_copy_report() {
     QString full_report = build_report_text(false);
     QGuiApplication::clipboard()->setText(full_report);
 
-    status_lbl_->setStyleSheet("color: #34D399; font-weight: bold;");
+    status_lbl_->setProperty("state", "ok");
+    status_lbl_->style()->unpolish(status_lbl_);
+    status_lbl_->style()->polish(status_lbl_);
     status_lbl_->setText(
         is_id ? "Teks laporan berhasil disalin ke papan klip (clipboard)!"
               : "Report text successfully copied to clipboard!");

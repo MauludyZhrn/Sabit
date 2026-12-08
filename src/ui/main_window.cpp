@@ -581,7 +581,6 @@ void MainWindow::create_toolbars() {
         div->setObjectName("ToolbarDivider");
         div->setFrameShape(QFrame::VLine);
         div->setFixedSize(1, 14);
-        div->setStyleSheet("background-color: rgba(148, 163, 184, 0.22); border: none; margin: 0 3px;");
         hbox->addWidget(div, 0, Qt::AlignVCenter);
     };
 
@@ -1642,6 +1641,7 @@ void MainWindow::refresh_theme_icons() {
     for (auto* sec : {hist_sec_, eph_sec_, cam_exp_sec_, gain_wb_sec_, proc_sec_, mount_sec_, log_sec_}) {
         if (sec) sec->refresh_theme();
     }
+    if (live_log_panel_) live_log_panel_->refresh_theme();
 
     rebuild_cameras_menu();
     update_ai_toolbar_button(current_ai_state_);

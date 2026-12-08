@@ -1,4 +1,5 @@
 #include "src/ui/dialogs/ephemeris_detail_dialog.h"
+#include "src/ui/widgets/themed_icon.h"
 #include "src/ui/theme/theme_manager.h"
 #include "src/ui/i18n/translator.h"
 #include "src/astro/hijri.h"
@@ -117,23 +118,20 @@ void EphemerisDetailDialog::setup_ui() {
     auto cal_grp = new QGroupBox(is_id ? "2. Waktu Real-Time, Kalender Masehi, Hijriah dan Ijtima" : "2. Real-Time Clock, Gregorian, Hijri Calendar & Conjunction", this);
     auto cal_grid = new QGridLayout(cal_grp);
 
-    bool is_night_red = (ThemeManager::instance().current_theme() == ThemeType::NightRed);
-    QString accent_col = is_night_red ? "#FF2A2A" : "#67E8F9";
-
     masehi_lbl_ = new QLabel("--", cal_grp);
-    masehi_lbl_->setStyleSheet("font-weight: bold; font-size: 12px;");
+    masehi_lbl_->setObjectName("FieldValue");
 
     clock_lbl_ = new QLabel("--", cal_grp);
-    clock_lbl_->setStyleSheet("font-family: 'Consolas', monospace; font-weight: bold; font-size: 12px;");
+    clock_lbl_->setObjectName("FieldValue");
 
     hijri_lbl_ = new QLabel("--", cal_grp);
-    hijri_lbl_->setStyleSheet(QString("font-weight: bold; font-size: 13px; color: %1;").arg(accent_col));
+    hijri_lbl_->setObjectName("FieldValue");
 
     ijtima_lbl_ = new QLabel("--", cal_grp);
-    ijtima_lbl_->setStyleSheet("font-family: 'Consolas', monospace; font-size: 12px;");
+    ijtima_lbl_->setObjectName("FieldValue");
 
     sunset_moonset_lbl_ = new QLabel("--", cal_grp);
-    sunset_moonset_lbl_->setStyleSheet("font-family: 'Consolas', monospace; font-size: 12px;");
+    sunset_moonset_lbl_->setObjectName("FieldValue");
 
     cal_grid->addWidget(new QLabel(is_id ? "Hari & Tanggal Masehi:" : "Gregorian Day & Date:", cal_grp), 0, 0);
     cal_grid->addWidget(masehi_lbl_, 0, 1);
@@ -154,7 +152,7 @@ void EphemerisDetailDialog::setup_ui() {
 
     auto make_mono = [data_grp]() {
         auto l = new QLabel("--", data_grp);
-        l->setStyleSheet("font-family: 'Consolas', monospace; font-weight: bold;");
+        l->setObjectName("FieldValue");
         return l;
     };
 
@@ -350,38 +348,33 @@ void EphemerisDetailDialog::update_values() {
     std::snprintf(buf, sizeof(buf), is_id ? "%+.1f menit" : "%+.1f min", times_.lag_time_minutes);
     lag_lbl_->setText(QString::fromUtf8(buf));
 
-    // 4. Criteria
-    bool is_night_red = (ThemeManager::instance().current_theme() == ThemeType::NightRed);
-    QString success_col = is_night_red ? "#FF2A2A" : "#10B981";
-    QString fail_col = is_night_red ? "#991B1B" : "#EF4444";
-
+    // 4. Criteria (semantic state="ok" / "bad" — zero inline hex)
     auto mabims = astro::HilalCriteria::evaluate_mabims_baru(phen_);
     if (mabims.is_visible) {
         mabims_lbl_->setText((is_id ? "MEMENUHI" : "QUALIFIES") + QString(" (h: %1° >= 3°, e: %2° >= 6.4°)")
             .arg(QString::number(mabims.altitude_deg, 'f', 2), QString::number(mabims.elongation_deg, 'f', 2)));
-        mabims_lbl_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(success_col));
+        mabims_lbl_->setProperty("state", "ok");
     } else {
         mabims_lbl_->setText((is_id ? "BELUM MEMENUHI" : "DOES NOT QUALIFY") + QString(" (h: %1°, e: %2°)")
             .arg(QString::number(mabims.altitude_deg, 'f', 2), QString::number(mabims.elongation_deg, 'f', 2)));
-        mabims_lbl_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(fail_col));
+        mabims_lbl_->setProperty("state", "bad");
     }
+    repolish(mabims_lbl_);
 
     auto odeh = astro::HilalCriteria::evaluate_odeh(phen_);
     odeh_lbl_->setText((is_id ? "Zona " : "Zone ") + QString::fromUtf8(odeh.zone.c_str()) + " (" + QString::fromUtf8(odeh.classification.c_str()) + ")");
-    if (odeh.zone == "A" || odeh.zone == "B" || odeh.zone == "C") {
-        odeh_lbl_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(success_col));
-    } else {
-        odeh_lbl_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(fail_col));
-    }
+    odeh_lbl_->setProperty("state", (odeh.zone == "A" || odeh.zone == "B" || odeh.zone == "C") ? "ok" : "bad");
+    repolish(odeh_lbl_);
 
     auto brin = astro::HilalCriteria::evaluate_brin(phen_);
     if (brin.is_visible) {
         brin_lbl_->setText(is_id ? "MEMENUHI SYARAT BRIN" : "BRIN CRITERIA MET");
-        brin_lbl_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(success_col));
+        brin_lbl_->setProperty("state", "ok");
     } else {
         brin_lbl_->setText(is_id ? "BELUM MEMENUHI BRIN" : "BRIN CRITERIA NOT MET");
-        brin_lbl_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(fail_col));
+        brin_lbl_->setProperty("state", "bad");
     }
+    repolish(brin_lbl_);
 }
 
 } // namespace sabit::ui

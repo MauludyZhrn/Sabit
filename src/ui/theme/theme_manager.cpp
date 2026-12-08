@@ -441,6 +441,34 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         QLabel[state="idle"] {
             color: @MUTED@;
         }
+        QLabel[alert="success"] {
+            background-color: @SURFACE2@;
+            color: @TEXT@;
+            border-left: 3px solid @SUCCESS@;
+            border-radius: 4px;
+            padding: 8px 12px;
+        }
+        QLabel[alert="warn"] {
+            background-color: @SURFACE2@;
+            color: @TEXT@;
+            border-left: 3px solid @WARN@;
+            border-radius: 4px;
+            padding: 8px 12px;
+        }
+        QLabel[alert="danger"] {
+            background-color: @DANGER_BG@;
+            color: @TEXT@;
+            border-left: 3px solid @DANGER@;
+            border-radius: 4px;
+            padding: 8px 12px;
+        }
+        QLabel[alert="info"] {
+            background-color: @SURFACE2@;
+            color: @TEXT@;
+            border-left: 3px solid @INFO@;
+            border-radius: 4px;
+            padding: 8px 12px;
+        }
         QFrame#HistogramFrame {
             background-color: @VIDEO_BG@;
             border: 1px solid @BORDER@;
@@ -680,14 +708,14 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             padding: 6px;
         }
         QPlainTextEdit#TerminalLogView {
-            background-color: #07080E;
-            color: #E2E8F0;
-            border: 1px solid #2A2438;
-            border-radius: 6px;
-            padding: 6px 8px;
-            font-family: 'Cascadia Mono', 'JetBrains Mono', 'Fira Code', 'Consolas', 'Courier New', monospace;
+            background-color: @SURFACE2@;
+            color: @CONSOLE_FG@;
+            border: 1px solid @BORDER@;
+            border-radius: 8px;
+            padding: 8px;
+            font-family: 'Cascadia Mono', 'Consolas', monospace;
             font-size: 11px;
-            selection-background-color: #3B2D54;
+            selection-background-color: @HOVER@;
         }
         QGroupBox {
             background-color: @SURFACE@;

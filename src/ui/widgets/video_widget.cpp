@@ -145,26 +145,24 @@ void VideoWidget::resizeEvent(QResizeEvent* event) {
 }
 
 void VideoWidget::drawBackground(QPainter* painter, const QRectF& rect) {
-    bool is_night_red = (ThemeManager::instance().current_theme() == ThemeType::NightRed);
     const auto& colors = ThemeManager::instance().current_colors();
-    QColor bg_color = is_night_red ? QColor("#020000") : QColor(colors.video_bg.isEmpty() ? "#070B14" : colors.video_bg);
-    painter->fillRect(rect, bg_color);
+    painter->fillRect(rect, QColor(colors.video_bg));
 }
 
 void VideoWidget::drawForeground(QPainter* painter, const QRectF& /*rect*/) {
     painter->setRenderHint(QPainter::Antialiasing, true);
     painter->setRenderHint(QPainter::TextAntialiasing, true);
 
-    bool is_night_red = (ThemeManager::instance().current_theme() == ThemeType::NightRed);
     const auto& colors = ThemeManager::instance().current_colors();
+    const QColor overlay_base(colors.overlay);
 
     if (!current_image_.isNull()) {
         QRectF img_rect = scene_->sceneRect();
 
         // 1. Grid Overlay (3x3 Framing / Rule of Thirds in scene coordinates)
         if (show_grid_) {
-            QColor grid_col = is_night_red ? QColor(255, 60, 60, 220) : QColor(colors.accent);
-            if (!is_night_red) grid_col.setAlpha(220);
+            QColor grid_col = overlay_base;
+            grid_col.setAlpha(220);
 
             int cols = 3;
             int rows = 3;
@@ -198,8 +196,8 @@ void VideoWidget::drawForeground(QPainter* painter, const QRectF& /*rect*/) {
 
         // 2. Crosshair / Reticle Overlay (in scene coordinates)
         if (show_crosshair_) {
-            QColor ch_color = is_night_red ? QColor(255, 60, 60, 230) : QColor(colors.accent);
-            if (!is_night_red) ch_color.setAlpha(230);
+            QColor ch_color = overlay_base;
+            ch_color.setAlpha(230);
 
             QPointF center = img_rect.center();
 
@@ -213,7 +211,7 @@ void VideoWidget::drawForeground(QPainter* painter, const QRectF& /*rect*/) {
             painter->drawEllipse(center, 40, 40);
             painter->drawEllipse(center, 100, 100);
 
-            // Pass 2: Accent foreground crosshair
+            // Pass 2: Overlay foreground crosshair
             QPen ch_pen(ch_color, 1.2, Qt::SolidLine);
             ch_pen.setCosmetic(true);
             painter->setPen(ch_pen);
@@ -225,8 +223,7 @@ void VideoWidget::drawForeground(QPainter* painter, const QRectF& /*rect*/) {
 
         // 3. AI Detection Boxes & Real/Ephemeris Alt/Az Telemetry Badges (in scene coordinates)
         if (!detections_.empty()) {
-            QColor box_color(colors.accent_secondary.isEmpty() ? colors.accent : colors.accent_secondary);
-            if (is_night_red) box_color = QColor("#FF2A2A");
+            QColor box_color(colors.overlay);
             QPen box_pen(box_color, 2.0);
             painter->setPen(box_pen);
             painter->setBrush(QColor(box_color.red(), box_color.green(), box_color.blue(), 32));
@@ -293,16 +290,15 @@ void VideoWidget::drawForeground(QPainter* painter, const QRectF& /*rect*/) {
                 QRect header_rect(bx, by, badge_w, h1);
                 painter->fillRect(header_rect, box_color);
                 painter->setFont(title_font);
-                painter->setPen(is_night_red ? Qt::black : QColor("#070B14"));
+                painter->setPen(QColor(colors.video_bg));
                 painter->drawText(header_rect.adjusted(6, 0, -6, 0), Qt::AlignVCenter | Qt::AlignLeft, line1);
 
                 // Line 2: Coordinate telemetry pill (Measured vs Ephemeris)
                 if (!line2.isEmpty()) {
                     QRect meta_rect(bx, by + h1, badge_w, h2);
-                    QColor bg_col = is_night_red ? QColor(24, 4, 4, 228) : QColor(8, 12, 22, 220);
-                    QColor fg_col = is_night_red
-                        ? QColor("#FF6666")
-                        : (det.has_measured_coords ? QColor("#34D399") : QColor("#38BDF8"));
+                    QColor bg_col(colors.video_bg);
+                    bg_col.setAlpha(224);
+                    QColor fg_col = det.has_measured_coords ? QColor(colors.success) : QColor(colors.info);
 
                     painter->fillRect(meta_rect, bg_col);
                     painter->setPen(QPen(box_color, 1.0));
@@ -390,9 +386,10 @@ void VideoWidget::drawForeground(QPainter* painter, const QRectF& /*rect*/) {
         hud_rect.adjust(-8, -4, 8, 4);
         hud_rect.moveTo(12, 12);
 
-        QColor hud_bg = is_night_red ? QColor(25, 2, 2, 210) : QColor(18, 18, 32, 215);
-        QColor hud_border = is_night_red ? QColor(180, 20, 20) : QColor(colors.border);
-        QColor hud_fg = is_night_red ? QColor(255, 42, 42) : QColor(colors.accent_secondary.isEmpty() ? colors.accent : colors.accent_secondary);
+        QColor hud_bg(colors.video_bg);
+        hud_bg.setAlpha(215);
+        QColor hud_border(colors.border);
+        QColor hud_fg = overlay_base;
 
         painter->setBrush(hud_bg);
         painter->setPen(QPen(hud_border, 1));
@@ -404,7 +401,7 @@ void VideoWidget::drawForeground(QPainter* painter, const QRectF& /*rect*/) {
 
     if (!current_image_.isNull() && show_timestamp_) {
         const QString ts_str = QDateTime::currentDateTimeUtc().toString("yyyy-MM-dd HH:mm:ss.zzz 'UTC'");
-        QFont ts_font("Consolas", 10, QFont::Bold);
+        QFont ts_font("Cascadia Mono", 10, QFont::Bold);
         ts_font.setStyleHint(QFont::Monospace);
         painter->setFont(ts_font);
         QFontMetrics fm_ts(ts_font);
@@ -412,16 +409,18 @@ void VideoWidget::drawForeground(QPainter* painter, const QRectF& /*rect*/) {
         ts_rect.adjust(-8, -4, 8, 4);
         ts_rect.moveTo(12, vp_rect.height() - ts_rect.height() - 12);
 
-        painter->setBrush(QColor(0, 0, 0, 210));
-        painter->setPen(QPen(QColor("#FACC15"), 1));
+        QColor ts_bg(colors.video_bg);
+        ts_bg.setAlpha(215);
+        painter->setBrush(ts_bg);
+        painter->setPen(QPen(overlay_base, 1));
         painter->drawRoundedRect(ts_rect, 3, 3);
-        painter->setPen(QColor("#FACC15"));
+        painter->setPen(overlay_base);
         painter->drawText(ts_rect, Qt::AlignCenter, ts_str);
     }
 
     // 5. Toast Notification
     if (toast_timer_.isValid() && toast_timer_.elapsed() < toast_duration_ms_ && !toast_msg_.isEmpty()) {
-        QFont toast_font("Segoe UI", 11, QFont::Bold);
+        QFont toast_font("Plus Jakarta Sans", 11, QFont::Bold);
         painter->setFont(toast_font);
 
         QFontMetrics fm(toast_font);
@@ -429,9 +428,10 @@ void VideoWidget::drawForeground(QPainter* painter, const QRectF& /*rect*/) {
         toast_rect.adjust(-16, -8, 16, 8);
         toast_rect.moveTo((vp_rect.width() - toast_rect.width()) / 2, vp_rect.height() - toast_rect.height() - 24);
 
-        QColor toast_bg = is_night_red ? QColor(36, 4, 4, 235) : QColor(18, 18, 32, 235);
-        QColor toast_border = is_night_red ? QColor(255, 42, 42) : QColor(colors.accent);
-        QColor toast_fg = is_night_red ? QColor(255, 42, 42) : QColor("#F8FAFC");
+        QColor toast_bg(colors.video_bg);
+        toast_bg.setAlpha(235);
+        QColor toast_border = overlay_base;
+        QColor toast_fg = overlay_base;
 
         painter->setBrush(toast_bg);
         painter->setPen(QPen(toast_border, 1));

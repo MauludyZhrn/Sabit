@@ -160,12 +160,10 @@ MountPanel::MountPanel(QWidget* parent) : QWidget(parent) {
     act_grid->addWidget(btn_abort_, 1, 1);
     root->addLayout(act_grid);
 
-    // 5. ST4-only warning banner (hidden until triggered)
+    // 5. ST4-only warning banner (hidden until triggered; styled via QLabel[alert="warn"])
     st4_warning_lbl_ = new QLabel(tr_str("mount_st4_warning"), this);
     st4_warning_lbl_->setWordWrap(true);
-    st4_warning_lbl_->setStyleSheet(
-        "QLabel { color: #F59E0B; background-color: rgba(245, 158, 11, 0.12); "
-        "border: 1px solid rgba(245, 158, 11, 0.45); border-radius: 4px; padding: 6px; font-size: 11px; }");
+    st4_warning_lbl_->setProperty("alert", "warn");
     st4_warning_lbl_->setVisible(false);
     root->addWidget(st4_warning_lbl_);
 

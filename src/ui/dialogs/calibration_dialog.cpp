@@ -1,4 +1,5 @@
 #include "src/ui/dialogs/calibration_dialog.h"
+#include "src/ui/widgets/themed_icon.h"
 #include "src/ui/theme/theme_manager.h"
 #include "src/ui/i18n/translator.h"
 #include <QFileDialog>
@@ -129,26 +130,25 @@ CalibrationDialog::CalibrationDialog(app::AppController& controller, QWidget* pa
 }
 
 void CalibrationDialog::update_status_labels() {
-    bool is_night_red = (ThemeManager::instance().current_theme() == ThemeType::NightRed);
     bool is_id = (Translator::instance().language() == Language::Indonesian);
-    QString success_col = is_night_red ? "#FF2A2A" : "#10B981";
-    QString warn_col = is_night_red ? "#B91C1C" : "#F59E0B";
 
     if (controller_.has_master_dark()) {
         dark_status_lbl_->setText(is_id ? "Status Master Dark: Aktif (tersedia dan siap diterapkan)" : "Master Dark Status: Active (ready to apply)");
-        dark_status_lbl_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(success_col));
+        dark_status_lbl_->setProperty("state", "ok");
     } else {
         dark_status_lbl_->setText(is_id ? "Status Master Dark: Belum Ada" : "Master Dark Status: None");
-        dark_status_lbl_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(warn_col));
+        dark_status_lbl_->setProperty("state", "warn");
     }
+    repolish(dark_status_lbl_);
 
     if (controller_.has_master_flat()) {
         flat_status_lbl_->setText(is_id ? "Status Master Flat: Aktif (tersedia dan siap diterapkan)" : "Master Flat Status: Active (ready to apply)");
-        flat_status_lbl_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(success_col));
+        flat_status_lbl_->setProperty("state", "ok");
     } else {
         flat_status_lbl_->setText(is_id ? "Status Master Flat: Belum Ada" : "Master Flat Status: None");
-        flat_status_lbl_->setStyleSheet(QString("color: %1; font-weight: bold;").arg(warn_col));
+        flat_status_lbl_->setProperty("state", "warn");
     }
+    repolish(flat_status_lbl_);
 }
 
 void CalibrationDialog::on_capture_dark() {

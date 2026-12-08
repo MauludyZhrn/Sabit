@@ -1,6 +1,7 @@
 #include "src/ui/dialogs/update_dialog.h"
 #include "src/ui/fluent/fluent_card.h"
 #include "src/ui/i18n/translator.h"
+#include "src/ui/theme/theme_manager.h"
 
 #include <QApplication>
 #include <QCoreApplication>
@@ -468,14 +469,17 @@ UpdateInfo UpdateDialog::fetch_latest_update_sync(const QString& custom_manifest
 }
 
 QString UpdateDialog::format_release_notes_html(const QString& raw_notes, const UpdateInfo& info, bool is_id) {
-    auto format_inline_md = [](const QString& line) -> QString {
+    const auto& c = ThemeManager::instance().current_colors();
+
+    auto format_inline_md = [&c](const QString& line) -> QString {
         QString s = line.toHtmlEscaped();
         static const QRegularExpression re_code(R"(`([^`]+)`)");
         s.replace(re_code,
-            "<code style=\"background-color:#1E1830;color:#67E8F9;padding:1px 4px;"
-            "font-family:'Cascadia Mono','Consolas','Courier New',monospace;\">\\1</code>");
+            QString("<code style=\"background-color:%1;color:%2;padding:1px 4px;"
+                    "font-family:'Cascadia Mono','Consolas','Courier New',monospace;\">\\1</code>")
+                .arg(c.surface2, c.accent));
         static const QRegularExpression re_bold(R"(\*\*([^*]+)\*\*)");
-        s.replace(re_bold, "<b style=\"color:#F3E8FF;\">\\1</b>");
+        s.replace(re_bold, QString("<b style=\"color:%1;\">\\1</b>").arg(c.text));
         return s;
     };
 
@@ -483,16 +487,20 @@ QString UpdateDialog::format_release_notes_html(const QString& raw_notes, const 
     const QString date_str = info.release_date.isEmpty() ? QString("-") : info.release_date;
 
     QString html;
-    html += "<html><body style=\"font-family:'Segoe UI Variable','Segoe UI',sans-serif;color:#E2E8F0;font-size:12px;margin:0;padding:2px;\">";
+    html += QString("<html><body style=\"font-family:'Plus Jakarta Sans','Segoe UI Variable','Segoe UI',sans-serif;"
+                    "color:%1;font-size:12px;margin:0;padding:2px;\">")
+                .arg(c.text);
 
     // Top metadata pill bar
-    html += "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"6\" style=\"background-color:#161224;border:1px solid #322A4A;margin-bottom:10px;\"><tr>";
-    html += QString("<td style=\"color:#C4B5FD;font-weight:bold;\">%1: <span style=\"color:#34D399;\">v%2</span></td>")
-                .arg(is_id ? "Rilis" : "Release", ver_str.toHtmlEscaped());
-    html += QString("<td align=\"center\" style=\"color:#94A3B8;\">%1: <span style=\"color:#E2E8F0;\">%2</span></td>")
-                .arg(is_id ? "Tanggal" : "Date", date_str.toHtmlEscaped());
-    html += QString("<td align=\"right\" style=\"color:#94A3B8;\">%1: <span style=\"color:#38BDF8;\">Windows x64</span></td>")
-                .arg(is_id ? "Kanal" : "Channel");
+    html += QString("<table width=\"100%\" cellspacing=\"0\" cellpadding=\"6\" "
+                    "style=\"background-color:%1;border:1px solid %2;margin-bottom:10px;\"><tr>")
+                .arg(c.surface2, c.border);
+    html += QString("<td style=\"color:%1;font-weight:bold;\">%2: <span style=\"color:%3;\">v%4</span></td>")
+                .arg(c.accent, is_id ? "Rilis" : "Release", c.success, ver_str.toHtmlEscaped());
+    html += QString("<td align=\"center\" style=\"color:%1;\">%2: <span style=\"color:%3;\">%4</span></td>")
+                .arg(c.muted, is_id ? "Tanggal" : "Date", c.text, date_str.toHtmlEscaped());
+    html += QString("<td align=\"right\" style=\"color:%1;\">%2: <span style=\"color:%3;\">Windows x64</span></td>")
+                .arg(c.muted, is_id ? "Kanal" : "Channel", c.info);
     html += "</tr></table>";
 
     const QStringList lines = raw_notes.split('\n');
@@ -507,6 +515,11 @@ QString UpdateDialog::format_release_notes_html(const QString& raw_notes, const 
         }
     };
 
+    const QString pre_open = QString(
+        "<pre style=\"background-color:%1;color:%2;padding:8px 10px;"
+        "border:1px solid %3;font-family:'Cascadia Mono','Consolas','Courier New',monospace;"
+        "font-size:11px;margin:6px 0;\">").arg(c.bg, c.console_fg, c.border);
+
     for (const QString& raw_line : lines) {
         QString trimmed = raw_line.trimmed();
 
@@ -517,11 +530,7 @@ QString UpdateDialog::format_release_notes_html(const QString& raw_notes, const 
                 code_lines.clear();
             } else {
                 in_code_block = false;
-                html += "<pre style=\"background-color:#07080E;color:#34D399;padding:8px 10px;"
-                        "border:1px solid #2D2640;font-family:'Cascadia Mono','Consolas','Courier New',monospace;"
-                        "font-size:11px;margin:6px 0;\">"
-                     + code_lines.join("\n").toHtmlEscaped()
-                     + "</pre>";
+                html += pre_open + code_lines.join("\n").toHtmlEscaped() + "</pre>";
             }
             continue;
         }
@@ -538,18 +547,21 @@ QString UpdateDialog::format_release_notes_html(const QString& raw_notes, const 
 
         if (trimmed.startsWith("### ")) {
             close_list();
-            html += "<h4 style=\"color:#A78BFA;font-size:12px;font-weight:700;margin:10px 0 4px 0;\">"
+            html += QString("<h4 style=\"color:%1;font-size:12px;font-weight:700;margin:10px 0 4px 0;\">")
+                        .arg(c.accent)
                  + format_inline_md(trimmed.mid(4).trimmed())
                  + "</h4>";
         } else if (trimmed.startsWith("## ")) {
             close_list();
-            html += "<h3 style=\"color:#C4B5FD;font-size:13px;font-weight:700;margin:12px 0 6px 0;"
-                    "border-bottom:1px solid #2D2640;padding-bottom:3px;\">"
+            html += QString("<h3 style=\"color:%1;font-size:13px;font-weight:700;margin:12px 0 6px 0;"
+                            "border-bottom:1px solid %2;padding-bottom:3px;\">")
+                        .arg(c.accent, c.border)
                  + format_inline_md(trimmed.mid(3).trimmed())
                  + "</h3>";
         } else if (trimmed.startsWith("# ")) {
             close_list();
-            html += "<h2 style=\"color:#F3E8FF;font-size:14px;font-weight:700;margin:6px 0 8px 0;\">"
+            html += QString("<h2 style=\"color:%1;font-size:14px;font-weight:700;margin:6px 0 8px 0;\">")
+                        .arg(c.text)
                  + format_inline_md(trimmed.mid(2).trimmed())
                  + "</h2>";
         } else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
@@ -557,12 +569,12 @@ QString UpdateDialog::format_release_notes_html(const QString& raw_notes, const 
                 html += "<ul style=\"margin:4px 0 8px 18px;padding-left:0;\">";
                 in_list = true;
             }
-            html += "<li style=\"margin:4px 0;color:#E2E8F0;line-height:1.45;\">"
+            html += QString("<li style=\"margin:4px 0;color:%1;line-height:1.45;\">").arg(c.text)
                  + format_inline_md(trimmed.mid(2).trimmed())
                  + "</li>";
         } else {
             close_list();
-            html += "<p style=\"margin:4px 0 6px 0;color:#CBD5E1;line-height:1.45;\">"
+            html += QString("<p style=\"margin:4px 0 6px 0;color:%1;line-height:1.45;\">").arg(c.muted)
                  + format_inline_md(trimmed)
                  + "</p>";
         }
@@ -570,11 +582,7 @@ QString UpdateDialog::format_release_notes_html(const QString& raw_notes, const 
 
     close_list();
     if (in_code_block && !code_lines.isEmpty()) {
-        html += "<pre style=\"background-color:#07080E;color:#34D399;padding:8px 10px;"
-                "border:1px solid #2D2640;font-family:'Cascadia Mono','Consolas','Courier New',monospace;"
-                "font-size:11px;margin:6px 0;\">"
-             + code_lines.join("\n").toHtmlEscaped()
-             + "</pre>";
+        html += pre_open + code_lines.join("\n").toHtmlEscaped() + "</pre>";
     }
 
     html += "</body></html>";
@@ -627,27 +635,21 @@ void UpdateDialog::setup_ui() {
                         .arg(info_.current_version, info_.latest_version, date_str)
                   : QString("Installed Version: v%1   -->   Latest Version: v%2 (Released: %3)")
                         .arg(info_.current_version, info_.latest_version, date_str));
-        version_badge_lbl_->setStyleSheet(
-            "background-color: #2D2244; color: #D8B4FE; border: 1px solid #635985; "
-            "border-radius: 4px; padding: 6px 10px; font-weight: bold;");
+        version_badge_lbl_->setProperty("alert", "info");
     } else if (info_.check_succeeded) {
         version_badge_lbl_->setText(
             is_id ? QString("Versi Saat Ini: Sabit v%1 (Native C++20 / Qt6 x64)")
                         .arg(info_.current_version)
                   : QString("Current Version: Sabit v%1 (Native C++20 / Qt6 x64)")
                         .arg(info_.current_version));
-        version_badge_lbl_->setStyleSheet(
-            "background-color: #132A24; color: #6EE7B7; border: 1px solid #047857; "
-            "border-radius: 4px; padding: 6px 10px; font-weight: bold;");
+        version_badge_lbl_->setProperty("alert", "success");
     } else {
         version_badge_lbl_->setText(
             is_id ? QString("Versi Terpasang: v%1 | Kendala: %2")
                         .arg(info_.current_version, info_.error_message)
                   : QString("Installed Version: v%1 | Error: %2")
                         .arg(info_.current_version, info_.error_message));
-        version_badge_lbl_->setStyleSheet(
-            "background-color: #311B24; color: #FCA5A5; border: 1px solid #991B1B; "
-            "border-radius: 4px; padding: 6px 10px; font-weight: bold;");
+        version_badge_lbl_->setProperty("alert", "danger");
     }
     version_badge_lbl_->setWordWrap(true);
     root->addWidget(version_badge_lbl_);
@@ -659,9 +661,6 @@ void UpdateDialog::setup_ui() {
     notes_browser_->setOpenExternalLinks(true);
     notes_browser_->setReadOnly(true);
     notes_browser_->setMinimumHeight(210);
-    notes_browser_->setStyleSheet(
-        "QTextBrowser { background-color: #0D0B16; color: #E2E8F0; "
-        "border: 1px solid #393053; border-radius: 6px; padding: 10px; }");
     QString notes_text = is_id ? info_.release_notes_id : info_.release_notes_en;
     if (notes_text.isEmpty()) {
         if (info_.update_available) {

@@ -31,8 +31,6 @@ add_library(sabit_ui STATIC
     panels/camera_panel.cpp
     panels/processing_panel.h
     panels/processing_panel.cpp
-    panels/ai_panel.h
-    panels/ai_panel.cpp
     panels/mount_panel.h
     panels/mount_panel.cpp
     panels/live_log_panel.h

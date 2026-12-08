@@ -17,6 +17,7 @@ public:
 
     void poll_logs();
     void append_log_line(const QString& line);
+    void refresh_theme();
     void retranslate_ui();
     [[nodiscard]] QPlainTextEdit* log_view() const { return log_edit_; }
 
