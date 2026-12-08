@@ -257,7 +257,7 @@ void test_ui_offscreen_lifecycle(int argc, char** argv) {
 
     app::AppController controller;
     ui::MainWindow win(controller);
-    TEST_CHECK(win.minimumWidth() == 1150, "Window minimum width should be 1150");
+    TEST_CHECK(win.minimumWidth() == 1120, "Window minimum width should be 1120");
     TEST_CHECK(win.minimumHeight() == 720, "Window minimum height should be 720");
     TEST_CHECK(ui::ThemeManager::instance().current_theme() == ui::ThemeType::Dark ||
                ui::ThemeManager::instance().current_theme() == ui::ThemeType::NightRed, "Default theme should be Dark or NightRed");
