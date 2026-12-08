@@ -293,7 +293,7 @@ void CameraPanel::create_gain_wb_ui() {
     gamma_slider_->setTickInterval(50);
 
     gamma_auto_btn_ = new QPushButton("Auto", gain_wb_container_);
-    gamma_auto_btn_->setFixedWidth(42);
+    gamma_auto_btn_->setFixedWidth(48);
     gamma_auto_btn_->setToolTip("Reset Gamma to 1.00 (Linear)");
 
     gamma_spin_ = new QDoubleSpinBox(gain_wb_container_);

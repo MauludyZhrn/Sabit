@@ -569,17 +569,20 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             border-color: @DANGER@;
         }
         QPushButton:focus, QToolButton:focus {
-            border: 2px solid @FOCUS@;
+            border: 1px solid @FOCUS@;
         }
         QPushButton:disabled {
             background-color: @SURFACE@;
             color: @MUTED@;
             border: 1px dashed @BORDER@;
         }
+        #SectionBody QPushButton {
+            padding: 3px 8px;
+        }
         QLineEdit {
             background-color: @SURFACE2@;
             color: @TEXT@;
-            border: 1px solid @BORDER_CONTROL@;
+            border: 1px solid @BORDER@;
             border-radius: 5px;
             padding: 1px 6px;
             font-size: 11px;
@@ -588,7 +591,7 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         QComboBox {
             background-color: @SURFACE2@;
             color: @TEXT@;
-            border: 1px solid @BORDER_CONTROL@;
+            border: 1px solid @BORDER@;
             border-radius: 5px;
             padding: 1px 18px 1px 6px;
             font-size: 11px;
@@ -597,7 +600,7 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         QSpinBox, QDoubleSpinBox {
             background-color: @SURFACE2@;
             color: @TEXT@;
-            border: 1px solid @BORDER_CONTROL@;
+            border: 1px solid @BORDER@;
             border-radius: 5px;
             padding: 1px 16px 1px 6px;
             font-size: 11px;
@@ -611,10 +614,10 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             border-radius: 4px;
         }
         QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover, QComboBox:hover {
-            border-color: @TEXT@;
+            border-color: @MUTED@;
         }
         QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
-            border: 2px solid @FOCUS@;
+            border: 1px solid @FOCUS@;
             background-color: @SURFACE@;
         }
         QLineEdit[error="true"], QSpinBox[error="true"], QDoubleSpinBox[error="true"], QComboBox[error="true"] {
@@ -685,24 +688,22 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         QCheckBox {
             spacing: 8px;
             background: transparent;
+            border: none;
         }
         QCheckBox::indicator {
-            width: 16px;
-            height: 16px;
-            border: 1px solid @BORDER_CONTROL@;
+            width: 15px;
+            height: 15px;
+            border: 1px solid @BORDER@;
             background-color: @SURFACE2@;
             border-radius: 4px;
         }
         QCheckBox::indicator:hover {
-            border-color: @TEXT@;
+            border-color: @MUTED@;
         }
         QCheckBox::indicator:checked {
             background-color: @ACCENT@;
             border-color: @ACCENT@;
             image: url(@CHECK_MARK@);
-        }
-        QCheckBox:focus::indicator {
-            border: 2px solid @FOCUS@;
         }
 
         /* ---------- Fluent Sliders ---------- */
