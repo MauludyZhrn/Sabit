@@ -9,10 +9,19 @@
 #include <QLabel>
 #include <QString>
 #include <atomic>
+#include <memory>
+#include <mutex>
 #include <thread>
 #include "src/app/app_controller.h"
 
 namespace sabit::ui {
+
+struct HttpAbortHandle {
+    std::atomic<bool> cancelled{false};
+    std::mutex mutex;
+    void* h_request{nullptr};
+    void abort();
+};
 
 struct DirectReportResult {
     bool success{false};
@@ -33,7 +42,8 @@ public:
         const QString& description,
         const QString& diagnostics,
         const QString& session_logs,
-        const QString& custom_webhook_url = QString());
+        const QString& custom_webhook_url = QString(),
+        std::shared_ptr<HttpAbortHandle> abort_handle = nullptr);
 
     [[nodiscard]] static QString read_recent_session_logs(const app::AppController& controller);
 
@@ -66,6 +76,7 @@ private:
     QPushButton* close_btn_{nullptr};
 
     std::atomic<bool> send_in_progress_{false};
+    std::shared_ptr<HttpAbortHandle> abort_handle_{std::make_shared<HttpAbortHandle>()};
     std::thread send_thread_;
 };
 

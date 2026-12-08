@@ -105,12 +105,20 @@ core::Result<MountCapabilities> SimulatorMount::connect(const MountId& id, const
         }
     }
 
+    MountCapabilities caps_snap;
+    std::string drv_id;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        caps_snap = caps_;
+        drv_id = telemetry_.driver_id;
+    }
+
     connected_.store(true);
     running_.store(true);
     sim_thread_ = std::thread(&SimulatorMount::simulation_loop, this);
 
-    SABIT_LOG_INFO("[Mount] Connected: ", caps_.driver_name, " (sim:", telemetry_.driver_id, ")");
-    return core::Result<MountCapabilities>::ok(caps_);
+    SABIT_LOG_INFO("[Mount] Connected: ", caps_snap.driver_name, " (sim:", drv_id, ")");
+    return core::Result<MountCapabilities>::ok(caps_snap);
 }
 
 void SimulatorMount::disconnect() {
@@ -159,6 +167,7 @@ core::Result<void> SimulatorMount::slew_to_alt_az(double alt_deg, double az_deg)
     }
     target_alt_deg_ = std::clamp(alt_deg, -90.0, 90.0);
     target_az_deg_ = normalize_az_360(az_deg);
+    slew_is_equatorial_ = false;
     slew_active_ = true;
     telemetry_.slewing = true;
     telemetry_.status_message = "Slewing (Alt/Az)...";
@@ -184,6 +193,7 @@ core::Result<void> SimulatorMount::slew_to_equatorial(double ra_hours, double de
         site_, core::Clock::now_utc(), target_ra_hours_ * 15.0, target_dec_deg_, alt, az);
     target_alt_deg_ = alt;
     target_az_deg_ = az;
+    slew_is_equatorial_ = true;
     slew_active_ = true;
     telemetry_.slewing = true;
     telemetry_.status_message = "Slewing (RA/Dec)...";
@@ -301,7 +311,7 @@ void SimulatorMount::simulation_loop() {
             if (std::abs(d_alt) <= 0.01 && std::abs(d_az) <= 0.01) {
                 telemetry_.altitude_deg = target_alt_deg_;
                 telemetry_.azimuth_deg = target_az_deg_;
-                if (target_ra_hours_ != 0.0 || target_dec_deg_ != 0.0) {
+                if (slew_is_equatorial_) {
                     telemetry_.ra_hours = target_ra_hours_;
                     telemetry_.dec_deg = target_dec_deg_;
                 }

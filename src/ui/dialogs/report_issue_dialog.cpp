@@ -66,6 +66,19 @@ QString read_tail_text_file(const QString& path, qint64 max_bytes) {
 
 } // namespace
 
+void HttpAbortHandle::abort() {
+    cancelled.store(true);
+    HINTERNET to_close = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        to_close = static_cast<HINTERNET>(h_request);
+        h_request = nullptr;
+    }
+    if (to_close) {
+        WinHttpCloseHandle(to_close);
+    }
+}
+
 ReportIssueDialog::ReportIssueDialog(app::AppController& controller, QWidget* parent)
     : QDialog(parent), controller_(controller) {
     setup_ui();
@@ -73,6 +86,9 @@ ReportIssueDialog::ReportIssueDialog(app::AppController& controller, QWidget* pa
 }
 
 ReportIssueDialog::~ReportIssueDialog() {
+    if (abort_handle_) {
+        abort_handle_->abort();
+    }
     if (send_thread_.joinable()) {
         send_thread_.join();
     }
@@ -244,7 +260,7 @@ void ReportIssueDialog::setup_ui() {
 
 void ReportIssueDialog::populate_environment_info() {
     QStringList lines;
-    lines << "Application: Sabit v1.2.5 (Native C++20 / Qt 6.8.0 x64)";
+    lines << "Application: Sabit v1.2.6 (Native C++20 / Qt 6.8.0 x64)";
     lines << QString("Operating System: %1 (%2)").arg(QSysInfo::prettyProductName(), QSysInfo::currentCpuArchitecture());
     lines << QString("Report Generated: %1 UTC").arg(QDateTime::currentDateTimeUtc().toString("yyyy-MM-dd HH:mm:ss"));
 
@@ -348,7 +364,7 @@ QString ReportIssueDialog::generate_email_subject() const {
         subj = "Technical Report";
     }
 
-    return QString("[Sabit v1.2.5] [%1] %2").arg(tag, subj);
+    return QString("[Sabit v1.2.6] [%1] %2").arg(tag, subj);
 }
 
 QString ReportIssueDialog::build_report_text(bool for_email) const {
@@ -397,15 +413,20 @@ DirectReportResult ReportIssueDialog::send_direct_report_sync(
     const QString& description,
     const QString& diagnostics,
     const QString& session_logs,
-    const QString& custom_webhook_url) {
+    const QString& custom_webhook_url,
+    std::shared_ptr<HttpAbortHandle> abort_handle) {
 
     DirectReportResult res;
+    if (abort_handle && abort_handle->cancelled.load()) {
+        res.message = "Cancelled";
+        return res;
+    }
     const QString target_url = custom_webhook_url.trimmed().isEmpty()
         ? QString("https://formsubmit.co/ajax/mauludyzahron.24@gmail.com")
         : custom_webhook_url.trimmed();
 
     QJsonObject payload;
-    payload["_subject"] = subject.isEmpty() ? QString("[Sabit v1.2.5] Technical Issue Report") : subject;
+    payload["_subject"] = subject.isEmpty() ? QString("[Sabit v1.2.6] Technical Issue Report") : subject;
     payload["_template"] = "table";
     payload["_captcha"] = "false";
 
@@ -487,6 +508,33 @@ DirectReportResult ReportIssueDialog::send_direct_report_sync(
         return res;
     }
 
+    auto release_request = [&]() {
+        HINTERNET to_close = nullptr;
+        if (abort_handle) {
+            std::lock_guard<std::mutex> lk(abort_handle->mutex);
+            to_close = static_cast<HINTERNET>(abort_handle->h_request);
+            abort_handle->h_request = nullptr;
+        } else {
+            to_close = hRequest;
+            hRequest = nullptr;
+        }
+        if (to_close) {
+            WinHttpCloseHandle(to_close);
+        }
+    };
+
+    if (abort_handle) {
+        std::lock_guard<std::mutex> lk(abort_handle->mutex);
+        if (abort_handle->cancelled.load()) {
+            WinHttpCloseHandle(hRequest);
+            WinHttpCloseHandle(hConnect);
+            WinHttpCloseHandle(hSession);
+            res.message = "Cancelled";
+            return res;
+        }
+        abort_handle->h_request = hRequest;
+    }
+
     const wchar_t* headers =
         L"Content-Type: application/json\r\n"
         L"Accept: application/json\r\n"
@@ -505,7 +553,7 @@ DirectReportResult ReportIssueDialog::send_direct_report_sync(
     if (!sent || !WinHttpReceiveResponse(hRequest, nullptr)) {
         const DWORD err = GetLastError();
         res.message = QString("Network transmission failed (WinHTTP error %1)").arg(err);
-        WinHttpCloseHandle(hRequest);
+        release_request();
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
         return res;
@@ -539,7 +587,7 @@ DirectReportResult ReportIssueDialog::send_direct_report_sync(
         }
     }
 
-    WinHttpCloseHandle(hRequest);
+    release_request();
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
 
@@ -616,10 +664,12 @@ void ReportIssueDialog::on_send_direct() {
         send_thread_.join();
     }
 
+    abort_handle_ = std::make_shared<HttpAbortHandle>();
+    auto abort_handle = abort_handle_;
     QPointer<ReportIssueDialog> self(this);
-    send_thread_ = std::thread([self, subject, category, contact, desc, diagnostics, session_logs, custom_webhook, is_id]() {
+    send_thread_ = std::thread([self, abort_handle, subject, category, contact, desc, diagnostics, session_logs, custom_webhook, is_id]() {
         const DirectReportResult result = send_direct_report_sync(
-            subject, category, contact, desc, diagnostics, session_logs, custom_webhook);
+            subject, category, contact, desc, diagnostics, session_logs, custom_webhook, abort_handle);
 
         QMetaObject::invokeMethod(self, [self, result, is_id]() {
             if (!self) return;

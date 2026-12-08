@@ -1,9 +1,17 @@
 #include "src/core/frame.h"
+#include "src/core/safe_size.h"
 
 namespace sabit::core {
 
 Frame Frame::create_allocated(int width, int height, int channels, int bit_depth) {
     Frame f;
+    if (width <= 0 || height <= 0 || channels <= 0) {
+        return f;
+    }
+    auto bytes = frame_bytes(width, height, channels, sizeof(uint16_t));
+    if (!bytes.has_value() || *bytes == 0) {
+        return f;
+    }
     f.width = width;
     f.height = height;
     f.channels = channels;
@@ -19,6 +27,13 @@ Frame Frame::create_allocated(int width, int height, int channels, int bit_depth
 
 Frame Frame::create_from_pool(FramePool& pool, int width, int height, int channels, int bit_depth) {
     Frame f;
+    if (width <= 0 || height <= 0 || channels <= 0) {
+        return f;
+    }
+    auto bytes = frame_bytes(width, height, channels, sizeof(uint16_t));
+    if (!bytes.has_value() || (*bytes / sizeof(uint16_t)) > pool.buffer_element_count()) {
+        return f;
+    }
     f.width = width;
     f.height = height;
     f.channels = channels;

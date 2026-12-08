@@ -166,6 +166,7 @@ public:
     [[nodiscard]] std::string ai_execution_provider() const { return detector_.active_execution_provider(); }
     void enable_ai(bool enable);
     [[nodiscard]] bool is_ai_enabled() const;
+    [[nodiscard]] bool is_ai_ready() const { return detector_.is_initialized(); }
     void set_ai_conf_threshold(float conf);
     [[nodiscard]] float ai_conf_threshold() const;
     void set_ai_nms_threshold(float nms);
@@ -177,12 +178,20 @@ public:
     [[nodiscard]] std::string captures_dir() const;
     void set_active_target(const std::string& target);
     [[nodiscard]] std::string active_target() const;
-    bool start_recording(const std::string& format = "fits", int count = -1, const std::string& target_override = ""); // -1 = continuous
+    bool start_recording(
+        const std::string& format = "fits",
+        int count = -1,
+        const std::string& target_override = "",
+        int max_duration_sec = 0
+    ); // count == -1 = continuous, max_duration_sec == 0 = unlimited time
     void stop_recording();
     [[nodiscard]] bool is_recording() const;
+    bool capture_single_snapshot(const std::string& format = "fits", const std::string& target_override = "");
 
     // Preview UI & Status
+    [[nodiscard]] uint64_t preview_version() const { return preview_slot_.version(); }
     std::optional<PreviewData> get_latest_preview();
+    [[nodiscard]] std::optional<core::Frame> latest_raw_frame() const;
     SystemStatus get_system_status();
 
     // Astronomi & Falak
@@ -220,10 +229,16 @@ public:
 
     // Event callbacks
     void set_status_message_callback(std::function<void(const std::string&)> cb) {
+        std::lock_guard<std::mutex> lk(callback_mutex_);
         status_msg_callback_ = std::move(cb);
     }
 
 private:
+    void disconnect_camera_locked();
+    void stop_recording_impl(bool wait_for_writer);
+    void close_writers_on_writer_thread();
+    [[nodiscard]] std::shared_ptr<camera::ICamera> camera_snapshot() const;
+    void emit_status_message(const std::string& msg) const;
     void on_camera_frame(const core::Frame& frame);
     void processing_worker();
     void writer_worker();
@@ -231,6 +246,7 @@ private:
     void append_capture_metadata_csv(
         const std::string& csv_path,
         const std::string& media_filepath,
+        const std::string& format_name,
         const core::Frame& frame,
         const astro::Site& site,
         const astro::OpticsConfig& optics,
@@ -242,11 +258,14 @@ private:
 
     // Sesi
     Session session_;
+    mutable std::mutex paths_mutex_;
     std::string captures_dir_{"Captures"};
     std::string active_target_{"Hilal"};
 
     // Kamera
-    std::unique_ptr<camera::ICamera> camera_;
+    std::mutex camera_lifecycle_mutex_;
+    mutable std::mutex camera_mutex_;
+    std::shared_ptr<camera::ICamera> camera_;
     camera::CameraCaps camera_caps_{};
     std::atomic<bool> camera_connected_{false};
     std::optional<camera::CameraId> last_connected_camera_;
@@ -257,7 +276,17 @@ private:
 
     // Threading & Pipeline Slots
     core::LatestSlot<PreviewData> preview_slot_;
-    core::RingBuffer<core::Frame> record_ring_buffer_{256}; // 256-frame drop-oldest buffer (NFR-03)
+    core::RingBuffer<core::Frame> record_ring_buffer_{64}; // Bounded drop-oldest buffer (prevents OOM on high-res sensors)
+
+    // Snapshot cache for non-destructive single-frame capture during active recording
+    mutable std::mutex snapshot_mutex_;
+    core::Frame last_raw_frame_;
+    core::Frame last_proc_frame_;
+    int last_proc_flip_mode_{0};
+    std::vector<uint8_t> last_vis_pixels_;
+    int last_vis_width_{0};
+    int last_vis_height_{0};
+    int last_vis_channels_{0};
 
     // Threads
     std::thread processing_thread_;
@@ -281,7 +310,7 @@ private:
     // AI
     detect::OnnxDetector detector_;
     std::unique_ptr<detect::DetectionLogger> detection_logger_;
-    std::mutex det_log_mutex_;
+    mutable std::mutex det_log_mutex_;
     std::atomic<bool> ai_enabled_{false};
     mutable std::mutex overlay_mutex_;
     std::vector<detect::Detection> latest_enriched_overlay_;
@@ -289,14 +318,20 @@ private:
 
     // Recording
     std::atomic<bool> is_recording_{false};
+    mutable std::mutex record_mutex_;
     std::string record_format_{"fits"};
+    std::chrono::steady_clock::time_point record_start_steady_{};
+    int record_max_duration_sec_{0};
+    std::atomic<uint64_t> record_session_gen_{0};
     std::atomic<int> target_record_count_{-1};
     std::atomic<uint64_t> frames_recorded_{0};
     std::atomic<double> disk_write_mb_s_{0.0};
     std::chrono::steady_clock::time_point last_manifest_write_time_{};
     std::unique_ptr<imaging::io::AviWriter> avi_writer_;
     std::unique_ptr<imaging::io::Mp4Writer> mp4_writer_;
-    std::mutex avi_mutex_;
+    std::mutex writer_close_mutex_;
+    std::condition_variable writer_close_cv_;
+    bool writer_close_requested_{false};
     std::mutex capture_meta_mutex_;
 
     // Astronomi & Kalibrasi Optik
@@ -308,6 +343,7 @@ private:
 
     // Telescope Mount
     mutable std::mutex mount_mutex_;
+    mutable std::mutex mount_enum_mutex_;
     std::shared_ptr<mount::IMount> mount_;
     std::optional<mount::MountId> last_connected_mount_;
     std::vector<mount::MountId> cached_mounts_;
@@ -322,6 +358,7 @@ private:
     uint64_t fps_counter_{0};
     mutable std::mutex fps_mutex_;
 
+    mutable std::mutex callback_mutex_;
     std::function<void(const std::string&)> status_msg_callback_;
 };
 

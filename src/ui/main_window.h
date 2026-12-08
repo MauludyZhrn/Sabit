@@ -98,7 +98,12 @@ private:
 
     app::AppController& controller_;
     std::atomic<bool> is_connecting_camera_{false};
+    std::atomic<bool> is_disconnecting_camera_{false};
     std::atomic<bool> is_connecting_mount_{false};
+    uint64_t last_preview_version_{0};
+    std::string cached_eph_key_;
+    astro::EphemerisTimes cached_eph_times_{};
+    bool has_cached_eph_times_{false};
 
     // Central Widgets
     VideoWidget* video_widget_{nullptr};

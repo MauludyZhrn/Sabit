@@ -10,6 +10,12 @@ static constexpr double kPi = 3.14159265358979323846;
 static constexpr double kDegToRad = kPi / 180.0;
 static constexpr double kRadToDeg = 180.0 / kPi;
 static constexpr double kAuInKm = 149597870.7;
+// Dynamical Time offset Delta-T = TT - UT (~69.2 s for 2025-2027)
+static constexpr double kDeltaTDays = 69.2 / 86400.0;
+
+static inline double julian_centuries_tt(double jd_ut) {
+    return ((jd_ut + kDeltaTDays) - 2451545.0) / 36525.0;
+}
 
 static inline double normalize_deg(double d) {
     d = std::fmod(d, 360.0);
@@ -222,7 +228,7 @@ void EphemerisCalculator::to_topocentric(
 
 MoonPhenomena EphemerisCalculator::compute_phenomena(const Site& site, core::Clock::TimePoint tp) {
     double jd = to_julian_day(tp);
-    double T = (jd - 2451545.0) / 36525.0;
+    double T = julian_centuries_tt(jd);
 
     double sun_ra, sun_dec, sun_dist_au, sun_ecl_lon;
     solar_coords_geocentric(T, sun_ra, sun_dec, sun_dist_au, sun_ecl_lon);
@@ -245,10 +251,11 @@ MoonPhenomena EphemerisCalculator::compute_phenomena(const Site& site, core::Clo
                            std::cos(sun_dec) * std::cos(moon_dec) * std::cos(sun_ra - moon_ra);
     p.geocentric_elongation_deg = std::acos(std::clamp(cos_geo_elong, -1.0, 1.0)) * kRadToDeg;
 
-    // Topocentric elongation
-    double sun_alt_r = p.sun.altitude_deg * kDegToRad;
+    // Topocentric elongation & ARCV computed from unrefracted topocentric geometric altitudes
+    // (avoids ~0.33 deg horizon refraction bias in MABIMS / Odeh visibility criteria)
+    double sun_alt_r = p.sun.geometric_alt_deg * kDegToRad;
     double sun_az_r = p.sun.azimuth_deg * kDegToRad;
-    double moon_alt_r = p.moon.altitude_deg * kDegToRad;
+    double moon_alt_r = p.moon.geometric_alt_deg * kDegToRad;
     double moon_az_r = p.moon.azimuth_deg * kDegToRad;
 
     double cos_topo_elong = std::sin(sun_alt_r) * std::sin(moon_alt_r) +
@@ -265,7 +272,7 @@ MoonPhenomena EphemerisCalculator::compute_phenomena(const Site& site, core::Clo
     // Crescent width W in arcminutes (Odeh criteria): W = semidiameter * (1 - cos(elongation))
     p.crescent_width_arcmin = p.moon.semidiameter_arcmin * (1.0 - std::cos(elong_rad));
 
-    p.arcv_deg = p.moon.altitude_deg - p.sun.altitude_deg;
+    p.arcv_deg = p.moon.geometric_alt_deg - p.sun.geometric_alt_deg;
     p.daz_deg = std::abs(p.moon.azimuth_deg - p.sun.azimuth_deg);
     if (p.daz_deg > 180.0) p.daz_deg = 360.0 - p.daz_deg;
 
@@ -282,7 +289,7 @@ MoonPhenomena EphemerisCalculator::compute_phenomena(const Site& site, core::Clo
 
 core::Clock::TimePoint EphemerisCalculator::find_preceding_ijtima(core::Clock::TimePoint tp) {
     double jd_now = to_julian_day(tp);
-    double T0 = (jd_now - 2451545.0) / 36525.0;
+    double T0 = julian_centuries_tt(jd_now);
 
     double s_ra0, s_dec0, s_dist0, s_lon0;
     solar_coords_geocentric(T0, s_ra0, s_dec0, s_dist0, s_lon0);
@@ -296,7 +303,7 @@ core::Clock::TimePoint EphemerisCalculator::find_preceding_ijtima(core::Clock::T
 
     auto refine_conjunction = [&](double& jd_est) {
         for (int iter = 0; iter < 12; ++iter) {
-            double T = (jd_est - 2451545.0) / 36525.0;
+            double T = julian_centuries_tt(jd_est);
             double s_ra, s_dec, s_dist, s_lon;
             solar_coords_geocentric(T, s_ra, s_dec, s_dist, s_lon);
 
@@ -326,20 +333,16 @@ core::Clock::TimePoint EphemerisCalculator::find_preceding_ijtima(core::Clock::T
 }
 
 core::Clock::TimePoint EphemerisCalculator::find_ijtima(int year, int month, int day) {
-    // Starting estimate for JD
+    // Standard Gregorian JD at 12:00 UTC of that date
     double a = std::floor((14.0 - month) / 12.0);
     double y = year + 4800.0 - a;
     double m = month + 12.0 * a - 3.0;
-    double jd_target = day + std::floor((153.0 * m + 2.0) / 5.0) + 365.0 * y + std::floor(y / 4.0)
-                     - std::floor(y / 400.0 == 0 ? 0 : std::floor(y / 100.0)) + std::floor(y / 400.0) - 32045.0 - 0.5;
-    // Standard Gregorian JD at 12:00 UTC of that date
-    jd_target = day + std::floor((153.0 * m + 2.0) / 5.0) + 365.0 * y + std::floor(y / 4.0)
+    double jd = day + std::floor((153.0 * m + 2.0) / 5.0) + 365.0 * y + std::floor(y / 4.0)
               - std::floor(y / 100.0) + std::floor(y / 400.0) - 32045.0;
 
-    double jd = jd_target;
     // Newton-Raphson to find delta_lon == 0
-    for (int iter = 0; iter < 10; ++iter) {
-        double T = (jd - 2451545.0) / 36525.0;
+    for (int iter = 0; iter < 12; ++iter) {
+        double T = julian_centuries_tt(jd);
         double s_ra, s_dec, s_dist, s_lon;
         solar_coords_geocentric(T, s_ra, s_dec, s_dist, s_lon);
 
@@ -377,74 +380,118 @@ core::Clock::TimePoint EphemerisCalculator::find_sunset(const Site& site, int ye
     double jd = day + std::floor((153.0 * m + 2.0) / 5.0) + 365.0 * y + std::floor(y / 4.0)
               - std::floor(y / 100.0) + std::floor(y / 400.0) - 32045.0 - 0.5 + (approx_utc_hour / 24.0);
 
-    for (int iter = 0; iter < 8; ++iter) {
-        double T = (jd - 2451545.0) / 36525.0;
+    auto eval_sun_diff = [&](double jd_test) -> double {
+        double T = julian_centuries_tt(jd_test);
         double s_ra, s_dec, s_dist, s_lon;
         solar_coords_geocentric(T, s_ra, s_dec, s_dist, s_lon);
-
         BodyPosition sun_pos;
-        to_topocentric(site, jd, s_ra, s_dec, s_dist * kAuInKm, 8.794 / 3600.0, sun_pos);
+        to_topocentric(site, jd_test, s_ra, s_dec, s_dist * kAuInKm, 8.794 / 3600.0, sun_pos);
+        return sun_pos.geometric_alt_deg - h0_deg;
+    };
 
-        double diff = sun_pos.geometric_alt_deg - h0_deg;
-        // Sun changes altitude at rate ~15 deg/hour * cos(lat) at equator
-        double rate_deg_per_day = std::max(60.0, 360.0 * std::cos(site.latitude * kDegToRad));
-        double dt_days = diff / rate_deg_per_day;
-        jd += dt_days;
-
-        if (std::abs(dt_days) < (1.0 / 86400.0)) break;
+    constexpr double kEps = 0.001; // ~1.44 minutes
+    for (int iter = 0; iter < 12; ++iter) {
+        double diff = eval_sun_diff(jd);
+        double deriv = (eval_sun_diff(jd + kEps) - eval_sun_diff(jd - kEps)) / (2.0 * kEps);
+        double step_days = 0.0;
+        if (deriv < -10.0) {
+            step_days = std::clamp(-diff / deriv, -0.15, 0.15);
+        } else {
+            double fallback_rate = std::max(60.0, 360.0 * std::cos(site.latitude * kDegToRad));
+            step_days = std::clamp(diff / fallback_rate, -0.15, 0.15);
+        }
+        jd += step_days;
+        if (std::abs(step_days) < (0.5 / 86400.0)) break;
     }
 
     return from_julian_day(jd);
 }
 
-core::Clock::TimePoint EphemerisCalculator::find_moonset(const Site& site, int year, int month, int day) {
+core::Clock::TimePoint EphemerisCalculator::find_moonset_around_jd(const Site& site, double jd_sunset) {
     double dip_deg = (1.76 * std::sqrt(std::max(0.0, site.elevation_m))) / 60.0;
 
-    // Start search around sunset time
-    auto sunset_tp = find_sunset(site, year, month, day);
-    double jd_sunset = to_julian_day(sunset_tp);
-    double jd = jd_sunset;
-
-    // Estimate initial setting time from synodic elongation so waning/gibbus phases also converge to western setting
-    {
-        double T0 = (jd_sunset - 2451545.0) / 36525.0;
-        double s_ra, s_dec, s_dist, s_lon;
-        solar_coords_geocentric(T0, s_ra, s_dec, s_dist, s_lon);
+    // Evaluate (topocentric geometric altitude - setting threshold).
+    // Note: to_topocentric() ALREADY subtracts lunar horizontal parallax, so the upper limb
+    // setting criterion in topocentric geometric altitude is -(refraction + semidiameter + dip).
+    auto eval_moon_diff = [&](double jd_test) -> double {
+        double T = julian_centuries_tt(jd_test);
         double m_ra, m_dec, m_dist, m_lon, m_hp;
-        lunar_coords_geocentric(T0, m_ra, m_dec, m_dist, m_lon, m_hp);
-
-        double d_ra = normalize_rad(m_ra - s_ra);
-        if (d_ra > kPi) d_ra -= 2.0 * kPi;
-        // Rough lag time from RA difference (~1.035 days per 2*pi rad)
-        jd = jd_sunset + (d_ra / (2.0 * kPi)) * 1.03505;
-    }
-
-    for (int iter = 0; iter < 12; ++iter) {
-        double T = (jd - 2451545.0) / 36525.0;
-        double m_ra, m_dec, m_dist, m_lon, m_hp;
-        lunar_coords_geocentric(T, m_ra, m_dec, m_dist, m_lon, m_hp);
+        EphemerisCalculator::lunar_coords_geocentric(T, m_ra, m_dec, m_dist, m_lon, m_hp);
 
         BodyPosition moon_pos;
-        to_topocentric(site, jd, m_ra, m_dec, m_dist, m_hp, moon_pos);
+        EphemerisCalculator::to_topocentric(site, jd_test, m_ra, m_dec, m_dist, m_hp, moon_pos);
 
-        // Moonset geometric altitude: 0.7275 * pi - 0.5667 - dip
-        double h0_deg = 0.7275 * m_hp - (0.5667 + dip_deg);
-        double diff = moon_pos.geometric_alt_deg - h0_deg;
+        double h0_deg = -(0.5667 + 0.2725 * m_hp + dip_deg);
+        return moon_pos.geometric_alt_deg - h0_deg;
+    };
 
-        double rate_deg_per_day = std::max(60.0, 347.8 * std::cos(site.latitude * kDegToRad));
-        double dt_days = std::clamp(diff / rate_deg_per_day, -0.25, 0.25);
-        jd += dt_days;
+    // Scan a +/-12.5h window around sunset in 14.4-minute steps to bracket the downward
+    // horizon crossing closest to sunset (guarantees convergence on the setting branch).
+    constexpr double kScanStep = 0.01; // 14.4 min
+    const double t_start = jd_sunset - 0.52;
+    const double t_end = jd_sunset + 0.54;
 
-        if (std::abs(dt_days) < (1.0 / 86400.0)) break;
+    bool found_bracket = false;
+    double best_lo = jd_sunset;
+    double best_hi = jd_sunset + kScanStep;
+    double best_dist = 1e9;
+
+    double prev_t = t_start;
+    double prev_f = eval_moon_diff(prev_t);
+    for (double t = t_start + kScanStep; t <= t_end; t += kScanStep) {
+        double cur_f = eval_moon_diff(t);
+        if (prev_f >= 0.0 && cur_f < 0.0) {
+            double mid = 0.5 * (prev_t + t);
+            double dist = std::abs(mid - jd_sunset);
+            if (!found_bracket || dist < best_dist) {
+                found_bracket = true;
+                best_lo = prev_t;
+                best_hi = t;
+                best_dist = dist;
+            }
+        }
+        prev_t = t;
+        prev_f = cur_f;
     }
 
-    return from_julian_day(jd);
+    if (found_bracket) {
+        double lo = best_lo;
+        double hi = best_hi;
+        for (int iter = 0; iter < 24; ++iter) {
+            double mid = 0.5 * (lo + hi);
+            if (eval_moon_diff(mid) >= 0.0) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            if ((hi - lo) < (0.25 / 86400.0)) break;
+        }
+        return EphemerisCalculator::from_julian_day(0.5 * (lo + hi));
+    }
+
+    // Fallback for high-latitude circumpolar edge cases: damped numerical Newton-Raphson
+    double jd = jd_sunset;
+    constexpr double kEps = 0.001;
+    for (int iter = 0; iter < 12; ++iter) {
+        double diff = eval_moon_diff(jd);
+        double deriv = (eval_moon_diff(jd + kEps) - eval_moon_diff(jd - kEps)) / (2.0 * kEps);
+        if (deriv >= -10.0) break;
+        double step = std::clamp(-diff / deriv, -0.15, 0.15);
+        jd += step;
+        if (std::abs(step) < (0.5 / 86400.0)) break;
+    }
+    return EphemerisCalculator::from_julian_day(jd);
+}
+
+core::Clock::TimePoint EphemerisCalculator::find_moonset(const Site& site, int year, int month, int day) {
+    auto sunset_tp = find_sunset(site, year, month, day);
+    return find_moonset_around_jd(site, to_julian_day(sunset_tp));
 }
 
 EphemerisTimes EphemerisCalculator::compute_times(const Site& site, int year, int month, int day) {
     EphemerisTimes t;
     t.sunset_utc = find_sunset(site, year, month, day);
-    t.moonset_utc = find_moonset(site, year, month, day);
+    t.moonset_utc = find_moonset_around_jd(site, to_julian_day(t.sunset_utc));
 
     auto lag_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t.moonset_utc - t.sunset_utc).count();
     t.lag_time_minutes = static_cast<double>(lag_ms) / 60000.0;
@@ -466,7 +513,11 @@ EphemerisTimes EphemerisCalculator::compute_times(const Site& site, core::Clock:
     int month = local_tm.tm_mon + 1;
     int day = local_tm.tm_mday;
 
-    EphemerisTimes t = compute_times(site, year, month, day);
+    EphemerisTimes t;
+    t.sunset_utc = find_sunset(site, year, month, day);
+    t.moonset_utc = find_moonset_around_jd(site, to_julian_day(t.sunset_utc));
+    auto lag_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t.moonset_utc - t.sunset_utc).count();
+    t.lag_time_minutes = static_cast<double>(lag_ms) / 60000.0;
     t.ijtima_utc = find_preceding_ijtima(tp);
     return t;
 }

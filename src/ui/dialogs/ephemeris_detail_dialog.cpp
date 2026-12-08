@@ -77,13 +77,19 @@ void EphemerisDetailDialog::setup_ui() {
 
     preset_combo_ = new QComboBox(site_grp);
     auto presets = astro::Site::indonesian_presets();
+    int matched_idx = -1;
     for (size_t i = 0; i < presets.size(); ++i) {
         preset_combo_->addItem(QString::fromUtf8(presets[i].name.c_str()), static_cast<int>(i));
         if (presets[i].name == site_.name) {
-            preset_combo_->setCurrentIndex(static_cast<int>(i));
+            matched_idx = static_cast<int>(i);
         }
     }
     preset_combo_->addItem(is_id ? "Kustom (Manual Coords)" : "Custom (Manual Coords)", -1);
+    if (matched_idx >= 0) {
+        preset_combo_->setCurrentIndex(matched_idx);
+    } else {
+        preset_combo_->setCurrentIndex(preset_combo_->count() - 1);
+    }
 
     lat_spin_ = new QDoubleSpinBox(site_grp);
     lat_spin_->setLocale(QLocale::c());
@@ -273,7 +279,6 @@ void EphemerisDetailDialog::on_coords_changed() {
 void EphemerisDetailDialog::on_live_tick() {
     auto now = core::Clock::now_utc();
     phen_ = astro::EphemerisCalculator::compute_phenomena(site_, now);
-    times_ = astro::EphemerisCalculator::compute_times(site_, now);
     update_values();
 }
 
@@ -282,7 +287,10 @@ void EphemerisDetailDialog::update_values() {
     auto now_tp = (phen_.timestamp_utc.time_since_epoch().count() > 0) ? phen_.timestamp_utc : core::Clock::now_utc();
     auto ldt = astro::HijriCalendar::decompose_local_time(now_tp, site_.timezone_offset_hours);
     auto utc_dt = astro::HijriCalendar::decompose_local_time(now_tp, 0.0);
-    auto hijri = astro::HijriCalendar::from_gregorian(ldt.year, ldt.month, ldt.day);
+    const bool post_maghrib = (times_.sunset_utc.time_since_epoch().count() > 0 && now_tp >= times_.sunset_utc);
+    const auto hijri_tp = post_maghrib ? (now_tp + std::chrono::hours(24)) : now_tp;
+    auto hijri_ldt = astro::HijriCalendar::decompose_local_time(hijri_tp, site_.timezone_offset_hours);
+    auto hijri = astro::HijriCalendar::from_gregorian(hijri_ldt.year, hijri_ldt.month, hijri_ldt.day);
     QString tz_str = QString::fromStdString(ldt.tz_label());
 
     char buf[160];
@@ -298,13 +306,15 @@ void EphemerisDetailDialog::update_values() {
         clock_lbl_->setText(QString::fromUtf8(buf));
     }
 
-    // 2. Hijri Date
+    // 2. Hijri Date (advances after Maghrib / Sunset)
     if (is_id) {
-        std::snprintf(buf, sizeof(buf), "%s, %d %s %d H",
-                      ldt.hijri_weekday_name_id().c_str(), hijri.day, hijri.month_name_id().c_str(), hijri.year);
+        std::snprintf(buf, sizeof(buf), "%s, %d %s %d H%s",
+                      hijri_ldt.hijri_weekday_name_id().c_str(), hijri.day, hijri.month_name_id().c_str(), hijri.year,
+                      post_maghrib ? " (Pasca Maghrib)" : "");
     } else {
-        std::snprintf(buf, sizeof(buf), "%s, %d %s %d AH",
-                      ldt.weekday_name_en().c_str(), hijri.day, hijri.month_name_en().c_str(), hijri.year);
+        std::snprintf(buf, sizeof(buf), "%s, %d %s %d AH%s",
+                      hijri_ldt.weekday_name_en().c_str(), hijri.day, hijri.month_name_en().c_str(), hijri.year,
+                      post_maghrib ? " (Post-Sunset)" : "");
     }
     hijri_lbl_->setText(QString::fromUtf8(buf));
 

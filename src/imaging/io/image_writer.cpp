@@ -49,8 +49,14 @@ core::Result<void> ImageWriter::write_tiff_16bit(const std::string& file_path, c
     }
 
     std::filesystem::path final_path(file_path);
-    if (final_path.has_parent_path()) {
-        std::filesystem::create_directories(final_path.parent_path());
+    {
+        std::error_code dir_ec;
+        if (final_path.has_parent_path()) {
+            std::filesystem::create_directories(final_path.parent_path(), dir_ec);
+            if (dir_ec) {
+                return core::Result<void>::err(core::ErrorCode::PermissionDenied, "Failed to create output directory: " + dir_ec.message());
+            }
+        }
     }
 
     std::string tmp_path = file_path + ".tmp";
@@ -130,25 +136,35 @@ core::Result<void> ImageWriter::write_tiff_16bit(const std::string& file_path, c
         write_u16_le(ofs, 16);
     }
 
-    // Pixel data (16-bit Little-Endian)
-    if (frame.bit_depth == 8) {
-        const uint8_t* src8 = reinterpret_cast<const uint8_t*>(frame.pixels.get());
-        std::vector<uint16_t> up16(num_samples);
-        for (uint32_t i = 0; i < num_samples; ++i) {
-            uint16_t v = src8[i];
-            up16[i] = static_cast<uint16_t>((v << 8) | v);
-        }
-        ofs.write(reinterpret_cast<const char*>(up16.data()), strip_bytes);
+    // Pixel data (16-bit Little-Endian). Frame::pixels ALWAYS stores one uint16_t per sample.
+    const uint16_t* px = frame.pixels.get();
+    if (frame.channels == static_cast<int>(spp)) {
+        ofs.write(reinterpret_cast<const char*>(px), static_cast<std::streamsize>(strip_bytes));
     } else {
-        const uint16_t* px = frame.pixels.get();
-        ofs.write(reinterpret_cast<const char*>(px), strip_bytes);
+        const size_t plane_px = static_cast<size_t>(w) * static_cast<size_t>(h);
+        const int src_ch = std::max(1, frame.channels);
+        std::vector<uint16_t> packed(static_cast<size_t>(num_samples));
+        for (size_t i = 0; i < plane_px; ++i) {
+            for (uint16_t c = 0; c < spp; ++c) {
+                packed[i * spp + c] = px[i * src_ch + std::min<int>(c, src_ch - 1)];
+            }
+        }
+        ofs.write(reinterpret_cast<const char*>(packed.data()), static_cast<std::streamsize>(strip_bytes));
     }
     ofs.flush();
+    if (!ofs.good()) {
+        ofs.close();
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        return core::Result<void>::err(core::ErrorCode::HardwareError, "I/O error while writing TIFF data");
+    }
     ofs.close();
 
     std::error_code ec;
     std::filesystem::rename(tmp_path, final_path, ec);
     if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
         return core::Result<void>::err(core::ErrorCode::HardwareError, "Atomic rename failed: " + ec.message());
     }
 
@@ -175,22 +191,27 @@ core::Result<core::Frame> ImageWriter::read_tiff_16bit(const std::string& file_p
     }
     uint16_t num_tags = read_u16_le(num_tags_buf);
 
-    uint32_t w = 0, h = 0, strip_offset = 0, spp = 1;
+    uint32_t w = 0, h = 0, strip_offset = 0, spp = 1, compression = 1, bps = 16, strip_count = 1;
     for (uint16_t i = 0; i < num_tags; ++i) {
         char tag_buf[12];
-        ifs.read(tag_buf, 12);
+        if (!ifs.read(tag_buf, 12)) {
+            return core::Result<core::Frame>::err(core::ErrorCode::SerializationError, "Truncated TIFF IFD entry");
+        }
         uint16_t tag = read_u16_le(tag_buf);
         uint16_t type = read_u16_le(tag_buf + 2);
+        uint32_t cnt = read_u32_le(tag_buf + 4);
         uint32_t val = (type == 3) ? static_cast<uint32_t>(read_u16_le(tag_buf + 8)) : read_u32_le(tag_buf + 8);
 
         if (tag == 256) w = val;
         else if (tag == 257) h = val;
-        else if (tag == 273) strip_offset = val;
+        else if (tag == 258 && cnt == 1) bps = val;
+        else if (tag == 259) compression = val;
+        else if (tag == 273) { strip_offset = val; strip_count = cnt; }
         else if (tag == 277) spp = (val >= 3) ? 3 : 1;
     }
 
-    if (w == 0 || h == 0 || strip_offset == 0) {
-        return core::Result<core::Frame>::err(core::ErrorCode::SerializationError, "Missing required TIFF tags");
+    if (w == 0 || h == 0 || strip_offset == 0 || compression != 1 || bps != 16 || strip_count != 1) {
+        return core::Result<core::Frame>::err(core::ErrorCode::SerializationError, "Unsupported or invalid 16-bit uncompressed TIFF");
     }
     if (!core::frame_bytes(w, h, spp, 2).has_value()) {
         return core::Result<core::Frame>::err(core::ErrorCode::SerializationError, "TIFF dimensions exceed safe allocation limit");
@@ -198,7 +219,11 @@ core::Result<core::Frame> ImageWriter::read_tiff_16bit(const std::string& file_p
 
     core::Frame frame = core::Frame::create_allocated(w, h, static_cast<int>(spp), 16);
     ifs.seekg(strip_offset);
-    ifs.read(reinterpret_cast<char*>(frame.pixels.get()), static_cast<std::streamsize>(w) * h * spp * 2);
+    const std::streamsize expected_bytes = static_cast<std::streamsize>(w) * h * spp * 2;
+    ifs.read(reinterpret_cast<char*>(frame.pixels.get()), expected_bytes);
+    if (ifs.gcount() != expected_bytes) {
+        return core::Result<core::Frame>::err(core::ErrorCode::SerializationError, "Truncated TIFF pixel payload");
+    }
 
     return frame;
 }
@@ -209,8 +234,14 @@ core::Result<void> ImageWriter::write_pgm_16bit(const std::string& file_path, co
     }
 
     std::filesystem::path final_path(file_path);
-    if (final_path.has_parent_path()) {
-        std::filesystem::create_directories(final_path.parent_path());
+    {
+        std::error_code dir_ec;
+        if (final_path.has_parent_path()) {
+            std::filesystem::create_directories(final_path.parent_path(), dir_ec);
+            if (dir_ec) {
+                return core::Result<void>::err(core::ErrorCode::PermissionDenied, "Failed to create output directory: " + dir_ec.message());
+            }
+        }
     }
 
     std::string tmp_path = file_path + ".tmp";
@@ -243,13 +274,21 @@ core::Result<void> ImageWriter::write_pgm_16bit(const std::string& file_path, co
         buf[i * 2 + 1] = static_cast<char>(v & 0xFF);
     }
 
-    ofs.write(buf.data(), buf.size());
+    ofs.write(buf.data(), static_cast<std::streamsize>(buf.size()));
     ofs.flush();
+    if (!ofs.good()) {
+        ofs.close();
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        return core::Result<void>::err(core::ErrorCode::HardwareError, "I/O error while writing PGM data");
+    }
     ofs.close();
 
     std::error_code ec;
     std::filesystem::rename(tmp_path, final_path, ec);
     if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
         return core::Result<void>::err(core::ErrorCode::HardwareError, "Atomic rename failed: " + ec.message());
     }
 
@@ -277,7 +316,11 @@ core::Result<core::Frame> ImageWriter::read_pgm_16bit(const std::string& file_pa
     core::Frame frame = core::Frame::create_allocated(w, h, 1, 16);
     size_t count = static_cast<size_t>(w) * h;
     std::vector<char> buf(count * 2);
-    ifs.read(buf.data(), count * 2);
+    const std::streamsize expected_bytes = static_cast<std::streamsize>(count * 2);
+    ifs.read(buf.data(), expected_bytes);
+    if (ifs.gcount() != expected_bytes) {
+        return core::Result<core::Frame>::err(core::ErrorCode::SerializationError, "Truncated PGM pixel payload");
+    }
 
     uint16_t* dst = frame.pixels.get();
     for (size_t i = 0; i < count; ++i) {
@@ -290,13 +333,19 @@ core::Result<core::Frame> ImageWriter::read_pgm_16bit(const std::string& file_pa
 }
 
 core::Result<void> ImageWriter::write_ppm_8bit(const std::string& file_path, int width, int height, int channels, const uint8_t* data) {
-    if (width <= 0 || height <= 0 || !data) {
+    if (width <= 0 || height <= 0 || !data || (channels != 1 && channels != 3)) {
         return core::Result<void>::err(core::ErrorCode::InvalidState, "Invalid arguments for PPM write");
     }
 
     std::filesystem::path final_path(file_path);
-    if (final_path.has_parent_path()) {
-        std::filesystem::create_directories(final_path.parent_path());
+    {
+        std::error_code dir_ec;
+        if (final_path.has_parent_path()) {
+            std::filesystem::create_directories(final_path.parent_path(), dir_ec);
+            if (dir_ec) {
+                return core::Result<void>::err(core::ErrorCode::PermissionDenied, "Failed to create output directory: " + dir_ec.message());
+            }
+        }
     }
 
     std::string tmp_path = file_path + ".tmp";
@@ -305,19 +354,28 @@ core::Result<void> ImageWriter::write_ppm_8bit(const std::string& file_path, int
         return core::Result<void>::err(core::ErrorCode::PermissionDenied, "Failed to open temporary PPM file");
     }
 
+    const std::streamsize byte_count = static_cast<std::streamsize>(width) * static_cast<std::streamsize>(height) * static_cast<std::streamsize>(channels);
     if (channels == 1) {
         ofs << "P5\n" << width << " " << height << "\n255\n";
-        ofs.write(reinterpret_cast<const char*>(data), width * height);
+        ofs.write(reinterpret_cast<const char*>(data), byte_count);
     } else {
         ofs << "P6\n" << width << " " << height << "\n255\n";
-        ofs.write(reinterpret_cast<const char*>(data), width * height * 3);
+        ofs.write(reinterpret_cast<const char*>(data), byte_count);
     }
     ofs.flush();
+    if (!ofs.good()) {
+        ofs.close();
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        return core::Result<void>::err(core::ErrorCode::HardwareError, "I/O error while writing PPM data");
+    }
     ofs.close();
 
     std::error_code ec;
     std::filesystem::rename(tmp_path, final_path, ec);
     if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
         return core::Result<void>::err(core::ErrorCode::HardwareError, "Atomic rename failed: " + ec.message());
     }
 
@@ -373,8 +431,14 @@ core::Result<void> ImageWriter::write_png_8bit(const std::string& file_path, int
     }
 
     std::filesystem::path final_path(file_path);
-    if (final_path.has_parent_path()) {
-        std::filesystem::create_directories(final_path.parent_path());
+    {
+        std::error_code dir_ec;
+        if (final_path.has_parent_path()) {
+            std::filesystem::create_directories(final_path.parent_path(), dir_ec);
+            if (dir_ec) {
+                return core::Result<void>::err(core::ErrorCode::PermissionDenied, "Failed to create output directory: " + dir_ec.message());
+            }
+        }
     }
 
     std::string tmp_path = file_path + ".tmp";
@@ -469,11 +533,19 @@ core::Result<void> ImageWriter::write_png_8bit(const std::string& file_path, int
     write_png_chunk(ofs, "IEND", nullptr, 0);
 
     ofs.flush();
+    if (!ofs.good()) {
+        ofs.close();
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        return core::Result<void>::err(core::ErrorCode::HardwareError, "I/O error while writing PNG data");
+    }
     ofs.close();
 
     std::error_code ec;
     std::filesystem::rename(tmp_path, final_path, ec);
     if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
         return core::Result<void>::err(core::ErrorCode::HardwareError, "Atomic rename failed: " + ec.message());
     }
 
@@ -488,11 +560,6 @@ core::Result<void> ImageWriter::write_png(const std::string& file_path, const co
     const int h = frame.height;
     const int ch = std::max(1, frame.channels);
     const size_t count = frame.pixel_count();
-
-    if (frame.bit_depth == 8) {
-        const uint8_t* src8 = reinterpret_cast<const uint8_t*>(frame.pixels.get());
-        return write_png_8bit(file_path, w, h, ch, src8);
-    }
 
     std::vector<uint8_t> buf8(count);
     const uint16_t* src16 = frame.pixels.get();
@@ -627,31 +694,41 @@ struct JpegBitWriter {
 };
 
 static void fdct_8x8(float block[64]) {
-    static const float kInvSqrt2 = 0.7071067811865475f;
-    static const float kPi = 3.14159265358979323846f;
+    // Precomputed scaled cosine LUT (eliminates 1,024 std::cos calls per 8x8 block)
+    struct CosLut {
+        float c[8][8];
+        CosLut() {
+            constexpr float kInvSqrt2 = 0.7071067811865475f;
+            constexpr float kPi = 3.14159265358979323846f;
+            for (int u = 0; u < 8; ++u) {
+                float cu = (u == 0) ? kInvSqrt2 : 1.0f;
+                for (int x = 0; x < 8; ++x) {
+                    c[u][x] = 0.5f * cu * std::cos(((2 * x + 1) * u * kPi) / 16.0f);
+                }
+            }
+        }
+    };
+    static const CosLut kLut;
     float tmp[64];
 
     // 1D DCT on rows
     for (int y = 0; y < 8; ++y) {
+        const float* row = block + y * 8;
         for (int u = 0; u < 8; ++u) {
-            float sum = 0.0f;
-            for (int x = 0; x < 8; ++x) {
-                sum += block[y * 8 + x] * std::cos(((2 * x + 1) * u * kPi) / 16.0f);
-            }
-            float cu = (u == 0) ? kInvSqrt2 : 1.0f;
-            tmp[y * 8 + u] = 0.5f * cu * sum;
+            const float* cu = kLut.c[u];
+            tmp[y * 8 + u] = row[0] * cu[0] + row[1] * cu[1] + row[2] * cu[2] + row[3] * cu[3]
+                           + row[4] * cu[4] + row[5] * cu[5] + row[6] * cu[6] + row[7] * cu[7];
         }
     }
 
     // 1D DCT on columns
     for (int x = 0; x < 8; ++x) {
         for (int v = 0; v < 8; ++v) {
-            float sum = 0.0f;
-            for (int y = 0; y < 8; ++y) {
-                sum += tmp[y * 8 + x] * std::cos(((2 * y + 1) * v * kPi) / 16.0f);
-            }
-            float cv = (v == 0) ? kInvSqrt2 : 1.0f;
-            block[v * 8 + x] = 0.5f * cv * sum;
+            const float* cv = kLut.c[v];
+            block[v * 8 + x] = tmp[0 * 8 + x] * cv[0] + tmp[1 * 8 + x] * cv[1]
+                             + tmp[2 * 8 + x] * cv[2] + tmp[3 * 8 + x] * cv[3]
+                             + tmp[4 * 8 + x] * cv[4] + tmp[5 * 8 + x] * cv[5]
+                             + tmp[6 * 8 + x] * cv[6] + tmp[7 * 8 + x] * cv[7];
         }
     }
 }
@@ -737,8 +814,14 @@ core::Result<void> ImageWriter::write_jpg_8bit(
     }
 
     std::filesystem::path final_path(file_path);
-    if (final_path.has_parent_path()) {
-        std::filesystem::create_directories(final_path.parent_path());
+    {
+        std::error_code dir_ec;
+        if (final_path.has_parent_path()) {
+            std::filesystem::create_directories(final_path.parent_path(), dir_ec);
+            if (dir_ec) {
+                return core::Result<void>::err(core::ErrorCode::PermissionDenied, "Failed to create output directory: " + dir_ec.message());
+            }
+        }
     }
 
     quality = std::clamp(quality, 1, 100);
@@ -874,11 +957,19 @@ core::Result<void> ImageWriter::write_jpg_8bit(
     }
     ofs.write(reinterpret_cast<const char*>(jpg.data()), static_cast<std::streamsize>(jpg.size()));
     ofs.flush();
+    if (!ofs.good()) {
+        ofs.close();
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        return core::Result<void>::err(core::ErrorCode::HardwareError, "I/O error while writing JPEG data");
+    }
     ofs.close();
 
     std::error_code ec;
     std::filesystem::rename(tmp_path, final_path, ec);
     if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
         return core::Result<void>::err(core::ErrorCode::HardwareError, "Atomic rename failed: " + ec.message());
     }
 
@@ -893,11 +984,6 @@ core::Result<void> ImageWriter::write_jpg(const std::string& file_path, const co
     const int h = frame.height;
     const int ch = std::max(1, frame.channels);
     const size_t count = frame.pixel_count();
-
-    if (frame.bit_depth == 8) {
-        const uint8_t* src8 = reinterpret_cast<const uint8_t*>(frame.pixels.get());
-        return write_jpg_8bit(file_path, w, h, ch, src8, quality);
-    }
 
     std::vector<uint8_t> buf8(count);
     const uint16_t* src16 = frame.pixels.get();

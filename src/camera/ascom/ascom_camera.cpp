@@ -717,7 +717,14 @@ core::Result<CameraSettings> AscomCamera::apply(const CameraSettings& settings) 
             active_settings_.bit_depth = (*settings.bit_depth == 8) ? 8 : 16;
         }
 
-        // Coalesce pending commands so rapid slider drags never queue up or block the UI thread
+        if (settings.binning.has_value()) {
+            active_settings_.binning = std::clamp(*settings.binning, 1, 4);
+        }
+        if (settings.cooler.has_value()) {
+            active_settings_.cooler = settings.cooler;
+        }
+
+        // Coalesce pending commands without dropping previously queued fields
         while (!cmd_queue_.empty()) {
             auto stale = std::move(cmd_queue_.front());
             cmd_queue_.pop();
@@ -725,11 +732,8 @@ core::Result<CameraSettings> AscomCamera::apply(const CameraSettings& settings) 
                 stale.promise->set_value(core::Result<CameraSettings>::ok(active_settings_));
             }
         }
-        cmd_queue_.push(Command{settings, nullptr});
-        CameraSettings ret = active_settings_;
-        if (settings.binning.has_value()) ret.binning = std::clamp(*settings.binning, 1, 4);
-        if (settings.cooler.has_value()) ret.cooler = settings.cooler;
-        return core::Result<CameraSettings>::ok(ret);
+        cmd_queue_.push(Command{active_settings_, nullptr});
+        return core::Result<CameraSettings>::ok(active_settings_);
     }
 }
 
@@ -764,19 +768,23 @@ core::Result<CameraSettings> AscomCamera::execute_apply_com(void* disp_ptr, cons
     if (req.binning.has_value()) {
         short bin = static_cast<short>(std::clamp(*req.binning, 1, 4));
         if (!active_settings_.binning.has_value() || *active_settings_.binning != bin) {
-            com_put_short(disp, L"BinX", bin);
-            com_put_short(disp, L"BinY", bin);
-            long num_x = std::max<long>(1, caps_.max_width / bin);
-            long num_y = std::max<long>(1, caps_.max_height / bin);
-            com_put_long(disp, L"StartX", 0);
-            com_put_long(disp, L"StartY", 0);
-            com_put_long(disp, L"NumX", num_x);
-            com_put_long(disp, L"NumY", num_y);
-            active_settings_.binning = bin;
-            {
-                std::lock_guard<std::mutex> slk(state_mutex_);
-                capture_width_ = static_cast<int>(num_x);
-                capture_height_ = static_cast<int>(num_y);
+            HRESULT hr_bx = com_put_short(disp, L"BinX", bin);
+            HRESULT hr_by = com_put_short(disp, L"BinY", bin);
+            if (SUCCEEDED(hr_bx) && SUCCEEDED(hr_by)) {
+                long num_x = std::max<long>(1, caps_.max_width / bin);
+                long num_y = std::max<long>(1, caps_.max_height / bin);
+                com_put_long(disp, L"StartX", 0);
+                com_put_long(disp, L"StartY", 0);
+                com_put_long(disp, L"NumX", num_x);
+                com_put_long(disp, L"NumY", num_y);
+                active_settings_.binning = bin;
+                {
+                    std::lock_guard<std::mutex> slk(state_mutex_);
+                    capture_width_ = static_cast<int>(num_x);
+                    capture_height_ = static_cast<int>(num_y);
+                }
+            } else {
+                SABIT_LOG_WARN("[ASCOM] Binning ", bin, "x", bin, " rejected by ", prog_id_, " (keeping previous binning)");
             }
         }
     }
@@ -1170,13 +1178,18 @@ void AscomCamera::camera_worker_loop(std::shared_ptr<std::promise<core::Result<C
                 UINT dims = SafeArrayGetDim(psa);
                 if (dims >= 2) {
                     long lb1 = 0, ub1 = -1, lb2 = 0, ub2 = -1, lb3 = 0, ub3 = -1;
-                    SafeArrayGetLBound(psa, 1, &lb1);
-                    SafeArrayGetUBound(psa, 1, &ub1);
-                    SafeArrayGetLBound(psa, 2, &lb2);
-                    SafeArrayGetUBound(psa, 2, &ub2);
+                    HRESULT hr_b1 = SafeArrayGetLBound(psa, 1, &lb1);
+                    HRESULT hr_b2 = SafeArrayGetUBound(psa, 1, &ub1);
+                    HRESULT hr_b3 = SafeArrayGetLBound(psa, 2, &lb2);
+                    HRESULT hr_b4 = SafeArrayGetUBound(psa, 2, &ub2);
+                    HRESULT hr_b5 = S_OK, hr_b6 = S_OK;
                     if (dims >= 3) {
-                        SafeArrayGetLBound(psa, 3, &lb3);
-                        SafeArrayGetUBound(psa, 3, &ub3);
+                        hr_b5 = SafeArrayGetLBound(psa, 3, &lb3);
+                        hr_b6 = SafeArrayGetUBound(psa, 3, &ub3);
+                    }
+                    if (FAILED(hr_b1) || FAILED(hr_b2) || FAILED(hr_b3) || FAILED(hr_b4) || FAILED(hr_b5) || FAILED(hr_b6)) {
+                        VariantClear(&var_img);
+                        continue;
                     }
 
                     int d1 = static_cast<int>(ub1 - lb1 + 1);
@@ -1202,20 +1215,27 @@ void AscomCamera::camera_worker_loop(std::shared_ptr<std::promise<core::Result<C
                         }
                     }
 
-                    if (w > 0 && h > 0) {
+                    if (w > 0 && h > 0 && w <= 32768 && h <= 32768) {
                         void* raw_ptr = nullptr;
                         if (SUCCEEDED(SafeArrayAccessData(psa, &raw_ptr)) && raw_ptr) {
                             int bd = active_settings_.bit_depth.value_or(16);
                             core::Frame frame = core::Frame::create_allocated(w, h, ch, bd);
+                            if (!frame.is_valid()) {
+                                SafeArrayUnaccessData(psa);
+                                VariantClear(&var_img);
+                                continue;
+                            }
                             frame.seq = ++seq;
                             // Binned Bayer data is no longer a valid colour mosaic; show it as luminance
                             const bool binned = active_settings_.binning.value_or(1) > 1;
                             frame.bayer = (ch == 3 || binned) ? core::BayerPattern::None : caps_.bayer;
 
                             VARTYPE elem_vt = VT_EMPTY;
-                            SafeArrayGetVartype(psa, &elem_vt);
-                            if (elem_vt == VT_EMPTY) {
-                                elem_vt = static_cast<VARTYPE>(var_img.vt & ~VT_ARRAY & ~VT_BYREF);
+                            if (FAILED(SafeArrayGetVartype(psa, &elem_vt)) || elem_vt == VT_EMPTY) {
+                                const VARTYPE src_vt = (var_img.vt == (VT_BYREF | VT_VARIANT) && var_img.pvarVal)
+                                    ? var_img.pvarVal->vt
+                                    : var_img.vt;
+                                elem_vt = static_cast<VARTYPE>(src_vt & ~VT_ARRAY & ~VT_BYREF);
                             }
                             uint16_t* dst = frame.pixels.get();
 
@@ -1227,17 +1247,17 @@ void AscomCamera::camera_worker_loop(std::shared_ptr<std::promise<core::Result<C
 
                             auto read_sample = [&](size_t idx) -> uint16_t {
                                 int32_t v = 0;
-                                if (elem_vt == VT_I4 || elem_vt == VT_INT || elem_vt == VT_UI4 || (elem_vt == VT_EMPTY && psa->cbElements == 4)) {
+                                if ((elem_vt == VT_I4 || elem_vt == VT_INT || elem_vt == VT_UI4 || (elem_vt == VT_EMPTY && psa->cbElements == 4)) && psa->cbElements >= sizeof(int32_t)) {
                                     v = static_cast<const int32_t*>(raw_ptr)[idx];
-                                } else if (elem_vt == VT_UI2 || (elem_vt == VT_EMPTY && psa->cbElements == 2)) {
+                                } else if ((elem_vt == VT_UI2 || (elem_vt == VT_EMPTY && psa->cbElements == 2)) && psa->cbElements >= sizeof(uint16_t)) {
                                     v = static_cast<int32_t>(static_cast<const uint16_t*>(raw_ptr)[idx]);
-                                } else if (elem_vt == VT_I2) {
+                                } else if (elem_vt == VT_I2 && psa->cbElements >= sizeof(int16_t)) {
                                     v = static_cast<int32_t>(static_cast<const int16_t*>(raw_ptr)[idx]);
-                                } else if (elem_vt == VT_UI1 || elem_vt == VT_I1 || (elem_vt == VT_EMPTY && psa->cbElements == 1)) {
+                                } else if ((elem_vt == VT_UI1 || elem_vt == VT_I1 || (elem_vt == VT_EMPTY && psa->cbElements == 1)) && psa->cbElements >= 1) {
                                     v = static_cast<int32_t>(static_cast<const uint8_t*>(raw_ptr)[idx]);
-                                } else if (elem_vt == VT_R8) {
+                                } else if (elem_vt == VT_R8 && psa->cbElements >= sizeof(double)) {
                                     v = static_cast<int32_t>(std::lround(static_cast<const double*>(raw_ptr)[idx]));
-                                } else if (elem_vt == VT_VARIANT) {
+                                } else if (elem_vt == VT_VARIANT && psa->cbElements >= sizeof(VARIANT)) {
                                     const VARIANT& var = static_cast<const VARIANT*>(raw_ptr)[idx];
                                     if (var.vt == VT_I4 || var.vt == VT_INT) v = var.lVal;
                                     else if (var.vt == VT_I2) v = var.iVal;
@@ -1260,7 +1280,8 @@ void AscomCamera::camera_worker_loop(std::shared_ptr<std::promise<core::Result<C
                             }
 
                             if (ch == 1) {
-                                if (sample_max_adu > 255 && (elem_vt == VT_UI2 || elem_vt == VT_I2 || (elem_vt == VT_EMPTY && psa->cbElements == 2))) {
+                                // Unsigned VT_UI2 only for raw memcpy (VT_I2 signed values must clamp negatives via read_sample!)
+                                if (trim_mult == 1.0f && sample_max_adu > 255 && (elem_vt == VT_UI2 || (elem_vt == VT_EMPTY && psa->cbElements == 2))) {
                                     std::memcpy(dst, raw_ptr, total_samples * sizeof(uint16_t));
                                 } else {
                                     for (size_t i = 0; i < total_samples; ++i) {

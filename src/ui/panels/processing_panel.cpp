@@ -296,7 +296,7 @@ ProcessingPanel::ProcessingPanel(QWidget* parent) : QWidget(parent) {
     });
 
     connect(browse_dark_btn_, &QPushButton::clicked, this, [this]() {
-        QString file = QFileDialog::getOpenFileName(this, "Select Master Dark Frame (FITS)", "Captures", "FITS Files (*.fits *.fit);;All Files (*.*)");
+        QString file = QFileDialog::getOpenFileName(this, "Select Master Dark Frame (FITS)", "Captures", "FITS Files (*.fits *.fit *.tif *.tiff);;All Files (*.*)");
         if (!file.isEmpty()) {
             QFileInfo fi(file);
             int existing = dark_combo_->findData(file);
@@ -304,12 +304,16 @@ ProcessingPanel::ProcessingPanel(QWidget* parent) : QWidget(parent) {
                 dark_combo_->addItem(fi.fileName(), file);
                 existing = dark_combo_->count() - 1;
             }
-            dark_combo_->setCurrentIndex(existing);
-            emit dark_file_selected(file);
+            if (dark_combo_->currentIndex() != existing) {
+                dark_combo_->setCurrentIndex(existing); // Triggers dark_combo_ currentIndexChanged once
+            } else {
+                emit dark_file_selected(file);
+            }
         }
     });
 
     connect(dark_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (is_updating_ui()) return;
         if (idx <= 0) {
             emit dark_subtraction_enabled(false);
         } else {
@@ -320,7 +324,7 @@ ProcessingPanel::ProcessingPanel(QWidget* parent) : QWidget(parent) {
     });
 
     connect(browse_flat_btn_, &QPushButton::clicked, this, [this]() {
-        QString file = QFileDialog::getOpenFileName(this, "Select Master Flat Frame (FITS)", "Captures", "FITS Files (*.fits *.fit);;All Files (*.*)");
+        QString file = QFileDialog::getOpenFileName(this, "Select Master Flat Frame (FITS)", "Captures", "FITS Files (*.fits *.fit *.tif *.tiff);;All Files (*.*)");
         if (!file.isEmpty()) {
             QFileInfo fi(file);
             int existing = flat_combo_->findData(file);
@@ -328,12 +332,16 @@ ProcessingPanel::ProcessingPanel(QWidget* parent) : QWidget(parent) {
                 flat_combo_->addItem(fi.fileName(), file);
                 existing = flat_combo_->count() - 1;
             }
-            flat_combo_->setCurrentIndex(existing);
-            emit flat_file_selected(file);
+            if (flat_combo_->currentIndex() != existing) {
+                flat_combo_->setCurrentIndex(existing); // Triggers flat_combo_ currentIndexChanged once
+            } else {
+                emit flat_file_selected(file);
+            }
         }
     });
 
     connect(flat_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (is_updating_ui()) return;
         if (idx <= 0) {
             emit flat_correction_enabled(false);
         } else {
@@ -344,18 +352,20 @@ ProcessingPanel::ProcessingPanel(QWidget* parent) : QWidget(parent) {
     });
 
     connect(banding_slider_, &QSlider::valueChanged, this, [this](int v) {
-        if (updating_ui_) return;
-        updating_ui_ = true;
-        banding_spin_->setValue(v);
-        updating_ui_ = false;
+        if (is_updating_ui()) return;
+        {
+            UiGuard guard(updating_ui_depth_);
+            banding_spin_->setValue(v);
+        }
         emit banding_suppression_changed(v);
     });
 
     connect(banding_spin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
-        if (updating_ui_) return;
-        updating_ui_ = true;
-        banding_slider_->setValue(v);
-        updating_ui_ = false;
+        if (is_updating_ui()) return;
+        {
+            UiGuard guard(updating_ui_depth_);
+            banding_slider_->setValue(v);
+        }
         emit banding_suppression_changed(v);
     });
 
@@ -390,39 +400,37 @@ ProcessingPanel::ProcessingPanel(QWidget* parent) : QWidget(parent) {
     connect(auto_stretch_chk_, &QCheckBox::toggled, this, [this](bool checked) {
         black_slider_->setEnabled(!checked);
         white_slider_->setEnabled(!checked);
-        if (!updating_ui_) {
+        if (!is_updating_ui()) {
             emit auto_stretch_toggled(checked);
         }
     });
 
     connect(auto_stretch_mode_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
-        if (updating_ui_) return;
+        if (is_updating_ui()) return;
         auto m = static_cast<imaging::AutoStretchMode>(auto_stretch_mode_combo_->itemData(idx).toInt());
         emit auto_stretch_mode_changed(m);
     });
 
     connect(unlinked_rgb_chk_, &QCheckBox::toggled, this, [this](bool checked) {
-        if (!updating_ui_) {
+        if (!is_updating_ui()) {
             emit unlinked_rgb_toggled(checked);
         }
     });
 
     auto on_manual_slider = [this]() {
-        if (updating_ui_) return;
+        if (is_updating_ui()) return;
         int b_val = black_slider_->value();
         int w_val = white_slider_->value();
         constexpr int kMinGap = 5; // 0.5% fine gap for low-contrast Hilal
         if (b_val > 1000 - kMinGap) {
             b_val = 1000 - kMinGap;
-            updating_ui_ = true;
+            UiGuard guard(updating_ui_depth_);
             black_slider_->setValue(b_val);
-            updating_ui_ = false;
         }
         if (w_val < b_val + kMinGap) {
             w_val = std::min(1000, b_val + kMinGap);
-            updating_ui_ = true;
+            UiGuard guard(updating_ui_depth_);
             white_slider_->setValue(w_val);
-            updating_ui_ = false;
         }
         double bp = b_val / 1000.0;
         double wp = w_val / 1000.0;
@@ -436,16 +444,16 @@ ProcessingPanel::ProcessingPanel(QWidget* parent) : QWidget(parent) {
 
     connect(clahe_chk_, &QCheckBox::toggled, this, [this](bool checked) {
         if (clahe_clip_spin_) clahe_clip_spin_->setEnabled(checked);
-        if (!updating_ui_) emit clahe_toggled(checked);
+        if (!is_updating_ui()) emit clahe_toggled(checked);
     });
     connect(clahe_clip_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
-        if (!updating_ui_) emit clahe_clip_limit_changed(static_cast<float>(v));
+        if (!is_updating_ui()) emit clahe_clip_limit_changed(static_cast<float>(v));
     });
     connect(sharpen_chk_, &QCheckBox::toggled, this, [this](bool checked) {
-        if (!updating_ui_) emit sharpen_toggled(checked);
+        if (!is_updating_ui()) emit sharpen_toggled(checked);
     });
     connect(invert_chk_, &QCheckBox::toggled, this, [this](bool checked) {
-        if (!updating_ui_) emit invert_toggled(checked);
+        if (!is_updating_ui()) emit invert_toggled(checked);
     });
 
     connect(stacking_chk_, &QCheckBox::toggled, this, &ProcessingPanel::stacking_toggled);
@@ -463,7 +471,7 @@ ProcessingPanel::ProcessingPanel(QWidget* parent) : QWidget(parent) {
 }
 
 void ProcessingPanel::sync_stretch_ui(double black_pt, double white_pt, bool auto_stretch, std::optional<bool> invert) {
-    updating_ui_ = true;
+    UiGuard guard(updating_ui_depth_);
     if (auto_stretch_chk_) auto_stretch_chk_->setChecked(auto_stretch);
     if (black_slider_) {
         black_slider_->setEnabled(!auto_stretch);
@@ -478,13 +486,11 @@ void ProcessingPanel::sync_stretch_ui(double black_pt, double white_pt, bool aut
     if (invert.has_value() && invert_chk_) {
         invert_chk_->setChecked(*invert);
     }
-    updating_ui_ = false;
 }
 
 void ProcessingPanel::set_invert_ui(bool invert) {
-    updating_ui_ = true;
+    UiGuard guard(updating_ui_depth_);
     if (invert_chk_) invert_chk_->setChecked(invert);
-    updating_ui_ = false;
 }
 
 void ProcessingPanel::apply_hilal_siang_preset() {
@@ -552,51 +558,51 @@ void ProcessingPanel::set_align_enabled(bool enabled) {
 }
 
 void ProcessingPanel::reset_to_defaults() {
-    updating_ui_ = true;
+    {
+        UiGuard guard(updating_ui_depth_);
 
-    // Reset Image Controls & Preprocessing
-    if (timestamp_combo_) timestamp_combo_->setCurrentIndex(0);
-    if (dark_combo_) dark_combo_->setCurrentIndex(0);
-    if (flat_combo_) flat_combo_->setCurrentIndex(0);
-    if (banding_slider_) banding_slider_->setValue(0);
-    if (banding_spin_) banding_spin_->setValue(0);
-    if (planet_stab_combo_) planet_stab_combo_->setCurrentIndex(0);
-    if (bg_sub_combo_) bg_sub_combo_->setCurrentIndex(0);
-    if (sat_trails_combo_) sat_trails_combo_->setCurrentIndex(0);
-    if (flip_combo_) flip_combo_->setCurrentIndex(0);
-    if (mask_overexp_combo_) mask_overexp_combo_->setCurrentIndex(0);
-    if (ca_red_combo_) ca_red_combo_->setCurrentIndex(0);
+        // Reset Image Controls & Preprocessing
+        if (timestamp_combo_) timestamp_combo_->setCurrentIndex(0);
+        if (dark_combo_) dark_combo_->setCurrentIndex(0);
+        if (flat_combo_) flat_combo_->setCurrentIndex(0);
+        if (banding_slider_) banding_slider_->setValue(0);
+        if (banding_spin_) banding_spin_->setValue(0);
+        if (planet_stab_combo_) planet_stab_combo_->setCurrentIndex(0);
+        if (bg_sub_combo_) bg_sub_combo_->setCurrentIndex(0);
+        if (sat_trails_combo_) sat_trails_combo_->setCurrentIndex(0);
+        if (flip_combo_) flip_combo_->setCurrentIndex(0);
+        if (mask_overexp_combo_) mask_overexp_combo_->setCurrentIndex(0);
+        if (ca_red_combo_) ca_red_combo_->setCurrentIndex(0);
 
-    // Reset Stretch
-    if (auto_stretch_chk_) auto_stretch_chk_->setChecked(false);
-    if (auto_stretch_mode_combo_) auto_stretch_mode_combo_->setCurrentIndex(0);
-    if (unlinked_rgb_chk_) unlinked_rgb_chk_->setChecked(true);
-    if (black_slider_) {
-        black_slider_->setEnabled(true);
-        black_slider_->setValue(0);
+        // Reset Stretch
+        if (auto_stretch_chk_) auto_stretch_chk_->setChecked(false);
+        if (auto_stretch_mode_combo_) auto_stretch_mode_combo_->setCurrentIndex(0);
+        if (unlinked_rgb_chk_) unlinked_rgb_chk_->setChecked(true);
+        if (black_slider_) {
+            black_slider_->setEnabled(true);
+            black_slider_->setValue(0);
+        }
+        if (white_slider_) {
+            white_slider_->setEnabled(true);
+            white_slider_->setValue(1000);
+        }
+        if (b_lbl_) b_lbl_->setText(QString("%1 0.0%").arg(tr_str("black_point")));
+        if (w_lbl_) w_lbl_->setText(QString("%1 100.0%").arg(tr_str("white_point")));
+
+        // Reset Enhancements
+        if (clahe_chk_) clahe_chk_->setChecked(false);
+        if (clahe_clip_spin_) {
+            clahe_clip_spin_->setValue(2.0);
+            clahe_clip_spin_->setEnabled(false);
+        }
+        if (sharpen_chk_) sharpen_chk_->setChecked(false);
+        if (invert_chk_) invert_chk_->setChecked(false);
+
+        // Reset Stacking
+        if (stacking_chk_) stacking_chk_->setChecked(false);
+        if (align_chk_) align_chk_->setChecked(true);
+        if (stack_method_combo_) stack_method_combo_->setCurrentIndex(0);
     }
-    if (white_slider_) {
-        white_slider_->setEnabled(true);
-        white_slider_->setValue(1000);
-    }
-    if (b_lbl_) b_lbl_->setText(QString("%1 0.0%").arg(tr_str("black_point")));
-    if (w_lbl_) w_lbl_->setText(QString("%1 100.0%").arg(tr_str("white_point")));
-
-    // Reset Enhancements
-    if (clahe_chk_) clahe_chk_->setChecked(false);
-    if (clahe_clip_spin_) {
-        clahe_clip_spin_->setValue(2.0);
-        clahe_clip_spin_->setEnabled(false);
-    }
-    if (sharpen_chk_) sharpen_chk_->setChecked(false);
-    if (invert_chk_) invert_chk_->setChecked(false);
-
-    // Reset Stacking
-    if (stacking_chk_) stacking_chk_->setChecked(false);
-    if (align_chk_) align_chk_->setChecked(true);
-    if (stack_method_combo_) stack_method_combo_->setCurrentIndex(0);
-
-    updating_ui_ = false;
 
     // Emit reset signals
     emit timestamp_frames_changed(false);

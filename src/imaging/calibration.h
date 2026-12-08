@@ -3,6 +3,7 @@
 
 #include <vector>
 #include <memory>
+#include <mutex>
 #include <cstdint>
 #include "src/core/frame.h"
 #include "src/core/result.h"
@@ -17,7 +18,9 @@ struct MasterDark {
     std::vector<float> data; // average dark ADU per pixel
 
     [[nodiscard]] bool is_valid() const noexcept {
-        return width > 0 && height > 0 && !data.empty();
+        if (width <= 0 || height <= 0 || channels <= 0) return false;
+        const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height) * static_cast<size_t>(channels);
+        return expected > 0 && data.size() >= expected;
     }
 };
 
@@ -30,7 +33,9 @@ struct MasterFlat {
     std::vector<float> norm_factors; // normalized: pixel / mean_flat
 
     [[nodiscard]] bool is_valid() const noexcept {
-        return width > 0 && height > 0 && !norm_factors.empty();
+        if (width <= 0 || height <= 0 || channels <= 0) return false;
+        const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height) * static_cast<size_t>(channels);
+        return expected > 0 && norm_factors.size() >= expected;
     }
 };
 
@@ -48,14 +53,41 @@ public:
     void clear_dark();
     void clear_flat();
 
-    void enable_dark(bool enable) noexcept { dark_enabled_ = enable; }
-    void enable_flat(bool enable) noexcept { flat_enabled_ = enable; }
+    void enable_dark(bool enable) noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        dark_enabled_ = enable;
+    }
+    void enable_flat(bool enable) noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        flat_enabled_ = enable;
+    }
 
-    [[nodiscard]] bool is_dark_enabled() const noexcept { return dark_enabled_ && master_dark_.is_valid(); }
-    [[nodiscard]] bool is_flat_enabled() const noexcept { return flat_enabled_ && master_flat_.is_valid(); }
+    [[nodiscard]] bool is_dark_enabled() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return dark_enabled_ && master_dark_ && master_dark_->is_valid();
+    }
+    [[nodiscard]] bool is_flat_enabled() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return flat_enabled_ && master_flat_ && master_flat_->is_valid();
+    }
 
-    [[nodiscard]] const MasterDark& master_dark() const noexcept { return master_dark_; }
-    [[nodiscard]] const MasterFlat& master_flat() const noexcept { return master_flat_; }
+    [[nodiscard]] bool has_master_dark() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return master_dark_ && master_dark_->is_valid();
+    }
+    [[nodiscard]] bool has_master_flat() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return master_flat_ && master_flat_->is_valid();
+    }
+
+    [[nodiscard]] MasterDark master_dark() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return master_dark_ ? *master_dark_ : MasterDark{};
+    }
+    [[nodiscard]] MasterFlat master_flat() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return master_flat_ ? *master_flat_ : MasterFlat{};
+    }
 
     /**
      * Calibrate frame in-place.
@@ -65,10 +97,11 @@ public:
     void apply(core::Frame& frame) const;
 
 private:
+    mutable std::mutex mutex_;
     bool dark_enabled_{false};
     bool flat_enabled_{false};
-    MasterDark master_dark_;
-    MasterFlat master_flat_;
+    std::shared_ptr<const MasterDark> master_dark_;
+    std::shared_ptr<const MasterFlat> master_flat_;
 };
 
 } // namespace sabit::imaging

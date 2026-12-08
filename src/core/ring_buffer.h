@@ -121,6 +121,7 @@ public:
 
     void clear() {
         std::lock_guard<std::mutex> lock(mutex_);
+        std::fill(buffer_.begin(), buffer_.end(), T{});
         head_ = 0;
         tail_ = 0;
         count_ = 0;

@@ -229,19 +229,35 @@ std::pair<int, int> LiveStacker::estimate_alignment(const core::Frame& ref, cons
 }
 
 void LiveStacker::enforce_memory_limit() {
-    size_t max_bytes = config_.stack_ram_mb * 1024ULL * 1024ULL;
+    const size_t max_bytes = std::max<size_t>(1, config_.stack_ram_mb) * 1024ULL * 1024ULL;
+    const size_t max_f = static_cast<size_t>(std::max(1, config_.max_frames));
     size_t current_bytes = 0;
     for (const auto& f : window_) {
         current_bytes += f.byte_size();
     }
 
-    while (!window_.empty() && (current_bytes > max_bytes || window_.size() > static_cast<size_t>(config_.max_frames))) {
+    // Always keep at least 1 frame in window so output is never all-black
+    while (window_.size() > 1 && (current_bytes > max_bytes || window_.size() > max_f)) {
+        const bool exceeded_ram = (current_bytes > max_bytes);
         current_bytes -= window_.front().byte_size();
         window_.pop_front();
         if (!offsets_.empty()) {
             offsets_.erase(offsets_.begin());
+            // Rebase all remaining offsets to the new window_.front() origin so crescent never ghosts
+            if (!offsets_.empty()) {
+                const int base_x = offsets_.front().first;
+                const int base_y = offsets_.front().second;
+                if (base_x != 0 || base_y != 0) {
+                    for (auto& o : offsets_) {
+                        o.first -= base_x;
+                        o.second -= base_y;
+                    }
+                }
+            }
         }
-        ram_limit_hit_ = true;
+        if (exceeded_ram) {
+            ram_limit_hit_ = true;
+        }
     }
 }
 
@@ -267,6 +283,7 @@ core::Frame LiveStacker::process_frame(const core::Frame& incoming) {
     copy_frame.gain = incoming.gain;
     copy_frame.sensor_temp_c = incoming.sensor_temp_c;
     copy_frame.binning = incoming.binning;
+    copy_frame.bayer = incoming.bayer;
     copy_frame.timestamp_utc = incoming.timestamp_utc;
     copy_frame.clock_sync = incoming.clock_sync;
 
@@ -310,6 +327,7 @@ core::Frame LiveStacker::process_frame(const core::Frame& incoming) {
     result.gain = incoming.gain;
     result.sensor_temp_c = incoming.sensor_temp_c;
     result.binning = incoming.binning;
+    result.bayer = incoming.bayer;
     result.bit_depth = incoming.bit_depth;
     result.timestamp_utc = incoming.timestamp_utc;
     result.clock_sync = incoming.clock_sync;
@@ -331,7 +349,7 @@ core::Frame LiveStacker::compute_mean(int w, int h, int ch) {
         return out;
     }
 
-    std::vector<float> accum(total_px, 0.0f);
+    std::vector<uint64_t> accum(total_px, 0ULL);
     for (size_t f = 0; f < n; ++f) {
         const uint16_t* src = window_[f].pixels.get();
         int ox = offsets_[f].first;
@@ -356,10 +374,10 @@ core::Frame LiveStacker::compute_mean(int w, int h, int ch) {
         }
     }
 
-    float inv_n = 1.0f / static_cast<float>(n);
+    const uint64_t half_n = n / 2;
     for (size_t i = 0; i < total_px; ++i) {
-        float val = accum[i] * inv_n;
-        dst[i] = static_cast<uint16_t>(std::clamp(val + 0.5f, 0.0f, 65535.0f));
+        uint64_t val = (accum[i] + half_n) / n;
+        dst[i] = static_cast<uint16_t>(std::min<uint64_t>(val, 65535ULL));
     }
 
     return out;
@@ -373,7 +391,7 @@ core::Frame LiveStacker::compute_sum(int w, int h, int ch) {
     size_t n = window_.size();
     if (n == 0) return out;
 
-    std::vector<double> accum(total_px, 0.0);
+    std::vector<uint32_t> accum(total_px, 0u);
     for (size_t f = 0; f < n; ++f) {
         const uint16_t* src = window_[f].pixels.get();
         int ox = offsets_[f].first;
@@ -399,7 +417,7 @@ core::Frame LiveStacker::compute_sum(int w, int h, int ch) {
     }
 
     for (size_t i = 0; i < total_px; ++i) {
-        dst[i] = static_cast<uint16_t>(std::min(accum[i], 65535.0));
+        dst[i] = static_cast<uint16_t>(std::min<uint32_t>(accum[i], 65535u));
     }
 
     return out;
@@ -527,6 +545,7 @@ core::Result<core::Frame> LiveStacker::stack_frames(
         return core::Result<core::Frame>::err(core::ErrorCode::InvalidState, "Tidak ada frame untuk di-stack");
     }
 
+    // Single-pass O(N) batch stacking (avoids O(N^2) re-stacking & extra deep copies)
     StackerConfig cfg;
     cfg.method = method;
     cfg.max_frames = static_cast<int>(frames.size());
@@ -535,16 +554,51 @@ core::Result<core::Frame> LiveStacker::stack_frames(
     cfg.align_enabled = align_enabled;
 
     LiveStacker stacker(cfg);
-    core::Frame stacked;
+    int w = 0, h = 0, ch = 0;
+    const core::Frame* last_valid = nullptr;
     for (const auto& f : frames) {
         if (!f.is_valid()) continue;
-        stacked = stacker.process_frame(f);
+        if (stacker.window_.empty()) {
+            w = f.width;
+            h = f.height;
+            ch = f.channels;
+            stacker.window_.push_back(f); // shares existing pixel buffer, zero extra RAM
+            stacker.offsets_.push_back({0, 0});
+            last_valid = &f;
+        } else if (f.width == w && f.height == h && f.channels == ch) {
+            std::pair<int, int> off = align_enabled ? stacker.estimate_alignment(stacker.window_.front(), f) : std::pair<int, int>{0, 0};
+            stacker.window_.push_back(f);
+            stacker.offsets_.push_back(off);
+            last_valid = &f;
+        }
+    }
+
+    if (stacker.window_.empty() || !last_valid) {
+        return core::Result<core::Frame>::err(core::ErrorCode::InvalidState, "Tidak ada frame valid untuk di-stack");
+    }
+
+    core::Frame stacked;
+    switch (method) {
+        case StackMethod::Sum:       stacked = stacker.compute_sum(w, h, ch); break;
+        case StackMethod::Median:    stacked = stacker.compute_median(w, h, ch); break;
+        case StackMethod::SigmaClip: stacked = stacker.compute_sigma_clip(w, h, ch, k_sigma); break;
+        case StackMethod::Mean:
+        default:                     stacked = stacker.compute_mean(w, h, ch); break;
     }
 
     if (!stacked.is_valid()) {
         return core::Result<core::Frame>::err(core::ErrorCode::InvalidState, "Gagal melakukan batch stacking frame");
     }
 
+    stacked.seq = last_valid->seq;
+    stacked.exposure_us = last_valid->exposure_us * static_cast<int64_t>(stacker.window_.size());
+    stacked.gain = last_valid->gain;
+    stacked.sensor_temp_c = last_valid->sensor_temp_c;
+    stacked.binning = last_valid->binning;
+    stacked.bayer = last_valid->bayer;
+    stacked.bit_depth = last_valid->bit_depth;
+    stacked.timestamp_utc = last_valid->timestamp_utc;
+    stacked.clock_sync = last_valid->clock_sync;
     return core::Result<core::Frame>::ok(std::move(stacked));
 }
 

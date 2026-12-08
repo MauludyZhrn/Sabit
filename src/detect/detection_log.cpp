@@ -3,6 +3,7 @@
 #include <iomanip>
 #include <filesystem>
 #include <sstream>
+#include <cmath>
 
 namespace sabit::detect {
 
@@ -42,7 +43,7 @@ void write_detection_row(std::ofstream& out, const std::string& time_str, const 
         << std::fixed << std::setprecision(2) << det.height << ","
         << frame.exposure_us << ","
         << std::fixed << std::setprecision(1) << frame.gain << ","
-        << std::fixed << std::setprecision(1) << frame.sensor_temp_c << ","
+        << format_opt_double(std::isfinite(frame.sensor_temp_c), frame.sensor_temp_c, 1) << ","
         << escape_csv_text(det.ai_model) << ","
         << std::fixed << std::setprecision(2) << cx << ","
         << std::fixed << std::setprecision(2) << cy << ","
@@ -92,13 +93,14 @@ DetectionLogger::~DetectionLogger() {
 
 bool DetectionLogger::open(const std::string& csv_path) {
     std::lock_guard<std::mutex> lock(mutex_);
-    close();
+    close_unlocked();
     csv_path_ = csv_path;
 
-    bool exists = std::filesystem::exists(csv_path_);
+    std::error_code ec;
+    bool exists = std::filesystem::exists(csv_path_, ec);
+    if (ec) return false;
     bool is_empty = false;
     if (exists) {
-        std::error_code ec;
         is_empty = (std::filesystem::file_size(csv_path_, ec) == 0);
     }
 
@@ -115,11 +117,16 @@ bool DetectionLogger::open(const std::string& csv_path) {
     return true;
 }
 
-void DetectionLogger::close() {
+void DetectionLogger::close_unlocked() {
     if (out_.is_open()) {
         out_.flush();
         out_.close();
     }
+}
+
+void DetectionLogger::close() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    close_unlocked();
 }
 
 void DetectionLogger::log(const core::Frame& frame, const Detection& detection) {

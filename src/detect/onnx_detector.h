@@ -99,8 +99,8 @@ public:
     void setNmsThreshold(float nms) { nms_threshold_.store(nms); }
 
     core::Result<std::vector<float>> preprocessImage(const core::Frame& frame, LetterboxMeta& out_meta) const;
-    core::Result<std::vector<float>> runInference(const std::vector<float>& input_tensor, double* out_inference_ms = nullptr);
-    [[nodiscard]] std::vector<RawCandidate> decodeOutput(const float* raw_output, size_t num_anchors, float conf_thresh) const;
+    core::Result<std::vector<float>> runInference(const std::vector<float>& input_tensor, double* out_inference_ms = nullptr, size_t* out_num_anchors = nullptr);
+    [[nodiscard]] std::vector<RawCandidate> decodeOutput(const float* raw_output, size_t num_anchors, float conf_thresh, size_t raw_elem_count = 0) const;
     [[nodiscard]] std::vector<RawCandidate> applyNMS(const std::vector<RawCandidate>& candidates, float iou_thresh) const;
     [[nodiscard]] std::vector<Detection> restoreBoundingBoxes(const std::vector<RawCandidate>& kept, const LetterboxMeta& meta, int64_t timestamp_utc_ms = 0) const;
 
@@ -137,8 +137,9 @@ public:
     // Retrieve latest detections for UI overlay (discards if > max_age_ms, default 500ms)
     [[nodiscard]] std::vector<Detection> get_latest_overlay(int64_t max_age_ms = 500) const;
 
-    // Callback on detection
+    // Callback on detection (thread-safe)
     void set_detection_callback(std::function<void(const core::Frame&, const DetectionResult&)> cb) {
+        std::lock_guard<std::mutex> lock(result_mutex_);
         on_detection_ = std::move(cb);
     }
 

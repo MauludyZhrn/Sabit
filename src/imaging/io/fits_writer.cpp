@@ -48,19 +48,29 @@ std::string FitsWriter::format_card_string(const std::string& key, const std::st
     card[8] = '=';
     card[9] = ' ';
     card[10] = '\'';
-    size_t s_len = std::min(str_val.size(), size_t(18));
-    for (size_t i = 0; i < s_len; ++i) {
-        card[11 + i] = str_val[i];
+    // FITS Standard 4.0: string values can occupy columns 11..79 (up to 68 chars; escape single quotes)
+    std::string escaped;
+    escaped.reserve(str_val.size());
+    for (char ch : str_val) {
+        if (ch == '\'') escaped += "''";
+        else if (static_cast<unsigned char>(ch) >= 0x20 && static_cast<unsigned char>(ch) <= 0x7E) escaped.push_back(ch);
     }
-    card[11 + s_len] = '\'';
+    size_t s_len = std::min(escaped.size(), size_t(68));
+    for (size_t i = 0; i < s_len; ++i) {
+        card[11 + i] = escaped[i];
+    }
+    size_t close_quote = 11 + s_len;
+    card[close_quote] = '\'';
 
-    if (!comment.empty()) {
-        size_t c_start = 31;
-        card[c_start] = '/';
-        card[c_start + 1] = ' ';
-        size_t c_len = std::min(comment.size(), kFitsCardSize - (c_start + 2));
-        for (size_t i = 0; i < c_len; ++i) {
-            card[c_start + 2 + i] = comment[i];
+    if (!comment.empty() && close_quote + 4 < kFitsCardSize) {
+        size_t c_start = std::max(size_t(31), close_quote + 2);
+        if (c_start + 2 < kFitsCardSize) {
+            card[c_start] = '/';
+            card[c_start + 1] = ' ';
+            size_t c_len = std::min(comment.size(), kFitsCardSize - (c_start + 2));
+            for (size_t i = 0; i < c_len; ++i) {
+                card[c_start + 2 + i] = comment[i];
+            }
         }
     }
     return card;
@@ -90,8 +100,12 @@ core::Result<void> FitsWriter::write_fits_16bit(
     }
 
     std::filesystem::path final_path(file_path);
+    std::error_code dir_ec;
     if (final_path.has_parent_path()) {
-        std::filesystem::create_directories(final_path.parent_path());
+        std::filesystem::create_directories(final_path.parent_path(), dir_ec);
+        if (dir_ec) {
+            return core::Result<void>::err(core::ErrorCode::PermissionDenied, "Failed to create FITS directory: " + dir_ec.message());
+        }
     }
 
     // Atomic write pattern (NFR-07, TC-044): write to .tmp then rename
@@ -137,7 +151,7 @@ core::Result<void> FitsWriter::write_fits_16bit(
     cards.push_back(format_card_float("SITELONG", meta.site_longitude, 5, "observer site longitude (deg)"));
     cards.push_back(format_card_float("SITEELEV", meta.site_elevation_m, 1, "observer site elevation (m)"));
 
-    cards.push_back(format_card_string("SWCREATE", "Sabit 1.0.0", "software application name"));
+    cards.push_back(format_card_string("SWCREATE", "Sabit 1.2.6", "software application name"));
 
     for (const auto& [k, v] : meta.extra_cards) {
         cards.push_back(format_card_string(k, v, ""));
@@ -158,12 +172,11 @@ core::Result<void> FitsWriter::write_fits_16bit(
     ofs.write(header_buffer.data(), header_buffer.size());
 
     // 2. Write Pixel Payload in Big-Endian Order
-    // FITS requires unsigned 16-bit to be mapped to signed 16-bit by subtracting 32768
+    // FITS requires unsigned 16-bit to be mapped to signed 16-bit by subtracting 32768.
+    // Note: Frame::pixels ALWAYS stores one uint16_t per sample (never packed uint8_t).
     const size_t plane_pixels = static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height);
     const size_t total_samples = plane_pixels * static_cast<size_t>(out_ch);
     const uint16_t* src_px = frame.pixels.get();
-    const uint8_t* src_u8 = reinterpret_cast<const uint8_t*>(src_px);
-    const bool is_8bit = (frame.bit_depth == 8);
     const int src_ch = std::max(1, frame.channels);
 
     size_t payload_bytes = total_samples * sizeof(uint16_t);
@@ -177,13 +190,7 @@ core::Result<void> FitsWriter::write_fits_16bit(
         for (int c = 0; c < 3; ++c) {
             size_t plane_offset = static_cast<size_t>(c) * plane_pixels;
             for (size_t p = 0; p < plane_pixels; ++p) {
-                uint16_t u_val = 0;
-                if (is_8bit) {
-                    uint8_t v8 = src_u8[p * src_ch + std::min(c, src_ch - 1)];
-                    u_val = static_cast<uint16_t>((static_cast<uint16_t>(v8) << 8) | v8);
-                } else {
-                    u_val = src_px[p * src_ch + std::min(c, src_ch - 1)];
-                }
+                uint16_t u_val = src_px[p * src_ch + std::min(c, src_ch - 1)];
                 int16_t s_val = static_cast<int16_t>(static_cast<int32_t>(u_val) - 32768);
                 size_t out_idx = (plane_offset + p) * 2;
                 byte_buffer[out_idx + 0] = static_cast<char>((s_val >> 8) & 0xFF);
@@ -192,9 +199,7 @@ core::Result<void> FitsWriter::write_fits_16bit(
         }
     } else {
         for (size_t i = 0; i < plane_pixels; ++i) {
-            uint16_t u_val = is_8bit
-                ? static_cast<uint16_t>((static_cast<uint16_t>(src_u8[i]) << 8) | src_u8[i])
-                : src_px[i];
+            uint16_t u_val = src_px[i];
             int16_t s_val = static_cast<int16_t>(static_cast<int32_t>(u_val) - 32768);
 
             // Big-Endian format (MSB first)
@@ -208,7 +213,8 @@ core::Result<void> FitsWriter::write_fits_16bit(
 
     if (!ofs.good()) {
         ofs.close();
-        std::filesystem::remove(tmp_path);
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
         return core::Result<void>::err(core::ErrorCode::HardwareError, "I/O error while writing FITS data");
     }
 
@@ -218,6 +224,8 @@ core::Result<void> FitsWriter::write_fits_16bit(
     std::error_code ec;
     std::filesystem::rename(tmp_path, final_path, ec);
     if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
         return core::Result<void>::err(core::ErrorCode::HardwareError, "Atomic rename failed: " + ec.message());
     }
 
@@ -262,26 +270,36 @@ core::Result<core::Frame> FitsWriter::read_fits_16bit(const std::string& file_pa
             if (eq_pos != std::string::npos) {
                 size_t slash_pos = card.find('/', eq_pos);
                 std::string val_part = card.substr(eq_pos + 1, slash_pos - (eq_pos + 1));
-                val_part.erase(0, val_part.find_first_not_of(" '"));
-                val_part.erase(val_part.find_last_not_of(" '") + 1);
+                size_t first_ch = val_part.find_first_not_of(" '");
+                if (first_ch == std::string::npos) continue;
+                val_part.erase(0, first_ch);
+                size_t last_ch = val_part.find_last_not_of(" '");
+                if (last_ch != std::string::npos) val_part.erase(last_ch + 1);
 
-                if (key == "NAXIS") naxis = std::stoi(val_part);
-                else if (key == "NAXIS1") width = std::stoi(val_part);
-                else if (key == "NAXIS2") height = std::stoi(val_part);
-                else if (key == "NAXIS3") naxis3 = std::stoi(val_part);
-                else if (key == "BITPIX") bitpix = std::stoi(val_part);
-                else if (key == "BZERO") bzero = std::stoi(val_part);
-                else if (key == "EXPTIME") exposure_us = static_cast<int64_t>(std::stod(val_part) * 1000000.0);
-                else if (key == "GAIN") gain = std::stod(val_part);
-                else if (key == "CCD-TEMP") ccd_temp = std::stod(val_part);
-                else if (key == "XBINNING") binning = std::stoi(val_part);
+                auto safe_stoi = [](const std::string& s, int fallback) -> int {
+                    try { return static_cast<int>(std::llround(std::stod(s))); } catch (...) { return fallback; }
+                };
+                auto safe_stod = [](const std::string& s, double fallback) -> double {
+                    try { return std::stod(s); } catch (...) { return fallback; }
+                };
+
+                if (key == "NAXIS") naxis = safe_stoi(val_part, naxis);
+                else if (key == "NAXIS1") width = safe_stoi(val_part, width);
+                else if (key == "NAXIS2") height = safe_stoi(val_part, height);
+                else if (key == "NAXIS3") naxis3 = safe_stoi(val_part, naxis3);
+                else if (key == "BITPIX") bitpix = safe_stoi(val_part, bitpix);
+                else if (key == "BZERO") bzero = static_cast<int32_t>(std::llround(safe_stod(val_part, static_cast<double>(bzero))));
+                else if (key == "EXPTIME") exposure_us = static_cast<int64_t>(safe_stod(val_part, 0.0) * 1000000.0);
+                else if (key == "GAIN") gain = safe_stod(val_part, gain);
+                else if (key == "CCD-TEMP") ccd_temp = safe_stod(val_part, ccd_temp);
+                else if (key == "XBINNING") binning = safe_stoi(val_part, binning);
                 else if (key == "DATE-OBS") time_obs = core::Clock::from_iso8601(val_part);
                 else if (key == "INSTRUME") meta.instrument = val_part;
                 else if (key == "OBSERVER") meta.observer = val_part;
                 else if (key == "OBJECT") meta.object = val_part;
-                else if (key == "SITELAT") meta.site_latitude = std::stod(val_part);
-                else if (key == "SITELONG") meta.site_longitude = std::stod(val_part);
-                else if (key == "SITEELEV") meta.site_elevation_m = std::stod(val_part);
+                else if (key == "SITELAT") meta.site_latitude = safe_stod(val_part, meta.site_latitude);
+                else if (key == "SITELONG") meta.site_longitude = safe_stod(val_part, meta.site_longitude);
+                else if (key == "SITEELEV") meta.site_elevation_m = safe_stod(val_part, meta.site_elevation_m);
                 else if (key != "SIMPLE" && key != "BSCALE" && key != "YBINNING" && key != "SWCREATE") {
                     meta.extra_cards[key] = val_part;
                 }
@@ -290,7 +308,7 @@ core::Result<core::Frame> FitsWriter::read_fits_16bit(const std::string& file_pa
     }
 
     const int channels = (naxis >= 3 && naxis3 >= 3) ? 3 : 1;
-    if (width <= 0 || height <= 0 || bitpix != 16) {
+    if (!end_found || width <= 0 || height <= 0 || bitpix != 16) {
         return core::Result<core::Frame>::err(core::ErrorCode::SerializationError, "Invalid FITS header dimensions or BITPIX");
     }
     if (!core::frame_bytes(width, height, channels, 2).has_value()) {
@@ -307,7 +325,11 @@ core::Result<core::Frame> FitsWriter::read_fits_16bit(const std::string& file_pa
     const size_t plane_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
     const size_t total_samples = plane_pixels * static_cast<size_t>(channels);
     std::vector<char> raw_bytes(total_samples * 2);
-    ifs.read(raw_bytes.data(), static_cast<std::streamsize>(total_samples * 2));
+    const std::streamsize expected_bytes = static_cast<std::streamsize>(total_samples * 2);
+    ifs.read(raw_bytes.data(), expected_bytes);
+    if (ifs.gcount() != expected_bytes) {
+        return core::Result<core::Frame>::err(core::ErrorCode::SerializationError, "Truncated FITS pixel payload");
+    }
 
     uint16_t* dst = frame.pixels.get();
     if (channels == 3) {

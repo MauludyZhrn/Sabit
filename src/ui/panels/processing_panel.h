@@ -67,7 +67,13 @@ signals:
     void ca_reduction_changed(bool enabled);
 
 private:
-    bool updating_ui_{false};
+    int updating_ui_depth_{0};
+    struct UiGuard {
+        int& depth;
+        explicit UiGuard(int& d) noexcept : depth(d) { ++depth; }
+        ~UiGuard() { --depth; }
+    };
+    [[nodiscard]] bool is_updating_ui() const noexcept { return updating_ui_depth_ > 0; }
 
     // Presets
     QPushButton* preset_siang_btn_{nullptr};

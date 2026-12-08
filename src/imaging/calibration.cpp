@@ -114,34 +114,53 @@ core::Result<MasterFlat> CalibrationProcessor::create_master_flat(const std::vec
 }
 
 void CalibrationProcessor::set_master_dark(MasterDark dark) {
-    master_dark_ = std::move(dark);
-    dark_enabled_ = master_dark_.is_valid();
+    auto ptr = std::make_shared<MasterDark>(std::move(dark));
+    std::lock_guard<std::mutex> lock(mutex_);
+    master_dark_ = ptr;
+    dark_enabled_ = master_dark_->is_valid();
 }
 
 void CalibrationProcessor::set_master_flat(MasterFlat flat) {
-    master_flat_ = std::move(flat);
-    flat_enabled_ = master_flat_.is_valid();
+    auto ptr = std::make_shared<MasterFlat>(std::move(flat));
+    std::lock_guard<std::mutex> lock(mutex_);
+    master_flat_ = ptr;
+    flat_enabled_ = master_flat_->is_valid();
 }
 
 void CalibrationProcessor::clear_dark() {
-    master_dark_ = MasterDark{};
+    std::lock_guard<std::mutex> lock(mutex_);
     dark_enabled_ = false;
+    master_dark_.reset();
 }
 
 void CalibrationProcessor::clear_flat() {
-    master_flat_ = MasterFlat{};
+    std::lock_guard<std::mutex> lock(mutex_);
     flat_enabled_ = false;
+    master_flat_.reset();
 }
 
 void CalibrationProcessor::apply(core::Frame& frame) const {
     if (!frame.is_valid()) return;
 
-    bool use_dark = is_dark_enabled() && (frame.width == master_dark_.width && frame.height == master_dark_.height);
-    bool use_flat = is_flat_enabled() && (frame.width == master_flat_.width && frame.height == master_flat_.height);
+    // Snapshot immutable shared_ptrs under lock so apply() runs lock-free & use-after-free safe
+    std::shared_ptr<const MasterDark> dark;
+    std::shared_ptr<const MasterFlat> flat;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (dark_enabled_) dark = master_dark_;
+        if (flat_enabled_) flat = master_flat_;
+    }
+
+    const size_t count = frame.pixel_count();
+    const bool use_dark = dark && dark->is_valid() &&
+        frame.width == dark->width && frame.height == dark->height &&
+        frame.channels == dark->channels && dark->data.size() >= count;
+    const bool use_flat = flat && flat->is_valid() &&
+        frame.width == flat->width && frame.height == flat->height &&
+        frame.channels == flat->channels && flat->norm_factors.size() >= count;
 
     if (!use_dark && !use_flat) return;
 
-    size_t count = frame.pixel_count();
     uint16_t* px = frame.pixels.get();
 
     for (size_t i = 0; i < count; ++i) {
@@ -149,13 +168,13 @@ void CalibrationProcessor::apply(core::Frame& frame) const {
 
         // 1. Dark subtraction (TC-026: clamp to 0, no wrap-around underflow)
         if (use_dark) {
-            val -= master_dark_.data[i];
+            val -= dark->data[i];
             if (val < 0.0f) val = 0.0f;
         }
 
         // 2. Flat field normalization (TC-025: flatten vignetting)
         if (use_flat) {
-            float factor = master_flat_.norm_factors[i];
+            float factor = flat->norm_factors[i];
             if (factor > 1e-4f) {
                 val /= factor;
             }

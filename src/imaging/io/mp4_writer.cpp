@@ -73,12 +73,16 @@ core::Result<void> Mp4Writer::open(const std::string& file_path, int width, int 
     frame_count_ = 0;
     use_mf_h264_ = false;
     mf_sink_writer_ = nullptr;
+    mf_started_ = false;
+    com_owned_ = false;
 
 #ifdef _WIN32
     // Use Windows Media Foundation H.264 Sink Writer for standard video resolutions (>= 64x64, even dimensions)
     if (width_ >= 64 && height_ >= 64 && (width_ % 2 == 0) && (height_ % 2 == 0)) {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        if (SUCCEEDED(MFStartup(MF_VERSION))) {
+        HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool local_com = (hr_com == S_OK || hr_com == S_FALSE);
+        const bool local_mf = SUCCEEDED(MFStartup(MF_VERSION));
+        if (local_mf) {
             std::wstring wpath = std::filesystem::path(file_path).wstring();
             IMFAttributes* attrs = nullptr;
             MFCreateAttributes(&attrs, 2);
@@ -132,6 +136,8 @@ core::Result<void> Mp4Writer::open(const std::string& file_path, int width, int 
                     mf_sink_writer_ = sink;
                     mf_stream_index_ = stream_idx;
                     use_mf_h264_ = true;
+                    mf_started_ = true;
+                    com_owned_ = local_com;
                     is_open_ = true;
                     return core::Result<void>::ok();
                 } else {
@@ -140,6 +146,10 @@ core::Result<void> Mp4Writer::open(const std::string& file_path, int width, int 
                     std::filesystem::remove(file_path, ec);
                 }
             }
+            MFShutdown();
+        }
+        if (local_com) {
+            CoUninitialize();
         }
     }
 #endif
@@ -177,6 +187,9 @@ core::Result<void> Mp4Writer::write_frame(const core::Frame& frame) {
         return core::Result<void>::err(core::ErrorCode::InvalidState, "File MP4 belum dibuka");
     }
 
+    if (!frame.is_valid()) {
+        return core::Result<void>::err(core::ErrorCode::InvalidState, "Frame tidak valid untuk MP4");
+    }
     if (frame.width != width_ || frame.height != height_) {
         return core::Result<void>::err(core::ErrorCode::OutOfRange, "Dimensi frame tidak cocok dengan konfigurasi MP4");
     }
@@ -204,25 +217,27 @@ core::Result<void> Mp4Writer::write_frame(const core::Frame& frame) {
         }
 
         BYTE* dst_data = nullptr;
-        if (SUCCEEDED(media_buf->Lock(&dst_data, nullptr, nullptr)) && dst_data && src_u16) {
-            // Media Foundation RGB32 expects bottom-up DIB layout by default: B, G, R, A
-            for (int y = 0; y < height_; ++y) {
-                int dst_y = height_ - 1 - y;
-                uint8_t* dst_row = dst_data + static_cast<size_t>(dst_y) * cb_width;
-                for (int x = 0; x < width_; ++x) {
-                    size_t px_idx = (static_cast<size_t>(y) * width_ + x) * ch;
-                    uint8_t r = 0, g = 0, b = 0;
-                    if (ch == 1) {
-                        r = g = b = sample_to_u8(src_u16[px_idx]);
-                    } else {
-                        r = sample_to_u8(src_u16[px_idx + 0]);
-                        g = sample_to_u8(src_u16[px_idx + 1]);
-                        b = sample_to_u8(src_u16[px_idx + 2]);
+        if (SUCCEEDED(media_buf->Lock(&dst_data, nullptr, nullptr))) {
+            if (dst_data && src_u16) {
+                // Media Foundation RGB32 expects bottom-up DIB layout by default: B, G, R, A
+                for (int y = 0; y < height_; ++y) {
+                    int dst_y = height_ - 1 - y;
+                    uint8_t* dst_row = dst_data + static_cast<size_t>(dst_y) * cb_width;
+                    for (int x = 0; x < width_; ++x) {
+                        size_t px_idx = (static_cast<size_t>(y) * width_ + x) * ch;
+                        uint8_t r = 0, g = 0, b = 0;
+                        if (ch == 1) {
+                            r = g = b = sample_to_u8(src_u16[px_idx]);
+                        } else if (ch >= 3) {
+                            r = sample_to_u8(src_u16[px_idx + 0]);
+                            g = sample_to_u8(src_u16[px_idx + 1]);
+                            b = sample_to_u8(src_u16[px_idx + 2]);
+                        }
+                        dst_row[x * 4 + 0] = b;
+                        dst_row[x * 4 + 1] = g;
+                        dst_row[x * 4 + 2] = r;
+                        dst_row[x * 4 + 3] = 255;
                     }
-                    dst_row[x * 4 + 0] = b;
-                    dst_row[x * 4 + 1] = g;
-                    dst_row[x * 4 + 2] = r;
-                    dst_row[x * 4 + 3] = 255;
                 }
             }
             media_buf->Unlock();
@@ -270,9 +285,19 @@ core::Result<void> Mp4Writer::write_frame(const core::Frame& frame) {
     }
 
     std::streampos sample_pos = file_.tellp();
+    if (sample_pos < 0 || !file_.good()) {
+        return core::Result<void>::err(core::ErrorCode::HardwareError, "Kesalahan I/O stream MP4");
+    }
+    constexpr uint64_t kMaxRawMp4Bytes = 0xF0000000ULL; // ~3.75 GB safe 32-bit stco/mdat guard
+    if (static_cast<uint64_t>(sample_pos) + static_cast<uint64_t>(frame_data_size_) >= kMaxRawMp4Bytes) {
+        return core::Result<void>::err(core::ErrorCode::OutOfRange, "Batas ukuran file MP4 raw 32-bit tercapai");
+    }
     chunk_offsets_.push_back(static_cast<uint32_t>(static_cast<std::streamoff>(sample_pos)));
 
     file_.write(reinterpret_cast<const char*>(frame_buffer_.data()), frame_data_size_);
+    if (!file_.good()) {
+        return core::Result<void>::err(core::ErrorCode::HardwareError, "Gagal menulis frame ke file MP4 (disk penuh / error I/O)");
+    }
     ++frame_count_;
 
     return core::Result<void>::ok();
@@ -288,6 +313,14 @@ void Mp4Writer::close() {
         sink->Release();
         mf_sink_writer_ = nullptr;
         use_mf_h264_ = false;
+        if (mf_started_) {
+            MFShutdown();
+            mf_started_ = false;
+        }
+        if (com_owned_) {
+            CoUninitialize();
+            com_owned_ = false;
+        }
         is_open_ = false;
         return;
     }

@@ -36,19 +36,49 @@ AppController::AppController() {
 }
 
 AppController::~AppController() {
-    stop_recording();
-    end_session();
+    // 1. Clear UI callback first so no worker thread can invoke a destroyed listener
+    set_status_message_callback(nullptr);
 
+    // 2. Stop AI detector worker before tearing down session/loggers
+    ai_enabled_.store(false);
+    detector_.set_detection_callback(nullptr);
+    detector_.stop_worker();
+
+    // 3. Stop camera and mount before joining processing/writer threads
+    disconnect_camera();
+    disconnect_mount();
+    stop_recording();
+
+    // 4. Shut down pipeline threads cleanly
     pipeline_running_.store(false);
     frame_cv_.notify_all();
     record_ring_buffer_.shutdown();
+    writer_close_cv_.notify_all();
 
     if (processing_thread_.joinable()) processing_thread_.join();
     if (writer_thread_.joinable()) writer_thread_.join();
 
-    disconnect_camera();
-    disconnect_mount();
+    end_session();
     update_power_management(false);
+}
+
+std::shared_ptr<camera::ICamera> AppController::camera_snapshot() const {
+    std::lock_guard<std::mutex> lk(camera_mutex_);
+    return camera_;
+}
+
+void AppController::emit_status_message(const std::string& msg) const {
+    std::function<void(const std::string&)> cb;
+    {
+        std::lock_guard<std::mutex> lk(callback_mutex_);
+        cb = status_msg_callback_;
+    }
+    if (cb) {
+        try {
+            cb(msg);
+        } catch (...) {
+        }
+    }
 }
 
 void AppController::update_power_management(bool recording) {
@@ -64,7 +94,13 @@ void AppController::update_power_management(bool recording) {
 
 void AppController::check_disk_space() {
     try {
-        std::filesystem::space_info si = std::filesystem::space(captures_dir_);
+        std::string cap_dir = captures_dir();
+        std::error_code ec;
+        if (!std::filesystem::exists(cap_dir, ec)) {
+            std::filesystem::create_directories(cap_dir, ec);
+        }
+        std::filesystem::space_info si = std::filesystem::space(cap_dir, ec);
+        if (ec) return;
         disk_free_bytes_.store(si.available);
         bool low = (si.available < 2ULL * 1024ULL * 1024ULL * 1024ULL); // < 2 GB (FR-18)
         disk_low_space_warning_.store(low);
@@ -73,16 +109,15 @@ void AppController::check_disk_space() {
             if (si.available < 500ULL * 1024ULL * 1024ULL) { // < 500 MB Emergency stop
                 SABIT_LOG_ERROR("Disk free space critical (< 500 MB). Stopping recording immediately!");
                 stop_recording();
-                if (status_msg_callback_) {
-                    status_msg_callback_("Recording stopped: Disk full (< 500 MB)!");
-                }
+                emit_status_message("Recording stopped: Disk full (< 500 MB)!");
             }
         }
     } catch (...) {}
 }
 
 bool AppController::start_session(const std::string& location, const std::string& target, const std::string& observer) {
-    bool ok = session_.start(captures_dir_, location, target, camera_caps_, observer);
+    camera::CameraCaps caps_snap = camera_caps();
+    bool ok = session_.start(captures_dir(), location, target, caps_snap, observer);
     if (ok) {
         auto mt = mount_telemetry();
         if (mt.connected) {
@@ -146,11 +181,12 @@ std::vector<camera::CameraId> AppController::enumerate_cameras(bool force_rescan
     }
 
     // 3. QHYCCD Native SDK Cameras (avoid re-scanning USB endpoints while a QHY camera is actively streaming)
-    if (camera_connected_.load() && camera_caps_.driver == "qhy") {
+    const auto active_caps = camera_caps();
+    if (camera_connected_.load() && active_caps.driver == "qhy") {
         list.push_back(camera::CameraId{
             .driver = "qhy",
-            .id = camera_caps_.serial.empty() ? "auto" : camera_caps_.serial,
-            .name = camera_caps_.model.empty() ? "Connect QHYCCD (Native SDK)" : camera_caps_.model
+            .id = active_caps.serial.empty() ? "auto" : active_caps.serial,
+            .name = active_caps.model.empty() ? "Connect QHYCCD (Native SDK)" : active_caps.model
         });
     } else {
         auto qhy_list = camera::QhyCamera::enumerate_cameras();
@@ -284,9 +320,22 @@ std::vector<camera::CameraId> AppController::enumerate_cameras(bool force_rescan
 }
 
 core::Result<camera::CameraCaps> AppController::connect_camera(const camera::CameraId& id) {
-    disconnect_camera();
-    last_connected_camera_ = id;
+    std::lock_guard<std::mutex> life_lk(camera_lifecycle_mutex_);
+    disconnect_camera_locked();
+    {
+        std::lock_guard<std::mutex> lk(camera_mutex_);
+        last_connected_camera_ = id;
+    }
 
+    auto on_hw_disconnect = [this](const char* driver_label) {
+        SABIT_LOG_WARN(driver_label, " Camera disconnected unexpectedly!");
+        camera_connected_.store(false);
+        stop_recording_impl(false);
+        session_.log_event(std::string("WARNING: ") + driver_label + " Camera hardware disconnected!");
+        emit_status_message(std::string(driver_label) + " Camera disconnected!");
+    };
+
+    std::shared_ptr<camera::ICamera> new_cam;
     if (id.driver == "sim") {
         camera::SimulatorMode mode = camera::SimulatorMode::Hilal;
         bool is_color = false;
@@ -296,112 +345,132 @@ core::Result<camera::CameraCaps> AppController::connect_camera(const camera::Cam
             mode = camera::SimulatorMode::Hilal;
             is_color = true;
         }
-        camera_ = std::make_unique<camera::SimulatorCamera>(mode, 1280, 720, is_color);
+        new_cam = std::make_shared<camera::SimulatorCamera>(mode, 1280, 720, is_color);
     } else if (id.driver == "zwo") {
-        auto zwo = std::make_unique<camera::ZwoCamera>();
-        zwo->set_disconnected_callback([this]() {
-            SABIT_LOG_WARN("ZWO Camera disconnected unexpectedly!");
-            camera_connected_.store(false);
-            session_.log_event("WARNING: ZWO Camera hardware disconnected!");
-            if (status_msg_callback_) status_msg_callback_("ZWO Camera disconnected!");
-        });
-        camera_ = std::move(zwo);
+        auto zwo = std::make_shared<camera::ZwoCamera>();
+        zwo->set_disconnected_callback([on_hw_disconnect]() { on_hw_disconnect("ZWO"); });
+        new_cam = std::move(zwo);
     } else if (id.driver == "qhy") {
-        auto qhy = std::make_unique<camera::QhyCamera>();
-        qhy->set_disconnected_callback([this]() {
-            SABIT_LOG_WARN("QHYCCD Camera disconnected unexpectedly!");
-            camera_connected_.store(false);
-            session_.log_event("WARNING: QHYCCD Camera hardware disconnected!");
-            if (status_msg_callback_) status_msg_callback_("QHYCCD Camera disconnected!");
-        });
-        camera_ = std::move(qhy);
+        auto qhy = std::make_shared<camera::QhyCamera>();
+        qhy->set_disconnected_callback([on_hw_disconnect]() { on_hw_disconnect("QHYCCD"); });
+        new_cam = std::move(qhy);
     } else if (id.driver == "ascom") {
-        auto ascom = std::make_unique<camera::AscomCamera>();
-        ascom->set_disconnected_callback([this]() {
-            SABIT_LOG_WARN("ASCOM Camera disconnected unexpectedly!");
-            camera_connected_.store(false);
-            session_.log_event("WARNING: ASCOM Camera disconnected!");
-            if (status_msg_callback_) status_msg_callback_("ASCOM Camera disconnected!");
-        });
-        camera_ = std::move(ascom);
+        auto ascom = std::make_shared<camera::AscomCamera>();
+        ascom->set_disconnected_callback([on_hw_disconnect]() { on_hw_disconnect("ASCOM"); });
+        new_cam = std::move(ascom);
     } else if (id.driver == "uvc") {
-        auto uvc = std::make_unique<camera::UvcCamera>();
-        uvc->set_disconnected_callback([this]() {
-            SABIT_LOG_WARN("UVC Camera disconnected unexpectedly!");
-            camera_connected_.store(false);
-            session_.log_event("WARNING: UVC Camera disconnected!");
-            if (status_msg_callback_) status_msg_callback_("UVC Camera disconnected!");
-        });
-        camera_ = std::move(uvc);
+        auto uvc = std::make_shared<camera::UvcCamera>();
+        uvc->set_disconnected_callback([on_hw_disconnect]() { on_hw_disconnect("UVC"); });
+        new_cam = std::move(uvc);
     } else {
         return core::Result<camera::CameraCaps>::err(core::Error(core::ErrorCode::Unsupported, "Unknown camera driver: " + id.driver));
     }
 
-    auto res = camera_->open(id);
+    auto res = new_cam->open(id);
     if (!res.is_ok()) {
-        camera_.reset();
         return res;
     }
 
-    camera_caps_ = res.value();
+    const camera::CameraCaps opened_caps = res.value();
+    {
+        std::lock_guard<std::mutex> lk(camera_mutex_);
+        camera_ = new_cam;
+        camera_caps_ = opened_caps;
+    }
     camera_connected_.store(true);
 
-    auto start_res = camera_->start([this](const core::Frame& frame) {
+    auto start_res = new_cam->start([this](const core::Frame& frame) {
         on_camera_frame(frame);
     });
 
     if (!start_res.is_ok()) {
-        camera_->close();
-        camera_.reset();
         camera_connected_.store(false);
+        {
+            std::lock_guard<std::mutex> lk(camera_mutex_);
+            camera_.reset();
+            camera_caps_ = {};
+        }
+        new_cam->close();
         return core::Result<camera::CameraCaps>::err(start_res.error());
     }
 
-    SABIT_LOG_INFO("Camera connected: ", camera_caps_.model, " (", camera_caps_.driver, ")");
-    return core::Result<camera::CameraCaps>::ok(camera_caps_);
+    SABIT_LOG_INFO("Camera connected: ", opened_caps.model, " (", opened_caps.driver, ")");
+    return core::Result<camera::CameraCaps>::ok(opened_caps);
 }
 
-void AppController::disconnect_camera() {
-    if (camera_) {
-        camera_->stop();
-        camera_->close();
-        camera_.reset();
+void AppController::disconnect_camera_locked() {
+    if (is_recording_.load()) {
+        stop_recording_impl(true);
     }
     camera_connected_.store(false);
-    camera_caps_ = {};
+
+    std::shared_ptr<camera::ICamera> old_cam;
+    {
+        std::lock_guard<std::mutex> lk(camera_mutex_);
+        old_cam = std::move(camera_);
+        camera_caps_ = {};
+    }
+    if (old_cam) {
+        old_cam->stop();
+        old_cam->close();
+    }
+
     measured_fps_.store(0.0);
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
         next_process_frame_.reset();
     }
+    {
+        std::lock_guard<std::mutex> lock(snapshot_mutex_);
+        last_raw_frame_ = core::Frame{};
+        last_proc_frame_ = core::Frame{};
+        last_vis_pixels_.clear();
+        last_vis_width_ = 0;
+        last_vis_height_ = 0;
+        last_vis_channels_ = 0;
+    }
     preview_slot_.clear();
 }
 
+void AppController::disconnect_camera() {
+    std::lock_guard<std::mutex> life_lk(camera_lifecycle_mutex_);
+    disconnect_camera_locked();
+}
+
 std::optional<camera::CameraId> AppController::last_connected_camera() const {
+    std::lock_guard<std::mutex> lk(camera_mutex_);
     return last_connected_camera_;
 }
 
 core::Result<camera::CameraSettings> AppController::apply_camera_settings(const camera::CameraSettings& settings) {
-    if (!camera_) {
+    auto cam = camera_snapshot();
+    if (!cam) {
         return core::Result<camera::CameraSettings>::err(core::Error(core::ErrorCode::InvalidState, "No camera connected"));
     }
-    auto res = camera_->apply(settings);
+    auto res = cam->apply(settings);
     if (res.is_ok()) {
-        camera_caps_ = camera_->caps();
+        const auto updated = cam->caps();
+        std::lock_guard<std::mutex> lk(camera_mutex_);
+        if (camera_ == cam) {
+            camera_caps_ = updated;
+        }
     }
     return res;
 }
 
 camera::CameraCaps AppController::camera_caps() const {
-    if (camera_) {
-        return camera_->caps();
+    auto cam = camera_snapshot();
+    if (cam) {
+        return cam->caps();
     }
+    std::lock_guard<std::mutex> lk(camera_mutex_);
     return camera_caps_;
 }
 
 camera::CameraStatus AppController::camera_status() const {
-    if (camera_) {
-        return camera_->status();
+    auto cam = camera_snapshot();
+    if (cam) {
+        return cam->status();
     }
     return camera::CameraStatus{};
 }
@@ -435,7 +504,8 @@ bool AppController::load_flat_file(const std::string& path) {
         res = imaging::io::ImageWriter::read_tiff_16bit(path);
     }
     if (!res.is_ok()) return false;
-    const imaging::MasterDark* dark_ptr = calibration_.master_dark().is_valid() ? &calibration_.master_dark() : nullptr;
+    const auto dark_snap = calibration_.master_dark();
+    const imaging::MasterDark* dark_ptr = dark_snap.is_valid() ? &dark_snap : nullptr;
     auto flat_res = imaging::CalibrationProcessor::create_master_flat({res.value()}, dark_ptr);
     if (!flat_res.is_ok()) return false;
     set_master_flat(std::move(flat_res.value()));
@@ -452,11 +522,11 @@ void AppController::enable_flat_correction(bool enable) {
 }
 
 bool AppController::has_master_dark() const {
-    return calibration_.master_dark().is_valid();
+    return calibration_.has_master_dark();
 }
 
 bool AppController::has_master_flat() const {
-    return calibration_.master_flat().is_valid();
+    return calibration_.has_master_flat();
 }
 
 void AppController::clear_master_dark() {
@@ -741,7 +811,7 @@ void AppController::handle_ai_detection(const core::Frame& f, const detect::Dete
         if (!detection_logger_) {
             std::string csv_path = session_.is_active()
                 ? session_.get_detections_csv_filepath()
-                : (std::filesystem::path(captures_dir_) / "logs" / "detections.csv").string();
+                : (std::filesystem::path(captures_dir()) / "logs" / "detections.csv").string();
             std::error_code ec;
             std::filesystem::create_directories(std::filesystem::path(csv_path).parent_path(), ec);
             detection_logger_ = std::make_unique<detect::DetectionLogger>(csv_path);
@@ -814,11 +884,17 @@ void AppController::handle_ai_detection(const core::Frame& f, const detect::Dete
 }
 
 void AppController::enable_ai(bool enable) {
+    if (enable && !detector_.is_initialized()) {
+        ai_enabled_.store(false);
+        SABIT_LOG_WARN("Cannot enable AI Sensor: ONNX model is not initialized.");
+        emit_status_message("AI Sensor unavailable: ONNX model failed to load.");
+        return;
+    }
     ai_enabled_.store(enable);
     if (enable) {
         if (!session_.is_active()) {
             auto site_snap = observer_site();
-            start_session(site_snap.name, active_target_, "Sabit Observer");
+            start_session(site_snap.name, active_target(), "Sabit Observer");
         }
         session_.log_event("AI Sensor activated: continuous bounding box logging active.");
         SABIT_LOG_INFO("AI Sensor activated: continuous bounding box logging active.");
@@ -870,23 +946,35 @@ std::vector<detect::Detection> AppController::get_latest_overlay(int64_t max_age
 
 void AppController::set_captures_dir(const std::string& dir) {
     if (!dir.empty()) {
+        std::lock_guard<std::mutex> lk(paths_mutex_);
         captures_dir_ = dir;
     }
 }
 
 std::string AppController::captures_dir() const {
+    std::lock_guard<std::mutex> lk(paths_mutex_);
     return captures_dir_;
 }
 
 void AppController::set_active_target(const std::string& target) {
+    std::lock_guard<std::mutex> lk(paths_mutex_);
     active_target_ = target.empty() ? "Hilal" : target;
 }
 
 std::string AppController::active_target() const {
+    std::lock_guard<std::mutex> lk(paths_mutex_);
     return active_target_.empty() ? "Hilal" : active_target_;
 }
 
-bool AppController::start_recording(const std::string& format, int count, const std::string& target_override) {
+bool AppController::start_recording(
+    const std::string& format,
+    int count,
+    const std::string& target_override,
+    int max_duration_sec) {
+    if (is_recording_.load()) {
+        stop_recording_impl(true);
+    }
+
     std::string target = target_override.empty() ? active_target() : target_override;
     if (target.empty()) target = "Hilal";
 
@@ -895,48 +983,245 @@ bool AppController::start_recording(const std::string& format, int count, const 
         if (session_.is_active()) {
             end_session();
         }
-        start_session(observer_site().name, target, "Sabit Observer");
+        if (!start_session(observer_site().name, target, "Sabit Observer")) {
+            SABIT_LOG_ERROR("Failed to start observation session before recording.");
+            emit_status_message("Failed to start recording: could not create session folder.");
+            return false;
+        }
     }
 
     // Drain any stale queued frames before starting a new recording/snapshot
-    while (record_ring_buffer_.pop(std::chrono::milliseconds(0)).has_value()) {}
+    record_ring_buffer_.clear();
 
-    record_format_ = format;
+    const std::string fmt = format.empty() ? "fits" : format;
+    const std::string cap_type = (count == 1) ? "Snapshot" : ((fmt == "mp4" || fmt == "avi") ? "Video" : "Sequence");
+    // Begin capture event BEFORE setting is_recording_ so writer_worker sees the new subfolder immediately
+    session_.begin_capture_event(cap_type, count, fmt);
+
+    {
+        std::lock_guard<std::mutex> lk(record_mutex_);
+        record_format_ = fmt;
+        record_start_steady_ = std::chrono::steady_clock::now();
+        record_max_duration_sec_ = std::max(0, max_duration_sec);
+    }
+    record_session_gen_.fetch_add(1, std::memory_order_release);
     target_record_count_.store(count);
     frames_recorded_.store(0);
+    last_manifest_write_time_ = std::chrono::steady_clock::now();
+
     is_recording_.store(true);
     update_power_management(true);
 
-    last_manifest_write_time_ = std::chrono::steady_clock::now();
-    std::string cap_type = (count == 1) ? "Snapshot" : ((format == "mp4" || format == "avi") ? "Video" : "Sequence");
-    session_.begin_capture_event(cap_type, count, format);
-    session_.log_event("Recording started: target=" + target + ", format=" + format + ", target_count=" + std::to_string(count));
+    session_.log_event(
+        "Recording started: target=" + target +
+        ", format=" + fmt +
+        ", target_count=" + std::to_string(count) +
+        (max_duration_sec > 0 ? (", max_duration_sec=" + std::to_string(max_duration_sec)) : "")
+    );
 
     return true;
 }
 
-void AppController::stop_recording() {
-    if (is_recording_.exchange(false)) {
-        update_power_management(false);
-        {
-            std::lock_guard<std::mutex> lk(avi_mutex_);
-            if (avi_writer_ && avi_writer_->is_open()) {
-                avi_writer_->close();
-                avi_writer_.reset();
-            }
-            if (mp4_writer_ && mp4_writer_->is_open()) {
-                mp4_writer_->close();
-                mp4_writer_.reset();
-            }
+void AppController::close_writers_on_writer_thread() {
+    if (avi_writer_) {
+        if (avi_writer_->is_open()) {
+            avi_writer_->close();
         }
-        session_.end_capture_event();
-        session_.log_event("Recording stopped. Total frames: " + std::to_string(frames_recorded_.load()));
-        session_.write_manifest();
+        avi_writer_.reset();
     }
+    if (mp4_writer_) {
+        if (mp4_writer_->is_open()) {
+            mp4_writer_->close();
+        }
+        mp4_writer_.reset();
+    }
+    {
+        std::lock_guard<std::mutex> lk(writer_close_mutex_);
+        writer_close_requested_ = false;
+    }
+    writer_close_cv_.notify_all();
+}
+
+void AppController::stop_recording_impl(bool wait_for_writer) {
+    if (!is_recording_.exchange(false)) {
+        return;
+    }
+    update_power_management(false);
+
+    if (std::this_thread::get_id() == writer_thread_.get_id()) {
+        close_writers_on_writer_thread();
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(writer_close_mutex_);
+            writer_close_requested_ = true;
+        }
+        record_ring_buffer_.clear();
+        if (wait_for_writer && pipeline_running_.load() && writer_thread_.joinable()) {
+            std::unique_lock<std::mutex> lk(writer_close_mutex_);
+            writer_close_cv_.wait_for(lk, std::chrono::seconds(3), [this]() {
+                return !writer_close_requested_ || !pipeline_running_.load();
+            });
+        }
+    }
+
+    session_.end_capture_event();
+    session_.log_event("Recording stopped. Total frames: " + std::to_string(frames_recorded_.load()));
+    session_.write_manifest();
+}
+
+void AppController::stop_recording() {
+    stop_recording_impl(true);
 }
 
 bool AppController::is_recording() const {
     return is_recording_.load();
+}
+
+bool AppController::capture_single_snapshot(const std::string& format, const std::string& target_override) {
+    core::Frame proc_snap;
+    int flip_snap = 0;
+    std::vector<uint8_t> vis_snap;
+    int vis_w = 0;
+    int vis_h = 0;
+    int vis_ch = 0;
+    {
+        std::lock_guard<std::mutex> lk(snapshot_mutex_);
+        proc_snap = last_proc_frame_;
+        flip_snap = last_proc_flip_mode_;
+        vis_snap = last_vis_pixels_;
+        vis_w = last_vis_width_;
+        vis_h = last_vis_height_;
+        vis_ch = last_vis_channels_;
+    }
+
+    if (!proc_snap.is_valid()) {
+        SABIT_LOG_WARN("Snapshot failed: no valid camera frame available yet.");
+        emit_status_message("Snapshot failed: waiting for camera frame.");
+        return false;
+    }
+
+    std::string fmt = format.empty() ? "fits" : format;
+    if (fmt == "avi" || fmt == "mp4") {
+        // Video container formats are not single-frame snapshots; fall back to lossless 16-bit FITS
+        fmt = "fits";
+    }
+    std::string ext = "fits";
+    if (fmt == "tiff" || fmt == "tif") ext = "tif";
+    else if (fmt == "png") ext = "png";
+    else if (fmt == "jpg" || fmt == "jpeg") ext = "jpg";
+
+    std::filesystem::path snap_dir;
+    if (session_.is_active()) {
+        snap_dir = std::filesystem::path(session_.info().folder_path) / "Snapshots";
+    } else {
+        std::string target = target_override.empty() ? active_target() : target_override;
+        std::string safe_target;
+        safe_target.reserve(target.size());
+        for (unsigned char c : target) {
+            if (std::isalnum(c) || c == '-' || c == '_') safe_target.push_back(static_cast<char>(c));
+            else if (c == ' ') safe_target.push_back('_');
+        }
+        if (safe_target.empty()) safe_target = "Hilal";
+        snap_dir = std::filesystem::path(captures_dir()) / (safe_target + "_Snapshots");
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(snap_dir, ec);
+    if (ec) {
+        SABIT_LOG_ERROR("Snapshot failed: cannot create directory ", snap_dir.string());
+        emit_status_message("Snapshot failed: could not create output folder.");
+        return false;
+    }
+
+    const auto now_utc = core::Clock::now_utc();
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_utc.time_since_epoch()).count() % 1000;
+    const std::time_t now_tt = std::chrono::system_clock::to_time_t(now_utc);
+    std::tm utc_tm{};
+#if defined(_WIN32)
+    gmtime_s(&utc_tm, &now_tt);
+#else
+    gmtime_r(&now_tt, &utc_tm);
+#endif
+    char ts_buf[32];
+    std::strftime(ts_buf, sizeof(ts_buf), "%Y%m%d_%H%M%S", &utc_tm);
+    char fname_buf[160];
+    std::snprintf(fname_buf, sizeof(fname_buf), "Snapshot_%s_%03lld_%06llu.%s",
+        ts_buf,
+        static_cast<long long>(now_ms < 0 ? 0 : now_ms),
+        static_cast<unsigned long long>(proc_snap.seq),
+        ext.c_str());
+    const std::string filepath = (snap_dir / fname_buf).string();
+
+    core::Result<void> res = core::Result<void>::ok();
+    if (fmt == "png" || fmt == "jpg" || fmt == "jpeg") {
+        if (vis_w <= 0 || vis_h <= 0 || vis_ch <= 0 || vis_snap.empty()) {
+            return false;
+        }
+        core::Frame vis_frame = core::Frame::create_allocated(vis_w, vis_h, vis_ch, 16);
+        if (!vis_frame.is_valid()) return false;
+        vis_frame.seq = proc_snap.seq;
+        vis_frame.exposure_us = proc_snap.exposure_us;
+        vis_frame.gain = proc_snap.gain;
+        vis_frame.sensor_temp_c = proc_snap.sensor_temp_c;
+        vis_frame.timestamp_utc = proc_snap.timestamp_utc;
+        uint16_t* dst = vis_frame.pixels.get();
+        const size_t n = std::min(vis_frame.pixel_count(), vis_snap.size());
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t v = vis_snap[i];
+            dst[i] = static_cast<uint16_t>((v << 8) | v);
+        }
+        res = (fmt == "png")
+            ? imaging::io::ImageWriter::write_png(filepath, vis_frame)
+            : imaging::io::ImageWriter::write_jpg(filepath, vis_frame, 95);
+    } else {
+        core::Frame sci_frame = proc_snap;
+        if (flip_snap > 0) {
+            sci_frame = core::Frame::create_allocated(
+                proc_snap.width, proc_snap.height, proc_snap.channels, proc_snap.bit_depth);
+            if (!sci_frame.is_valid()) return false;
+            sci_frame.seq = proc_snap.seq;
+            sci_frame.exposure_us = proc_snap.exposure_us;
+            sci_frame.gain = proc_snap.gain;
+            sci_frame.sensor_temp_c = proc_snap.sensor_temp_c;
+            sci_frame.binning = proc_snap.binning;
+            sci_frame.bayer = proc_snap.bayer;
+            sci_frame.timestamp_utc = proc_snap.timestamp_utc;
+            sci_frame.source_width = proc_snap.effective_source_width();
+            sci_frame.source_height = proc_snap.effective_source_height();
+            sci_frame.source_fps = proc_snap.source_fps;
+            std::memcpy(sci_frame.pixels.get(), proc_snap.pixels.get(), proc_snap.byte_size());
+            imaging::ImageStretcher::apply_flip_16bit(sci_frame, flip_snap);
+        }
+
+        if (fmt == "tiff" || fmt == "tif") {
+            res = imaging::io::ImageWriter::write_tiff_16bit(filepath, sci_frame);
+        } else {
+            const auto site_snap = observer_site();
+            const auto caps_snap = camera_caps();
+            const auto sinfo = session_.info();
+            imaging::io::FitsMetadata meta;
+            meta.object = target_override.empty() ? (sinfo.target.empty() ? active_target() : sinfo.target) : target_override;
+            meta.observer = sinfo.observer.empty() ? "Sabit Observer" : sinfo.observer;
+            meta.instrument = caps_snap.model.empty() ? sinfo.camera_model : caps_snap.model;
+            meta.site_latitude = site_snap.latitude;
+            meta.site_longitude = site_snap.longitude;
+            meta.site_elevation_m = site_snap.elevation_m;
+            res = imaging::io::FitsWriter::write_fits_16bit(filepath, sci_frame, meta);
+        }
+    }
+
+    if (!res.is_ok()) {
+        SABIT_LOG_ERROR("Snapshot write failed: ", res.error().message);
+        emit_status_message("Snapshot failed: " + res.error().message);
+        return false;
+    }
+
+    SABIT_LOG_INFO("Snapshot saved: ", filepath);
+    if (session_.is_active()) {
+        session_.log_event("Snapshot saved: " + filepath);
+    }
+    emit_status_message("Snapshot saved: " + std::string(fname_buf));
+    return true;
 }
 
 void AppController::on_camera_frame(const core::Frame& frame) {
@@ -984,123 +1269,151 @@ void AppController::on_camera_frame(const core::Frame& frame) {
 
 void AppController::processing_worker() {
     while (pipeline_running_.load()) {
-        core::Frame frame;
-        {
-            std::unique_lock<std::mutex> lock(frame_mutex_);
-            frame_cv_.wait(lock, [this]() {
-                return !pipeline_running_.load() || next_process_frame_.has_value();
-            });
+        try {
+            core::Frame frame;
+            {
+                std::unique_lock<std::mutex> lock(frame_mutex_);
+                frame_cv_.wait(lock, [this]() {
+                    return !pipeline_running_.load() || next_process_frame_.has_value();
+                });
 
-            if (!pipeline_running_.load()) break;
+                if (!pipeline_running_.load()) break;
 
-            if (next_process_frame_.has_value()) {
-                frame = std::move(*next_process_frame_);
-                next_process_frame_.reset();
+                if (next_process_frame_.has_value()) {
+                    frame = std::move(*next_process_frame_);
+                    next_process_frame_.reset();
+                }
             }
-        }
 
-        if (!frame.is_valid()) continue;
+            if (!frame.is_valid()) continue;
 
-        // 1. Submit to AI Thread if AI active (independent copy, non-destructive)
-        if (ai_enabled_.load() && detector_.is_initialized()) {
-            detector_.submit_frame(frame);
-        }
+            // 1. Submit to AI Thread if AI active (independent copy, non-destructive)
+            if (ai_enabled_.load() && detector_.is_initialized()) {
+                detector_.submit_frame(frame);
+            }
 
-        // 3. Calibration pipeline (for preview and stacking)
-        // Make an independent working frame for preview processing so raw frame is preserved
-        core::Frame proc_frame = core::Frame::create_allocated(frame.width, frame.height, frame.channels, frame.bit_depth);
-        proc_frame.seq = frame.seq;
-        proc_frame.exposure_us = frame.exposure_us;
-        proc_frame.gain = frame.gain;
-        proc_frame.sensor_temp_c = frame.sensor_temp_c;
-        proc_frame.timestamp_utc = frame.timestamp_utc;
-        proc_frame.bayer = frame.bayer;
-        proc_frame.binning = frame.binning;
-        proc_frame.source_width = frame.effective_source_width();
-        proc_frame.source_height = frame.effective_source_height();
-        proc_frame.source_fps = frame.source_fps;
-        std::memcpy(proc_frame.pixels.get(), frame.pixels.get(), frame.byte_size());
+            // 3. Calibration pipeline (for preview and stacking)
+            // Make an independent working frame for preview processing so raw frame is preserved
+            core::Frame proc_frame = core::Frame::create_allocated(frame.width, frame.height, frame.channels, frame.bit_depth);
+            if (!proc_frame.is_valid()) continue;
+            proc_frame.seq = frame.seq;
+            proc_frame.exposure_us = frame.exposure_us;
+            proc_frame.gain = frame.gain;
+            proc_frame.sensor_temp_c = frame.sensor_temp_c;
+            proc_frame.timestamp_utc = frame.timestamp_utc;
+            proc_frame.bayer = frame.bayer;
+            proc_frame.binning = frame.binning;
+            proc_frame.source_width = frame.effective_source_width();
+            proc_frame.source_height = frame.effective_source_height();
+            proc_frame.source_fps = frame.source_fps;
+            std::memcpy(proc_frame.pixels.get(), frame.pixels.get(), frame.byte_size());
 
-        calibration_.apply(proc_frame);
+            calibration_.apply(proc_frame);
 
-        // 3b. Demosaic one-shot-colour (Bayer) sensors so colour CCD/CMOS cameras
-        // are previewed, stacked and recorded as RGB instead of a grey mosaic.
-        if (imaging::needs_debayer(proc_frame)) {
-            proc_frame = imaging::debayer_bilinear(proc_frame);
-        }
+            // 3b. Demosaic one-shot-colour (Bayer) sensors so colour CCD/CMOS cameras
+            // are previewed, stacked and recorded as RGB instead of a grey mosaic.
+            if (imaging::needs_debayer(proc_frame)) {
+                proc_frame = imaging::debayer_bilinear(proc_frame);
+            }
 
-        // 4. Stacking pipeline
-        if (stacking_enabled_.load() && stacker_) {
-            proc_frame = stacker_->process_frame(proc_frame);
-        }
+            // 4. Stacking pipeline
+            if (stacking_enabled_.load() && stacker_) {
+                proc_frame = stacker_->process_frame(proc_frame);
+            }
 
-        // 5. Stretch to 8-bit preview using ImageStretcher
-        PreviewData preview{};
-        preview.width = proc_frame.width;
-        preview.height = proc_frame.height;
-        preview.source_width = proc_frame.effective_source_width();
-        preview.source_height = proc_frame.effective_source_height();
-        preview.source_fps = proc_frame.source_fps;
-        preview.seq = frame.seq;
-        preview.exposure_us = frame.exposure_us;
-        preview.gain = frame.gain;
-        preview.sensor_temp_c = frame.sensor_temp_c;
-        preview.actual_fps = measured_fps_.load();
-        preview.timestamp_utc_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            frame.timestamp_utc.time_since_epoch()).count();
+            if (!proc_frame.is_valid()) continue;
 
-        imaging::Histogram hist{};
-        {
-            std::lock_guard<std::mutex> lock(stretcher_mutex_);
-            // Keep proc_frame strictly linear & non-destructive for scientific 16-bit FITS/TIFF recording!
-            // Preview stretch, auto-STF, gamma, CLAHE, sharpen, and invert apply ONLY to stretched8.
-            auto stretched8 = stretcher_.convert_to_preview_8bit(proc_frame, &hist, nullptr);
-            const auto scfg = stretcher_.config();
-            preview.stretch_black_pt = stretcher_.effective_black_norm();
-            preview.stretch_white_pt = stretcher_.effective_white_norm();
-            preview.stretch_gamma = stretcher_.effective_gamma();
-            preview.stretch_enabled = scfg.stretch_enabled;
-            preview.timestamp_frames = scfg.timestamp_frames;
+            // 5. Stretch to 8-bit preview using ImageStretcher
+            PreviewData preview{};
+            preview.width = proc_frame.width;
+            preview.height = proc_frame.height;
+            preview.source_width = proc_frame.effective_source_width();
+            preview.source_height = proc_frame.effective_source_height();
+            preview.source_fps = proc_frame.source_fps;
+            preview.seq = frame.seq;
+            preview.exposure_us = frame.exposure_us;
+            preview.gain = frame.gain;
+            preview.sensor_temp_c = frame.sensor_temp_c;
+            preview.actual_fps = measured_fps_.load();
+            preview.timestamp_utc_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                frame.timestamp_utc.time_since_epoch()).count();
+
+            imaging::Histogram hist{};
+            std::vector<uint8_t> stretched8;
+            imaging::StretchConfig scfg{};
+            {
+                std::lock_guard<std::mutex> lock(stretcher_mutex_);
+                // Keep proc_frame strictly linear & non-destructive for scientific 16-bit FITS/TIFF recording!
+                // Preview stretch, auto-STF, gamma, CLAHE, sharpen, and invert apply ONLY to stretched8.
+                stretched8 = stretcher_.convert_to_preview_8bit(proc_frame, &hist, nullptr);
+                scfg = stretcher_.config();
+                preview.stretch_black_pt = stretcher_.effective_black_norm();
+                preview.stretch_white_pt = stretcher_.effective_white_norm();
+                preview.stretch_gamma = stretcher_.effective_gamma();
+                preview.stretch_enabled = scfg.stretch_enabled;
+                preview.timestamp_frames = scfg.timestamp_frames;
+            }
+
+            // Cache latest raw and processed frames for calibration & non-destructive snapshot
+            {
+                std::lock_guard<std::mutex> slk(snapshot_mutex_);
+                last_raw_frame_ = frame;
+                last_proc_frame_ = proc_frame;
+                last_proc_flip_mode_ = scfg.flip_mode;
+                last_vis_pixels_ = stretched8;
+                last_vis_width_ = proc_frame.width;
+                last_vis_height_ = proc_frame.height;
+                last_vis_channels_ = proc_frame.channels;
+            }
 
             if (is_recording_.load()) {
-                if (record_format_ == "png" || record_format_ == "jpg" || record_format_ == "jpeg" ||
-                    record_format_ == "avi" || record_format_ == "mp4") {
+                std::string fmt;
+                {
+                    std::lock_guard<std::mutex> rlk(record_mutex_);
+                    fmt = record_format_;
+                }
+                if (fmt == "png" || fmt == "jpg" || fmt == "jpeg" ||
+                    fmt == "avi" || fmt == "mp4") {
                     core::Frame vis_frame = core::Frame::create_allocated(
                         proc_frame.width, proc_frame.height, proc_frame.channels, 16);
-                    vis_frame.seq = proc_frame.seq;
-                    vis_frame.exposure_us = proc_frame.exposure_us;
-                    vis_frame.gain = proc_frame.gain;
-                    vis_frame.sensor_temp_c = proc_frame.sensor_temp_c;
-                    vis_frame.binning = proc_frame.binning;
-                    vis_frame.timestamp_utc = proc_frame.timestamp_utc;
-                    vis_frame.source_width = proc_frame.effective_source_width();
-                    vis_frame.source_height = proc_frame.effective_source_height();
-                    vis_frame.source_fps = proc_frame.source_fps;
-                    uint16_t* vdst = vis_frame.pixels.get();
-                    const size_t n = std::min(vis_frame.pixel_count(), stretched8.size());
-                    for (size_t i = 0; i < n; ++i) {
-                        uint16_t v = stretched8[i];
-                        vdst[i] = static_cast<uint16_t>((v << 8) | v);
+                    if (vis_frame.is_valid()) {
+                        vis_frame.seq = proc_frame.seq;
+                        vis_frame.exposure_us = proc_frame.exposure_us;
+                        vis_frame.gain = proc_frame.gain;
+                        vis_frame.sensor_temp_c = proc_frame.sensor_temp_c;
+                        vis_frame.binning = proc_frame.binning;
+                        vis_frame.timestamp_utc = proc_frame.timestamp_utc;
+                        vis_frame.source_width = proc_frame.effective_source_width();
+                        vis_frame.source_height = proc_frame.effective_source_height();
+                        vis_frame.source_fps = proc_frame.source_fps;
+                        uint16_t* vdst = vis_frame.pixels.get();
+                        const size_t n = std::min(vis_frame.pixel_count(), stretched8.size());
+                        for (size_t i = 0; i < n; ++i) {
+                            uint16_t v = stretched8[i];
+                            vdst[i] = static_cast<uint16_t>((v << 8) | v);
+                        }
+                        record_ring_buffer_.push(std::move(vis_frame));
                     }
-                    record_ring_buffer_.push(vis_frame);
                 } else {
                     // Scientific 16-bit FITS / TIFF: linear calibrated/stacked data, only geometric flip applied
                     if (scfg.flip_mode > 0) {
                         core::Frame sci_frame = core::Frame::create_allocated(
                             proc_frame.width, proc_frame.height, proc_frame.channels, proc_frame.bit_depth);
-                        sci_frame.seq = proc_frame.seq;
-                        sci_frame.exposure_us = proc_frame.exposure_us;
-                        sci_frame.gain = proc_frame.gain;
-                        sci_frame.sensor_temp_c = proc_frame.sensor_temp_c;
-                        sci_frame.binning = proc_frame.binning;
-                        sci_frame.bayer = proc_frame.bayer;
-                        sci_frame.timestamp_utc = proc_frame.timestamp_utc;
-                        sci_frame.source_width = proc_frame.effective_source_width();
-                        sci_frame.source_height = proc_frame.effective_source_height();
-                        sci_frame.source_fps = proc_frame.source_fps;
-                        std::memcpy(sci_frame.pixels.get(), proc_frame.pixels.get(), proc_frame.byte_size());
-                        imaging::ImageStretcher::apply_flip_16bit(sci_frame, scfg.flip_mode);
-                        record_ring_buffer_.push(std::move(sci_frame));
+                        if (sci_frame.is_valid()) {
+                            sci_frame.seq = proc_frame.seq;
+                            sci_frame.exposure_us = proc_frame.exposure_us;
+                            sci_frame.gain = proc_frame.gain;
+                            sci_frame.sensor_temp_c = proc_frame.sensor_temp_c;
+                            sci_frame.binning = proc_frame.binning;
+                            sci_frame.bayer = proc_frame.bayer;
+                            sci_frame.timestamp_utc = proc_frame.timestamp_utc;
+                            sci_frame.source_width = proc_frame.effective_source_width();
+                            sci_frame.source_height = proc_frame.effective_source_height();
+                            sci_frame.source_fps = proc_frame.source_fps;
+                            std::memcpy(sci_frame.pixels.get(), proc_frame.pixels.get(), proc_frame.byte_size());
+                            imaging::ImageStretcher::apply_flip_16bit(sci_frame, scfg.flip_mode);
+                            record_ring_buffer_.push(std::move(sci_frame));
+                        }
                     } else {
                         record_ring_buffer_.push(proc_frame);
                     }
@@ -1140,51 +1453,114 @@ void AppController::processing_worker() {
                     preview.rgb_pixels[i * 3 + 2] = val;
                 }
             }
+
+            preview.histogram_256.assign(hist.bins256.begin(), hist.bins256.end());
+            preview.histogram_r.assign(hist.bins256_r.begin(), hist.bins256_r.end());
+            preview.histogram_g.assign(hist.bins256_g.begin(), hist.bins256_g.end());
+            preview.histogram_b.assign(hist.bins256_b.begin(), hist.bins256_b.end());
+
+            if (auto cam = camera_snapshot()) {
+                auto cam_st = cam->status();
+                if (cam_st.actual_fps > 0.1) {
+                    preview.actual_fps = cam_st.actual_fps;
+                }
+                if (preview.source_fps <= 0.1 && cam_st.source_fps > 0.1) {
+                    preview.source_fps = cam_st.source_fps;
+                }
+                if (cam_st.source_width > 0 && cam_st.source_height > 0 && frame.source_width <= 0) {
+                    preview.source_width = cam_st.source_width;
+                    preview.source_height = cam_st.source_height;
+                }
+                preview.source_pixel_format = cam_st.source_pixel_format;
+            }
+
+            preview_slot_.put(std::move(preview));
+        } catch (const std::exception& e) {
+            SABIT_LOG_ERROR("processing_worker caught exception: ", e.what());
+        } catch (...) {
+            SABIT_LOG_ERROR("processing_worker caught unknown exception.");
         }
-
-        preview.histogram_256.assign(hist.bins256.begin(), hist.bins256.end());
-        preview.histogram_r.assign(hist.bins256_r.begin(), hist.bins256_r.end());
-        preview.histogram_g.assign(hist.bins256_g.begin(), hist.bins256_g.end());
-        preview.histogram_b.assign(hist.bins256_b.begin(), hist.bins256_b.end());
-
-        if (camera_) {
-            auto cam_st = camera_->status();
-            if (cam_st.actual_fps > 0.1) {
-                preview.actual_fps = cam_st.actual_fps;
-            }
-            if (preview.source_fps <= 0.1 && cam_st.source_fps > 0.1) {
-                preview.source_fps = cam_st.source_fps;
-            }
-            if (cam_st.source_width > 0 && cam_st.source_height > 0 && frame.source_width <= 0) {
-                preview.source_width = cam_st.source_width;
-                preview.source_height = cam_st.source_height;
-            }
-            preview.source_pixel_format = cam_st.source_pixel_format;
-        }
-
-        preview_slot_.put(std::move(preview));
     }
 }
 
 void AppController::writer_worker() {
     auto last_speed_check = std::chrono::steady_clock::now();
     uint64_t bytes_written_period = 0;
+    uint64_t last_seen_gen = 0;
+    int consecutive_write_errors = 0;
 
     while (pipeline_running_.load()) {
-        auto opt_frame = record_ring_buffer_.pop(std::chrono::milliseconds(50));
-        if (!opt_frame.has_value()) {
-            continue;
-        }
+        try {
+            // Check if UI/controller requested writer finalization on this thread
+            bool need_close = false;
+            {
+                std::lock_guard<std::mutex> lk(writer_close_mutex_);
+                need_close = writer_close_requested_;
+            }
+            if (need_close || (!is_recording_.load() && (avi_writer_ || mp4_writer_))) {
+                close_writers_on_writer_thread();
+                consecutive_write_errors = 0;
+            }
 
-        const auto& frame = *opt_frame;
+            // Enforce wall-clock duration limit even if camera frames temporarily stall
+            if (is_recording_.load()) {
+                int max_dur_sec = 0;
+                std::chrono::steady_clock::time_point rec_start{};
+                {
+                    std::lock_guard<std::mutex> rlk(record_mutex_);
+                    max_dur_sec = record_max_duration_sec_;
+                    rec_start = record_start_steady_;
+                }
+                if (max_dur_sec > 0 && rec_start.time_since_epoch().count() != 0) {
+                    auto elapsed_sec = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - rec_start).count();
+                    if (elapsed_sec >= max_dur_sec) {
+                        stop_recording_impl(false);
+                        continue;
+                    }
+                }
+            }
 
-        if (is_recording_.load()) {
+            auto opt_frame = record_ring_buffer_.pop(std::chrono::milliseconds(50));
+            if (!opt_frame.has_value()) {
+                continue;
+            }
+
+            const auto& frame = *opt_frame;
+            if (!frame.is_valid()) continue;
+
+            if (!is_recording_.load()) {
+                if (avi_writer_ || mp4_writer_) {
+                    close_writers_on_writer_thread();
+                }
+                continue;
+            }
+
+            const uint64_t cur_gen = record_session_gen_.load(std::memory_order_acquire);
+            if (cur_gen != last_seen_gen) {
+                if (avi_writer_ || mp4_writer_) {
+                    close_writers_on_writer_thread();
+                }
+                last_seen_gen = cur_gen;
+                consecutive_write_errors = 0;
+            }
+
+            std::string fmt;
+            int max_dur_sec = 0;
+            std::chrono::steady_clock::time_point rec_start{};
+            {
+                std::lock_guard<std::mutex> rlk(record_mutex_);
+                fmt = record_format_;
+                max_dur_sec = record_max_duration_sec_;
+                rec_start = record_start_steady_;
+            }
+
             std::string ext = "fits";
-            if (record_format_ == "tiff" || record_format_ == "tif") ext = "tif";
-            else if (record_format_ == "png") ext = "png";
-            else if (record_format_ == "jpg" || record_format_ == "jpeg") ext = "jpg";
-            else if (record_format_ == "avi") ext = "avi";
-            else if (record_format_ == "mp4") ext = "mp4";
+            if (fmt == "tiff" || fmt == "tif") ext = "tif";
+            else if (fmt == "png") ext = "png";
+            else if (fmt == "jpg" || fmt == "jpeg") ext = "jpg";
+            else if (fmt == "avi") ext = "avi";
+            else if (fmt == "mp4") ext = "mp4";
             std::string filepath = session_.get_frame_filepath(ext, frame.seq);
 
             const auto site_snap = observer_site();
@@ -1204,124 +1580,124 @@ void AppController::writer_worker() {
                 best_det = *it;
             }
 
-            auto fmt_num = [](double val, int prec, bool show_sign = false) -> std::string {
-                char b[32];
-                if (show_sign) {
-                    std::snprintf(b, sizeof(b), "%+.*f", prec, val);
-                } else {
-                    std::snprintf(b, sizeof(b), "%.*f", prec, val);
-                }
-                return std::string(b);
-            };
-
-            const double eff_pix_scale = (best_det && best_det->pixel_scale_arcsec > 0.0)
-                ? best_det->pixel_scale_arcsec
-                : optics_snap.pixel_scale_arcsec(std::max(1, frame.binning));
-
-            imaging::io::FitsMetadata meta;
-            meta.object = session_.info().target;
-            meta.observer = session_.info().observer;
-            meta.instrument = camera_caps_.model.empty() ? session_.info().camera_model : camera_caps_.model;
-            meta.site_latitude = site_snap.latitude;
-            meta.site_longitude = site_snap.longitude;
-            meta.site_elevation_m = site_snap.elevation_m;
-
-            // Astronomical & Optical FITS header cards (all keys <= 8 chars, values <= 18 chars)
-            const auto cam_st_snap = camera_status();
-            const int src_w = frame.effective_source_width();
-            const int src_h = frame.effective_source_height();
-            const double src_fps = (frame.source_fps > 0.1) ? frame.source_fps : cam_st_snap.source_fps;
-            meta.extra_cards["SRCWIDTH"] = std::to_string(src_w);
-            meta.extra_cards["SRCHEIGT"] = std::to_string(src_h);
-            if (src_fps > 0.1) {
-                meta.extra_cards["SRCFPS"] = fmt_num(src_fps, 2);
-            }
-            if (!cam_st_snap.source_pixel_format.empty()) {
-                meta.extra_cards["SRCFMT"] = cam_st_snap.source_pixel_format.substr(0, 18);
-            }
-            meta.extra_cards["MOONALT"]  = fmt_num(phen.moon.altitude_deg, 4, true);
-            meta.extra_cards["MOONAZ"]   = fmt_num(phen.moon.azimuth_deg, 4);
-            meta.extra_cards["SUNALT"]   = fmt_num(phen.sun.altitude_deg, 4, true);
-            meta.extra_cards["SUNAZ"]    = fmt_num(phen.sun.azimuth_deg, 4);
-            meta.extra_cards["ELONGAT"]  = fmt_num(phen.elongation_deg, 3);
-            meta.extra_cards["ARCV"]     = fmt_num(phen.arcv_deg, 3);
-            meta.extra_cards["DAZ"]      = fmt_num(phen.daz_deg, 3, true);
-            meta.extra_cards["FOCALLEN"] = fmt_num(optics_snap.focal_length_mm, 1);
-            meta.extra_cards["XPIXSZ"]   = fmt_num(optics_snap.pixel_size_um, 2);
-            meta.extra_cards["PIXSCALE"] = fmt_num(eff_pix_scale, 3);
-
-            const auto mt_snap = mount_telemetry();
-            if (mt_snap.connected && mt_snap.valid_coords && !mt_snap.is_st4_or_guider_only) {
-                meta.extra_cards["MOUNT"]  = mt_snap.mount_name.substr(0, 18);
-                meta.extra_cards["TELALT"] = fmt_num(mt_snap.altitude_deg, 4, true);
-                meta.extra_cards["TELAZ"]  = fmt_num(mt_snap.azimuth_deg, 4);
-                meta.extra_cards["TELRA"]  = fmt_num(mt_snap.ra_hours, 4);
-                meta.extra_cards["TELDEC"] = fmt_num(mt_snap.dec_deg, 4, true);
-            }
-
-            if (best_det.has_value()) {
-                meta.extra_cards["AIMODEL"] = best_det->ai_model.substr(0, 18);
-                meta.extra_cards["AICONF"]  = fmt_num(static_cast<double>(best_det->confidence), 4);
-                char bbox_buf[32];
-                std::snprintf(bbox_buf, sizeof(bbox_buf), "%d,%d,%d,%d",
-                    static_cast<int>(std::lround(best_det->x)),
-                    static_cast<int>(std::lround(best_det->y)),
-                    static_cast<int>(std::lround(best_det->width)),
-                    static_cast<int>(std::lround(best_det->height)));
-                meta.extra_cards["AIBBOX"] = std::string(bbox_buf).substr(0, 18);
-                std::string fits_src = (best_det->coord_source == "Measured-PlateSolve")
-                    ? "Meas-PlateSolve"
-                    : best_det->coord_source.substr(0, 18);
-                meta.extra_cards["AICRSRC"] = fits_src;
-                if (best_det->has_measured_coords) {
-                    meta.extra_cards["AIMEASAL"] = fmt_num(best_det->measured_alt_deg, 4, true);
-                    meta.extra_cards["AIMEASAZ"] = fmt_num(best_det->measured_az_deg, 4);
-                    meta.extra_cards["AIRESID"]  = fmt_num(best_det->ephem_residual_arcmin, 2);
-                }
-            }
-
             core::Result<void> res = core::Result<void>::ok();
-            if (record_format_ == "avi") {
-                std::lock_guard<std::mutex> lk(avi_mutex_);
+            if (fmt == "avi") {
                 if (!avi_writer_) {
                     avi_writer_ = std::make_unique<imaging::io::AviWriter>();
-                    std::string avi_path = session_.get_frame_filepath("avi", frame.seq);
                     double fps = measured_fps_.load();
                     if (fps <= 1.0) fps = 30.0;
-                    res = avi_writer_->open(avi_path, frame.width, frame.height, fps);
+                    res = avi_writer_->open(filepath, frame.width, frame.height, fps);
                 }
                 if (res.is_ok() && avi_writer_ && avi_writer_->is_open()) {
                     res = avi_writer_->write_frame(frame);
                 }
-            } else if (record_format_ == "mp4") {
-                std::lock_guard<std::mutex> lk(avi_mutex_);
+            } else if (fmt == "mp4") {
                 if (!mp4_writer_) {
                     mp4_writer_ = std::make_unique<imaging::io::Mp4Writer>();
-                    std::string mp4_path = session_.get_frame_filepath("mp4", frame.seq);
                     double fps = measured_fps_.load();
                     if (fps <= 1.0) fps = 30.0;
-                    res = mp4_writer_->open(mp4_path, frame.width, frame.height, fps);
+                    res = mp4_writer_->open(filepath, frame.width, frame.height, fps);
                 }
                 if (res.is_ok() && mp4_writer_ && mp4_writer_->is_open()) {
                     res = mp4_writer_->write_frame(frame);
                 }
-            } else if (record_format_ == "tiff" || record_format_ == "tif") {
+            } else if (fmt == "tiff" || fmt == "tif") {
                 res = imaging::io::ImageWriter::write_tiff_16bit(filepath, frame);
-            } else if (record_format_ == "png") {
+            } else if (fmt == "png") {
                 res = imaging::io::ImageWriter::write_png(filepath, frame);
-            } else if (record_format_ == "jpg" || record_format_ == "jpeg") {
+            } else if (fmt == "jpg" || fmt == "jpeg") {
                 res = imaging::io::ImageWriter::write_jpg(filepath, frame, 95);
             } else {
+                auto fmt_num = [](double val, int prec, bool show_sign = false) -> std::string {
+                    char b[32];
+                    if (show_sign) {
+                        std::snprintf(b, sizeof(b), "%+.*f", prec, val);
+                    } else {
+                        std::snprintf(b, sizeof(b), "%.*f", prec, val);
+                    }
+                    return std::string(b);
+                };
+
+                const double eff_pix_scale = (best_det && best_det->pixel_scale_arcsec > 0.0)
+                    ? best_det->pixel_scale_arcsec
+                    : optics_snap.pixel_scale_arcsec(std::max(1, frame.binning));
+
+                const auto sinfo = session_.info();
+                const auto caps_snap = camera_caps();
+                const auto cam_st_snap = camera_status();
+
+                imaging::io::FitsMetadata meta;
+                meta.object = sinfo.target;
+                meta.observer = sinfo.observer;
+                meta.instrument = caps_snap.model.empty() ? sinfo.camera_model : caps_snap.model;
+                meta.site_latitude = site_snap.latitude;
+                meta.site_longitude = site_snap.longitude;
+                meta.site_elevation_m = site_snap.elevation_m;
+
+                const int src_w = frame.effective_source_width();
+                const int src_h = frame.effective_source_height();
+                const double src_fps = (frame.source_fps > 0.1) ? frame.source_fps : cam_st_snap.source_fps;
+                meta.extra_cards["SRCWIDTH"] = std::to_string(src_w);
+                meta.extra_cards["SRCHEIGT"] = std::to_string(src_h);
+                if (src_fps > 0.1) {
+                    meta.extra_cards["SRCFPS"] = fmt_num(src_fps, 2);
+                }
+                if (!cam_st_snap.source_pixel_format.empty()) {
+                    meta.extra_cards["SRCFMT"] = cam_st_snap.source_pixel_format.substr(0, 18);
+                }
+                meta.extra_cards["MOONALT"]  = fmt_num(phen.moon.altitude_deg, 4, true);
+                meta.extra_cards["MOONAZ"]   = fmt_num(phen.moon.azimuth_deg, 4);
+                meta.extra_cards["SUNALT"]   = fmt_num(phen.sun.altitude_deg, 4, true);
+                meta.extra_cards["SUNAZ"]    = fmt_num(phen.sun.azimuth_deg, 4);
+                meta.extra_cards["ELONGAT"]  = fmt_num(phen.elongation_deg, 3);
+                meta.extra_cards["ARCV"]     = fmt_num(phen.arcv_deg, 3);
+                meta.extra_cards["DAZ"]      = fmt_num(phen.daz_deg, 3, true);
+                meta.extra_cards["FOCALLEN"] = fmt_num(optics_snap.focal_length_mm, 1);
+                meta.extra_cards["XPIXSZ"]   = fmt_num(optics_snap.pixel_size_um, 2);
+                meta.extra_cards["PIXSCALE"] = fmt_num(eff_pix_scale, 3);
+
+                const auto mt_snap = mount_telemetry();
+                if (mt_snap.connected && mt_snap.valid_coords && !mt_snap.is_st4_or_guider_only) {
+                    meta.extra_cards["MOUNT"]  = mt_snap.mount_name.substr(0, 18);
+                    meta.extra_cards["TELALT"] = fmt_num(mt_snap.altitude_deg, 4, true);
+                    meta.extra_cards["TELAZ"]  = fmt_num(mt_snap.azimuth_deg, 4);
+                    meta.extra_cards["TELRA"]  = fmt_num(mt_snap.ra_hours, 4);
+                    meta.extra_cards["TELDEC"] = fmt_num(mt_snap.dec_deg, 4, true);
+                }
+
+                if (best_det.has_value()) {
+                    meta.extra_cards["AIMODEL"] = best_det->ai_model.substr(0, 18);
+                    meta.extra_cards["AICONF"]  = fmt_num(static_cast<double>(best_det->confidence), 4);
+                    char bbox_buf[32];
+                    std::snprintf(bbox_buf, sizeof(bbox_buf), "%d,%d,%d,%d",
+                        static_cast<int>(std::lround(best_det->x)),
+                        static_cast<int>(std::lround(best_det->y)),
+                        static_cast<int>(std::lround(best_det->width)),
+                        static_cast<int>(std::lround(best_det->height)));
+                    meta.extra_cards["AIBBOX"] = std::string(bbox_buf).substr(0, 18);
+                    std::string fits_src = (best_det->coord_source == "Measured-PlateSolve")
+                        ? "Meas-PlateSolve"
+                        : best_det->coord_source.substr(0, 18);
+                    meta.extra_cards["AICRSRC"] = fits_src;
+                    if (best_det->has_measured_coords) {
+                        meta.extra_cards["AIMEASAL"] = fmt_num(best_det->measured_alt_deg, 4, true);
+                        meta.extra_cards["AIMEASAZ"] = fmt_num(best_det->measured_az_deg, 4);
+                        meta.extra_cards["AIRESID"]  = fmt_num(best_det->ephem_residual_arcmin, 2);
+                    }
+                }
+
                 res = imaging::io::FitsWriter::write_fits_16bit(filepath, frame, meta);
             }
 
             if (res.is_ok()) {
+                consecutive_write_errors = 0;
                 ++frames_recorded_;
                 bytes_written_period += frame.byte_size();
 
                 append_capture_metadata_csv(
                     session_.get_capture_metadata_csv_filepath(),
                     filepath,
+                    fmt,
                     frame,
                     site_snap,
                     optics_snap,
@@ -1329,11 +1705,28 @@ void AppController::writer_worker() {
                     best_det
                 );
 
+                uint64_t det_count = 0;
+                {
+                    std::lock_guard<std::mutex> dlk(det_log_mutex_);
+                    if (detection_logger_) {
+                        det_count = detection_logger_->logged_count();
+                    }
+                }
                 session_.update_counts(
                     frames_captured_.load(),
                     frames_recorded_.load(),
-                    detection_logger_ ? detection_logger_->logged_count() : 0
+                    det_count
                 );
+            } else {
+                ++consecutive_write_errors;
+                SABIT_LOG_ERROR("Recording write error (", fmt, "): ", res.error().message);
+                const bool fatal_container = (fmt == "avi" || fmt == "mp4");
+                if (fatal_container || consecutive_write_errors >= 3) {
+                    std::string err_msg = res.error().message;
+                    stop_recording_impl(false);
+                    emit_status_message("Recording stopped: write error (" + err_msg + ")");
+                    continue;
+                }
             }
 
             // Periodic manifest write every 5 seconds (FR-17)
@@ -1353,13 +1746,23 @@ void AppController::writer_worker() {
                 last_speed_check = now;
             }
 
-            // Target frame limit check
-            int target = target_record_count_.load();
-            if (target > 0 && static_cast<int>(frames_recorded_.load()) >= target) {
-                stop_recording();
+            // Target frame or duration limit check
+            const int target = target_record_count_.load();
+            const bool frame_limit_hit = (target > 0 && static_cast<int>(frames_recorded_.load()) >= target);
+            const bool time_limit_hit = (max_dur_sec > 0 && rec_start.time_since_epoch().count() != 0 &&
+                std::chrono::duration_cast<std::chrono::seconds>(now - rec_start).count() >= max_dur_sec);
+            if (frame_limit_hit || time_limit_hit) {
+                stop_recording_impl(false);
             }
+        } catch (const std::exception& e) {
+            SABIT_LOG_ERROR("writer_worker caught exception: ", e.what());
+        } catch (...) {
+            SABIT_LOG_ERROR("writer_worker caught unknown exception.");
         }
     }
+
+    // Always finalize video writers on writer_thread_ before exit
+    close_writers_on_writer_thread();
 }
 
 std::optional<PreviewData> AppController::get_latest_preview() {
@@ -1369,17 +1772,30 @@ std::optional<PreviewData> AppController::get_latest_preview() {
     return preview_slot_.get_latest();
 }
 
+std::optional<core::Frame> AppController::latest_raw_frame() const {
+    if (!camera_connected_.load()) {
+        return std::nullopt;
+    }
+    std::lock_guard<std::mutex> lk(snapshot_mutex_);
+    if (!last_raw_frame_.is_valid()) {
+        return std::nullopt;
+    }
+    return last_raw_frame_;
+}
+
 SystemStatus AppController::get_system_status() {
     SystemStatus st{};
     bool conn = camera_connected_.load();
-    if (camera_) {
-        auto cam_st = camera_->status();
+    auto cam = camera_snapshot();
+    if (cam) {
+        auto cam_st = cam->status();
         if (cam_st.is_connected || cam_st.is_streaming) conn = true;
         st.actual_fps = (cam_st.actual_fps > 0.1) ? cam_st.actual_fps : measured_fps_.load();
         st.frames_dropped = cam_st.frames_dropped_hw + record_ring_buffer_.dropped_count();
-        st.camera_name = camera_caps_.model;
+        const auto caps_snap = cam->caps();
+        st.camera_name = caps_snap.model;
         if (st.camera_name.empty()) {
-            st.camera_name = (camera_caps_.driver == "sim") ? "SIMULATOR" : "KAMERA";
+            st.camera_name = (caps_snap.driver == "sim") ? "SIMULATOR" : "KAMERA";
         }
     } else {
         st.actual_fps = 0.0;
@@ -1411,6 +1827,7 @@ SystemStatus AppController::get_system_status() {
 void AppController::append_capture_metadata_csv(
     const std::string& csv_path,
     const std::string& media_filepath,
+    const std::string& format_name,
     const core::Frame& frame,
     const astro::Site& site,
     const astro::OpticsConfig& optics,
@@ -1454,7 +1871,7 @@ void AppController::append_capture_metadata_csv(
     out << ts << ","
         << frame.seq << ","
         << fname << ","
-        << record_format_ << ","
+        << format_name << ","
         << frame.width << ","
         << frame.height << ","
         << src_w << ","
@@ -1719,7 +2136,7 @@ std::string AppController::active_bbox_coord_source() const {
 }
 
 std::vector<mount::MountId> AppController::enumerate_mounts(bool force_rescan) {
-    std::lock_guard<std::mutex> lk(mount_mutex_);
+    std::lock_guard<std::mutex> lk(mount_enum_mutex_);
     if (!force_rescan && !cached_mounts_.empty()) {
         return cached_mounts_;
     }

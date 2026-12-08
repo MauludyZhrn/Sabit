@@ -42,6 +42,7 @@
 #include <QFileInfo>
 #include <QMetaObject>
 #include <QPointer>
+#include <QStandardPaths>
 #include <algorithm>
 #include <filesystem>
 #include <iostream>
@@ -79,15 +80,24 @@ MainWindow::MainWindow(app::AppController& controller, QWidget* parent)
         camera_panel_->set_disconnected();
     }
 
-    // Connect status message callback
-    controller_.set_status_message_callback([this](const std::string& msg) {
-        QMetaObject::invokeMethod(this, [this, msg]() {
-            if (video_widget_) video_widget_->show_toast(QString::fromStdString(msg));
-            if (!controller_.camera_status().is_connected) {
-                on_camera_disconnected();
-            }
-        }, Qt::QueuedConnection);
-    });
+    // Connect status message callback (lifetime-safe across window teardown)
+    {
+        QPointer<MainWindow> self(this);
+        auto alive = alive_flag_;
+        controller_.set_status_message_callback([self, alive](const std::string& msg) {
+            if (!alive || !alive->load()) return;
+            QMetaObject::invokeMethod(qApp, [self, alive, msg]() {
+                if (!alive || !alive->load() || !self) return;
+                if (self->video_widget_) {
+                    self->video_widget_->show_toast(QString::fromStdString(msg));
+                }
+                if (self->camera_panel_ && self->camera_panel_->is_camera_connected() &&
+                    !self->controller_.camera_status().is_connected) {
+                    self->on_camera_disconnected();
+                }
+            }, Qt::QueuedConnection);
+        });
+    }
 
     // 30 FPS update timer (approx 33 ms)
     update_timer_ = new QTimer(this);
@@ -110,7 +120,8 @@ MainWindow::MainWindow(app::AppController& controller, QWidget* parent)
     QString app_dir = QCoreApplication::applicationDirPath();
     std::string model_p = (app_dir + "/models/hilal/yolov8s/hilal_yolov8s_640.onnx").toStdString();
     std::string manifest_p = (app_dir + "/models/manifest.json").toStdString();
-    if (!std::filesystem::exists(model_p)) {
+    std::error_code fs_ec;
+    if (!std::filesystem::exists(model_p, fs_ec)) {
         model_p = "models/hilal/yolov8s/hilal_yolov8s_640.onnx";
         manifest_p = "models/manifest.json";
     }
@@ -118,7 +129,7 @@ MainWindow::MainWindow(app::AppController& controller, QWidget* parent)
     if (!ai_init_res.is_ok()) {
         // Fallback to legacy model path if v2 deployment directory is absent
         std::string legacy_p = (app_dir + "/models/hilal_v1.onnx").toStdString();
-        if (!std::filesystem::exists(legacy_p)) legacy_p = "models/hilal_v1.onnx";
+        if (!std::filesystem::exists(legacy_p, fs_ec)) legacy_p = "models/hilal_v1.onnx";
         controller_.init_ai(legacy_p, manifest_p);
     }
     load_persisted_settings();
@@ -160,6 +171,10 @@ MainWindow::~MainWindow() {
     if (alive_flag_) {
         alive_flag_->store(false);
     }
+    if (update_timer_) {
+        update_timer_->stop();
+    }
+    controller_.set_status_message_callback(nullptr);
 }
 
 QIcon MainWindow::get_asset_icon(const QString& filename) const {
@@ -260,10 +275,12 @@ void MainWindow::create_menus() {
     act_lang_en_ = m_lang_->addAction(tr_str("lang_en"), this, [this]() {
         Translator::instance().set_language(Language::English);
         retranslate_ui();
+        save_persisted_settings();
     });
     act_lang_id_ = m_lang_->addAction(tr_str("lang_id"), this, [this]() {
         Translator::instance().set_language(Language::Indonesian);
         retranslate_ui();
+        save_persisted_settings();
     });
 
     m_view_->addSeparator();
@@ -692,6 +709,9 @@ void MainWindow::create_toolbars() {
     limit_type_combo_->setToolTip(is_id ? "Kondisi batas perekaman" : "Acquisition limit mode");
     connect(limit_type_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
         if (limit_val_spin_) limit_val_spin_->setEnabled(idx != 2);
+        if (status_bar_) {
+            status_bar_->set_record_target(idx == 0 && limit_val_spin_ ? limit_val_spin_->value() : 0);
+        }
     });
     hbox->addWidget(limit_type_combo_, 0, Qt::AlignVCenter);
 
@@ -767,10 +787,20 @@ void MainWindow::create_toolbars() {
     btn_ai_toggle_->setMinimumWidth(112);
     update_ai_toolbar_button(AiButtonState::Off);
     connect(btn_ai_toggle_, &QToolButton::clicked, this, [this]() {
+        bool is_id_ai = (Translator::instance().language() == Language::Indonesian);
         if (current_ai_state_ == AiButtonState::Off) {
+            if (!controller_.is_ai_ready()) {
+                update_ai_toolbar_button(AiButtonState::Off);
+                if (video_widget_) {
+                    video_widget_->show_toast(is_id_ai
+                        ? "Model AI tidak tersedia — periksa folder models/"
+                        : "AI model unavailable — check models/ folder");
+                }
+                return;
+            }
             update_ai_toolbar_button(AiButtonState::Loading);
             controller_.enable_ai(true);
-            update_ai_toolbar_button(AiButtonState::On);
+            update_ai_toolbar_button(controller_.is_ai_enabled() ? AiButtonState::On : AiButtonState::Off);
         } else {
             controller_.enable_ai(false);
             update_ai_toolbar_button(AiButtonState::Off);
@@ -922,6 +952,7 @@ void MainWindow::setup_central_layout() {
     // Connect signals
     connect(ephemeris_panel_, &EphemerisPanel::request_site_change, this, [this](const astro::Site& site) {
         controller_.set_observer_site(site);
+        has_cached_eph_times_ = false;
         auto now = core::Clock::now_utc();
         auto phen = controller_.calculate_ephemeris(now);
         auto times = controller_.calculate_ephemeris_times(now);
@@ -931,6 +962,7 @@ void MainWindow::setup_central_layout() {
         if (status_bar_) {
             status_bar_->update_ephemeris_badge(site.latitude, site.longitude, phen.moon.altitude_deg);
         }
+        save_persisted_settings();
         video_widget_->show_toast(QString("Lokasi: %1").arg(QString::fromStdString(site.name)));
     });
 
@@ -1304,17 +1336,22 @@ void MainWindow::process_offline_stack(const QStringList& file_paths) {
     }
 
     core::Frame stacked = stack_res.value();
+    if (!stacked.is_valid() || stacked.width <= 0 || stacked.height <= 0) {
+        processing_panel_->set_offline_status(tr_str("offline_stack_error"));
+        video_widget_->show_toast(tr_str("offline_stack_error"));
+        return;
+    }
 
     // 1. Render to viewport
-    std::vector<uint8_t> rgb_data(stacked.width * stacked.height * 3, 0);
-    size_t total_px = static_cast<size_t>(stacked.width) * static_cast<size_t>(stacked.height);
+    const size_t total_px = static_cast<size_t>(stacked.width) * static_cast<size_t>(stacked.height);
+    std::vector<uint8_t> rgb_data(total_px * 3, 0);
     for (size_t i = 0; i < total_px; ++i) {
         if (stacked.channels == 1) {
             uint8_t v = static_cast<uint8_t>(stacked.pixels[i] >> 8);
             rgb_data[i * 3 + 0] = v;
             rgb_data[i * 3 + 1] = v;
             rgb_data[i * 3 + 2] = v;
-        } else {
+        } else if (stacked.channels >= 3) {
             rgb_data[i * 3 + 0] = static_cast<uint8_t>(stacked.pixels[i * 3 + 0] >> 8);
             rgb_data[i * 3 + 1] = static_cast<uint8_t>(stacked.pixels[i * 3 + 1] >> 8);
             rgb_data[i * 3 + 2] = static_cast<uint8_t>(stacked.pixels[i * 3 + 2] >> 8);
@@ -1324,7 +1361,7 @@ void MainWindow::process_offline_stack(const QStringList& file_paths) {
 
     // 2. Auto-save stacked result
     if (!controller_.is_session_active()) {
-        controller_.start_session("Semarang", "OfflineStack", "Sabit Observer");
+        controller_.start_session(controller_.observer_site().name, "OfflineStack", "Sabit Observer");
     }
     std::string out_path = controller_.session().info().folder_path + "/stacked_result_" + std::to_string(frames.size()) + "frames.fits";
     imaging::io::FitsMetadata meta;
@@ -1343,15 +1380,17 @@ void MainWindow::on_open_capture_folder() {
     std::string folder_path = controller_.captures_dir();
     if (controller_.is_session_active()) {
         std::string cap_sub = controller_.session().get_captures_dir();
-        if (std::filesystem::exists(cap_sub)) {
+        std::error_code ec;
+        if (!cap_sub.empty() && std::filesystem::exists(cap_sub, ec)) {
             folder_path = cap_sub;
         } else {
             folder_path = controller_.session_info().folder_path;
         }
     }
     try {
-        std::filesystem::create_directories(folder_path);
-        std::string abs_path = std::filesystem::absolute(folder_path).string();
+        std::error_code ec;
+        std::filesystem::create_directories(folder_path, ec);
+        std::string abs_path = std::filesystem::absolute(folder_path, ec).string();
         QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(abs_path)));
         bool is_id = (Translator::instance().language() == Language::Indonesian);
         video_widget_->show_toast(is_id ? "Membuka Folder Tangkapan" : "Opening Capture Folder");
@@ -1382,7 +1421,8 @@ void MainWindow::on_delete_capture_clicked() {
     std::string folder_path = controller_.is_session_active()
         ? controller_.session().get_captures_dir()
         : controller_.captures_dir();
-    if (!std::filesystem::exists(folder_path) && controller_.is_session_active()) {
+    std::error_code fs_ec;
+    if (!std::filesystem::exists(folder_path, fs_ec) && controller_.is_session_active()) {
         folder_path = controller_.session_info().folder_path;
     }
 
@@ -1433,7 +1473,8 @@ void MainWindow::on_plate_solve_clicked() {
 
     bool used_real_camera_stars = false;
     auto preview_opt = controller_.get_latest_preview();
-    if (preview_opt.has_value() && preview_opt->width > 0 && preview_opt->height > 0) {
+    if (preview_opt.has_value() && preview_opt->width > 0 && preview_opt->height > 0 &&
+        preview_opt->rgb_pixels.size() >= static_cast<size_t>(preview_opt->width) * static_cast<size_t>(preview_opt->height) * 3ULL) {
         const auto& p = *preview_opt;
         solve_frame = core::Frame::create_allocated(p.width, p.height, 1, 16);
         size_t total_px = static_cast<size_t>(p.width) * static_cast<size_t>(p.height);
@@ -1598,17 +1639,22 @@ void MainWindow::on_import_onyx_clicked() {
     QStringList migrated_keys;
     QStringList discarded_keys;
 
-    if (obj.contains("camera_exposure")) {
-        camera::CameraSettings s;
-        s.exposure_us = static_cast<int64_t>(obj["camera_exposure"].toDouble(33333));
-        controller_.apply_camera_settings(s);
-        migrated_keys << "camera_exposure (exposure_us)";
-    }
-    if (obj.contains("camera_gain")) {
-        camera::CameraSettings s;
-        s.gain = obj["camera_gain"].toDouble(100.0);
-        controller_.apply_camera_settings(s);
-        migrated_keys << "camera_gain (gain)";
+    {
+        camera::CameraSettings merged;
+        bool has_cam_setting = false;
+        if (obj.contains("camera_exposure")) {
+            merged.exposure_us = static_cast<int64_t>(obj["camera_exposure"].toDouble(33333));
+            migrated_keys << "camera_exposure (exposure_us)";
+            has_cam_setting = true;
+        }
+        if (obj.contains("camera_gain")) {
+            merged.gain = obj["camera_gain"].toDouble(100.0);
+            migrated_keys << "camera_gain (gain)";
+            has_cam_setting = true;
+        }
+        if (has_cam_setting) {
+            controller_.apply_camera_settings(merged);
+        }
     }
     if (obj.contains("observer_lat") && obj.contains("observer_lon")) {
         auto site = astro::Site::create("Imported Sabit Site",
@@ -1784,6 +1830,7 @@ void MainWindow::on_camera_disconnected() {
 }
 
 void MainWindow::disconnect_camera_async() {
+    if (is_disconnecting_camera_.exchange(true)) return;
     // Immediately put UI in clean blank state so user sees instant response
     if (video_widget_) {
         video_widget_->clear_frame();
@@ -1794,28 +1841,37 @@ void MainWindow::disconnect_camera_async() {
     if (camera_panel_) {
         camera_panel_->set_disconnected();
     }
+    last_preview_version_ = 0;
 
-    std::thread([this]() {
+    QPointer<MainWindow> self(this);
+    auto alive = alive_flag_;
+    std::thread([this, self, alive]() {
         controller_.disconnect_camera();
-        QMetaObject::invokeMethod(this, [this]() {
-            rebuild_cameras_menu();
+        if (!alive || !alive->load()) return;
+        QMetaObject::invokeMethod(qApp, [self, alive]() {
+            if (!alive || !alive->load() || !self) return;
+            self->is_disconnecting_camera_.store(false);
+            self->rebuild_cameras_menu();
         }, Qt::QueuedConnection);
     }).detach();
 }
 
 void MainWindow::connect_camera_async(const camera::CameraId& cam) {
-    if (is_connecting_camera_.load()) return;
-    is_connecting_camera_.store(true);
+    if (is_connecting_camera_.exchange(true)) return;
 
     bool is_id = (Translator::instance().language() == Language::Indonesian);
     if (video_widget_) {
         video_widget_->show_toast(QString(is_id ? "Menghubungkan ke %1..." : "Connecting to %1...").arg(QString::fromStdString(cam.name)));
     }
 
-    std::thread([this, cam]() {
+    QPointer<MainWindow> self(this);
+    auto alive = alive_flag_;
+    std::thread([this, self, alive, cam]() {
         auto res = controller_.connect_camera(cam);
-        QMetaObject::invokeMethod(this, [this, cam, res]() {
-            handle_camera_connected(cam, res);
+        if (!alive || !alive->load()) return;
+        QMetaObject::invokeMethod(qApp, [self, alive, cam, res]() {
+            if (!alive || !alive->load() || !self) return;
+            self->handle_camera_connected(cam, res);
         }, Qt::QueuedConnection);
     }).detach();
 }
@@ -1945,11 +2001,35 @@ void MainWindow::on_connect_camera_clicked() {
 void MainWindow::on_start_session_clicked() {
     SessionDialog dlg(this);
     if (dlg.exec() == QDialog::Accepted) {
-        bool ok = controller_.start_session(dlg.location(), dlg.target(), dlg.observer());
+        const std::string loc_name = dlg.location();
+        // Match preset coordinates if the user chose a known Indonesian site; otherwise preserve current observer coordinates
+        astro::Site updated_site = controller_.observer_site();
+        bool matched_preset = false;
+        const QString loc_q = QString::fromStdString(loc_name).trimmed();
+        for (const auto& preset : astro::Site::indonesian_presets()) {
+            if (QString::fromStdString(preset.name).compare(loc_q, Qt::CaseInsensitive) == 0) {
+                updated_site = preset;
+                matched_preset = true;
+                break;
+            }
+        }
+        if (!matched_preset && !loc_name.empty()) {
+            updated_site.name = loc_name;
+        }
+        controller_.set_observer_site(updated_site);
+        has_cached_eph_times_ = false;
+        save_persisted_settings();
+
+        bool ok = controller_.start_session(updated_site.name, dlg.target(), dlg.observer());
         if (ok) {
-            auto site = astro::Site::create(dlg.location(), -6.9932, 110.4203);
-            if (site.is_ok()) {
-                controller_.set_observer_site(site.value());
+            auto now = core::Clock::now_utc();
+            auto phen = controller_.calculate_ephemeris(now);
+            auto times = controller_.calculate_ephemeris_times(now);
+            if (ephemeris_panel_) {
+                ephemeris_panel_->update_ephemeris(updated_site, phen, times);
+            }
+            if (status_bar_) {
+                status_bar_->update_ephemeris_badge(updated_site.latitude, updated_site.longitude, phen.moon.altitude_deg);
             }
             bool is_id = (Translator::instance().language() == Language::Indonesian);
             video_widget_->show_toast(is_id ? "Sesi Observasi Dimulai" : "Observation Session Started");
@@ -1979,6 +2059,12 @@ void MainWindow::on_configure_capture_clicked() {
         }
         controller_.set_active_target(new_target.toStdString());
         controller_.set_captures_dir(dlg.selected_captures_dir().toStdString());
+        save_persisted_settings();
+
+        if (!controller_.camera_status().is_connected) {
+            if (video_widget_) video_widget_->show_toast(tr_str("select_camera_hint"));
+            return;
+        }
 
         int l_type = dlg.limit_type();
         if (l_type == 0) { // Single frame snapshot
@@ -1990,19 +2076,27 @@ void MainWindow::on_configure_capture_clicked() {
         if (fmt_str.startsWith(".")) fmt_str.remove(0, 1);
         std::string fmt = fmt_str.toLower().toStdString();
 
-        int count = dlg.frame_count();
+        int count = -1;
+        int max_duration_sec = 0;
         if (l_type == 1) { // Unlimited
+            count = -1;
             if (limit_type_combo_) limit_type_combo_->setCurrentIndex(2);
         } else if (l_type == 2) { // Frames
+            count = dlg.frame_count();
             if (limit_type_combo_) limit_type_combo_->setCurrentIndex(0);
             if (limit_val_spin_) limit_val_spin_->setValue(count);
-        } else if (l_type == 3) { // Time limit
+        } else if (l_type == 3) { // Time limit (wall-clock seconds)
+            count = -1;
+            max_duration_sec = dlg.time_limit_seconds();
             if (limit_type_combo_) limit_type_combo_->setCurrentIndex(1);
-            if (limit_val_spin_) limit_val_spin_->setValue(dlg.time_limit_seconds());
+            if (limit_val_spin_) limit_val_spin_->setValue(max_duration_sec);
         }
 
-        status_bar_->set_record_target(count > 0 ? count : 100);
-        controller_.start_recording(fmt, count, new_target.toStdString());
+        status_bar_->set_record_target(count > 0 ? count : 0);
+        if (!controller_.start_recording(fmt, count, new_target.toStdString(), max_duration_sec)) {
+            if (btn_record_) btn_record_->setChecked(false);
+            return;
+        }
 
         bool is_id = (Translator::instance().language() == Language::Indonesian);
         btn_record_->setChecked(true);
@@ -2030,18 +2124,23 @@ void MainWindow::on_record_clicked() {
         if (fmt_str.startsWith(".")) fmt_str.remove(0, 1);
         std::string fmt = fmt_str.toLower().toStdString();
 
-        int count = 100;
+        int count = -1;
+        int max_duration_sec = 0;
         int limit_idx = limit_type_combo_->currentIndex();
         if (limit_idx == 0) { // Frames
             count = limit_val_spin_->value();
-        } else if (limit_idx == 1) { // Seconds
-            count = limit_val_spin_->value() * 30; // Approx 30 fps
+        } else if (limit_idx == 1) { // Seconds (real wall-clock duration)
+            count = -1;
+            max_duration_sec = limit_val_spin_->value();
         } else { // Unlimited
             count = -1;
         }
 
-        status_bar_->set_record_target(count > 0 ? count : 100);
-        controller_.start_recording(fmt, count, target);
+        status_bar_->set_record_target(count > 0 ? count : 0);
+        if (!controller_.start_recording(fmt, count, target, max_duration_sec)) {
+            btn_record_->setChecked(false);
+            return;
+        }
 
         bool is_id = (Translator::instance().language() == Language::Indonesian);
         btn_record_->setChecked(true);
@@ -2088,12 +2187,17 @@ void MainWindow::on_snapshot_clicked() {
     if (fmt_str.startsWith(".")) fmt_str.remove(0, 1);
     std::string fmt = fmt_str.toLower().toStdString();
 
-    int snap_count = (fmt == "mp4" || fmt == "avi") ? 30 : 1;
-    controller_.start_recording(fmt, snap_count, target);
+    // Non-destructive single-frame snapshot (never aborts an active recording!)
+    const bool ok = controller_.capture_single_snapshot(fmt, target);
     bool is_id = (Translator::instance().language() == Language::Indonesian);
-    video_widget_->show_toast(QString(is_id ? "Tersimpan: Quick Capture %1 [%2]" : "Saved: Quick Capture %1 [%2]")
-        .arg(format_combo_->currentText().toUpper())
-        .arg(target_str));
+    if (ok) {
+        QString used_fmt = (fmt == "mp4" || fmt == "avi") ? QString(".FITS") : format_combo_->currentText().toUpper();
+        video_widget_->show_toast(QString(is_id ? "Tersimpan: Snapshot %1 [%2]" : "Saved: Snapshot %1 [%2]")
+            .arg(used_fmt)
+            .arg(target_str));
+    } else {
+        video_widget_->show_toast(is_id ? "Snapshot gagal: menunggu frame kamera" : "Snapshot failed: waiting for camera frame");
+    }
 }
 
 void MainWindow::on_export_diagnostic_clicked() {
@@ -2141,11 +2245,13 @@ void MainWindow::on_check_updates_clicked(bool silent_startup) {
 }
 
 void MainWindow::load_persisted_settings() {
-    QString app_dir = QCoreApplication::applicationDirPath();
-    QStringList candidates = {
-        app_dir + "/settings.json",
-        "settings.json"
-    };
+    const QString cfg_dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    const QString app_dir = QCoreApplication::applicationDirPath();
+    QStringList candidates;
+    if (!cfg_dir.isEmpty()) {
+        candidates << (cfg_dir + "/settings.json");
+    }
+    candidates << (app_dir + "/settings.json") << "settings.json";
 
     QString target_path;
     for (const auto& p : candidates) {
@@ -2181,16 +2287,26 @@ void MainWindow::load_persisted_settings() {
         if (!out_d.isEmpty()) controller_.set_captures_dir(out_d.toStdString());
     }
 
-    // 2. Site / Observer location
+    // 2. Site / Observer location (preserves timezone offset & refraction)
     if (root.contains("site") && root["site"].isObject()) {
         QJsonObject s_obj = root["site"].toObject();
         std::string s_name = s_obj["preset"].toString("Semarang").toStdString();
         double lat = s_obj["latitude"].toDouble(-6.9932);
         double lon = s_obj["longitude"].toDouble(110.4203);
         double elev = s_obj["elevation_m"].toDouble(50.0);
-        auto site_res = astro::Site::create(s_name, lat, lon, elev, 7.0, true);
+        double tz_offset = 7.0;
+        if (s_obj.contains("timezone_offset_hours")) {
+            tz_offset = s_obj["timezone_offset_hours"].toDouble(7.0);
+        } else {
+            const QString tz_name = s_obj["timezone"].toString();
+            if (tz_name.contains("Makassar") || tz_name.contains("WITA")) tz_offset = 8.0;
+            else if (tz_name.contains("Jayapura") || tz_name.contains("WIT")) tz_offset = 9.0;
+        }
+        bool refr = s_obj.contains("refraction") ? s_obj["refraction"].toBool(true) : true;
+        auto site_res = astro::Site::create(s_name, lat, lon, elev, tz_offset, refr);
         if (site_res.is_ok()) {
             controller_.set_observer_site(site_res.value());
+            has_cached_eph_times_ = false;
         }
     }
 
@@ -2243,11 +2359,16 @@ void MainWindow::load_persisted_settings() {
         }
     }
 
-    // 5. General & Update checker settings (including persisted theme)
+    // 5. General & Update checker settings (including persisted theme & language)
     if (root.contains("general") && root["general"].isObject()) {
         QJsonObject gen_obj = root["general"].toObject();
         if (gen_obj.contains("auto_check_updates")) {
             auto_check_updates_ = gen_obj["auto_check_updates"].toBool(true);
+        }
+        if (gen_obj.contains("language")) {
+            const QString lang = gen_obj["language"].toString("en").toLower();
+            Translator::instance().set_language(lang == "id" ? Language::Indonesian : Language::English);
+            retranslate_ui();
         }
         if (gen_obj.contains("theme")) {
             const QString theme = gen_obj["theme"].toString("dark");
@@ -2289,7 +2410,10 @@ void MainWindow::save_persisted_settings() {
     site["latitude"] = s.latitude;
     site["longitude"] = s.longitude;
     site["elevation_m"] = s.elevation_m;
-    site["timezone"] = "Asia/Jakarta";
+    site["timezone_offset_hours"] = s.timezone_offset_hours;
+    if (std::abs(s.timezone_offset_hours - 8.0) < 0.1) site["timezone"] = "Asia/Makassar";
+    else if (std::abs(s.timezone_offset_hours - 9.0) < 0.1) site["timezone"] = "Asia/Jayapura";
+    else site["timezone"] = "Asia/Jakarta";
     site["refraction"] = s.refraction;
     root["site"] = site;
 
@@ -2335,11 +2459,15 @@ void MainWindow::save_persisted_settings() {
         }
     }
 
-    QString app_dir = QCoreApplication::applicationDirPath();
-    QStringList targets = {
-        app_dir + "/settings.json",
-        "settings.json"
-    };
+    const QString cfg_dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    const QString app_dir = QCoreApplication::applicationDirPath();
+    QStringList targets;
+    if (!cfg_dir.isEmpty()) {
+        QDir().mkpath(cfg_dir);
+        targets << (cfg_dir + "/settings.json");
+    }
+    // Also attempt portable copy in application directory (silently skipped if installed under read-only Program Files)
+    targets << (app_dir + "/settings.json");
 
     QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Indented);
     for (const auto& p : targets) {
@@ -2429,6 +2557,10 @@ void MainWindow::on_open_settings_clicked() {
         }
         controller_.set_ai_conf_threshold(static_cast<float>(dlg.selected_ai_conf()));
         controller_.enable_stack_alignment(dlg.selected_align_enabled());
+        if (processing_panel_) {
+            processing_panel_->set_align_enabled(dlg.selected_align_enabled());
+        }
+        has_cached_eph_times_ = false;
 
         QString new_cap_dir = dlg.selected_capture_dir();
         if (!new_cap_dir.isEmpty()) {
@@ -2472,7 +2604,7 @@ void MainWindow::on_about_clicked() {
     if (is_id) {
         QMessageBox::about(this, "Tentang Sabit",
             "<h3>Sabit \xe2\x80\x94 Presisi Otomatis Pengamatan Hilal</h3>"
-            "<p><b>Versi 1.2.5</b> (Native C++20 / Qt 6.8)</p>"
+            "<p><b>Versi 1.2.6</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Aplikasi observasi dan pembuktian rukyatul hilal terintegrasi dengan pemrosesan citra 16-bit, "
             "<i>plate solving</i> astrometri bintang, kontrol <b>ASCOM Telescope Mount</b>, kalkulasi astronomi toposentrik presisi, "
             "dan deteksi kecerdasan buatan (<i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i>) berkoordinat Alt/Az nyata.</p>"
@@ -2485,7 +2617,7 @@ void MainWindow::on_about_clicked() {
     } else {
         QMessageBox::about(this, "About Sabit",
             "<h3>Sabit \xe2\x80\x94 Automated Precision for Lunar Sighting</h3>"
-            "<p><b>Version 1.2.5</b> (Native C++20 / Qt 6.8)</p>"
+            "<p><b>Version 1.2.6</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Integrated lunar crescent (<i>hilal</i>) sighting application featuring 16-bit astronomical image processing, "
             "astrometric star plate solving, <b>ASCOM Telescope Mount</b> integration, precision topocentric ephemeris calculations, "
             "and <i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i> AI detection with auditable Alt/Az telemetry.</p>"
@@ -2499,39 +2631,41 @@ void MainWindow::on_about_clicked() {
 }
 
 void MainWindow::on_timer_tick() {
-    // 1. Video Preview
-    auto preview_opt = controller_.get_latest_preview();
-    if (preview_opt.has_value()) {
-        const auto& p = *preview_opt;
-        video_widget_->update_frame(p.rgb_pixels, p.width, p.height);
-        video_widget_->set_show_timestamp(p.timestamp_frames);
-        histogram_widget_->update_histogram_rgb(p.histogram_r, p.histogram_g, p.histogram_b, p.histogram_256);
-        histogram_widget_->set_stretch_state(p.stretch_black_pt, p.stretch_white_pt, p.stretch_gamma, p.stretch_enabled);
+    // 1. Video Preview (only copy/upload when a genuinely new frame version arrived)
+    const uint64_t cur_ver = controller_.preview_version();
+    if (cur_ver != 0 && cur_ver != last_preview_version_) {
+        auto preview_opt = controller_.get_latest_preview();
+        if (preview_opt.has_value()) {
+            last_preview_version_ = cur_ver;
+            const auto& p = *preview_opt;
+            video_widget_->update_frame(p.rgb_pixels, p.width, p.height);
+            video_widget_->set_show_timestamp(p.timestamp_frames);
+            histogram_widget_->update_histogram_rgb(p.histogram_r, p.histogram_g, p.histogram_b, p.histogram_256);
+            histogram_widget_->set_stretch_state(p.stretch_black_pt, p.stretch_white_pt, p.stretch_gamma, p.stretch_enabled);
 
-        auto cam_st = controller_.camera_status();
-        if (cam_st.capture_width <= 0) cam_st.capture_width = p.width;
-        if (cam_st.capture_height <= 0) cam_st.capture_height = p.height;
-        if (cam_st.source_width <= 0) cam_st.source_width = p.source_width;
-        if (cam_st.source_height <= 0) cam_st.source_height = p.source_height;
-        if (cam_st.source_fps <= 0.1) cam_st.source_fps = p.source_fps;
-        if (cam_st.source_pixel_format.empty()) cam_st.source_pixel_format = p.source_pixel_format;
-        camera_panel_->update_readback(cam_st, p.exposure_us, p.gain, 1);
+            auto cam_st = controller_.camera_status();
+            if (cam_st.capture_width <= 0) cam_st.capture_width = p.width;
+            if (cam_st.capture_height <= 0) cam_st.capture_height = p.height;
+            if (cam_st.source_width <= 0) cam_st.source_width = p.source_width;
+            if (cam_st.source_height <= 0) cam_st.source_height = p.source_height;
+            if (cam_st.source_fps <= 0.1) cam_st.source_fps = p.source_fps;
+            if (cam_st.source_pixel_format.empty()) cam_st.source_pixel_format = p.source_pixel_format;
+            camera_panel_->update_readback(cam_st, p.exposure_us, p.gain, 1);
 
-        video_widget_->update_hud_info(
-            p.exposure_us, p.gain, p.sensor_temp_c, p.actual_fps, 1,
-            p.source_width, p.source_height, p.source_fps,
-            QString::fromStdString(p.source_pixel_format)
-        );
-    } else {
-        auto cam_st = controller_.camera_status();
-        if (!cam_st.is_connected) {
-            if (!video_widget_->is_empty()) {
-                video_widget_->clear_frame();
-            }
-            histogram_widget_->clear();
-            if (camera_panel_ && camera_panel_->is_camera_connected()) {
-                camera_panel_->set_disconnected();
-            }
+            video_widget_->update_hud_info(
+                p.exposure_us, p.gain, p.sensor_temp_c, p.actual_fps, 1,
+                p.source_width, p.source_height, p.source_fps,
+                QString::fromStdString(p.source_pixel_format)
+            );
+        }
+    } else if (!controller_.camera_status().is_connected) {
+        last_preview_version_ = 0;
+        if (!video_widget_->is_empty()) {
+            video_widget_->clear_frame();
+        }
+        histogram_widget_->clear();
+        if (camera_panel_ && camera_panel_->is_camera_connected()) {
+            camera_panel_->set_disconnected();
         }
     }
 
@@ -2539,15 +2673,33 @@ void MainWindow::on_timer_tick() {
     auto dets = controller_.get_latest_overlay(500);
     video_widget_->update_detections(dets);
 
-    // 3. Ephemeris (calculate real-time)
+    // 3. Ephemeris (calculate real-time position; cache sunset/moonset/ijtima per site + local date)
     static int eph_counter = 0;
     if (++eph_counter >= 8) { // update every ~250ms for smooth real-time clock & sky tracking
         eph_counter = 0;
         auto now = core::Clock::now_utc();
         auto site = controller_.observer_site();
         auto phen = controller_.calculate_ephemeris(now);
-        auto times = controller_.calculate_ephemeris_times(now);
-        ephemeris_panel_->update_ephemeris(site, phen, times);
+
+        const auto local_tp = now + std::chrono::minutes(static_cast<int>(std::round(site.timezone_offset_hours * 60.0)));
+        const std::time_t local_tt = std::chrono::system_clock::to_time_t(local_tp);
+        std::tm local_tm{};
+#if defined(_WIN32)
+        gmtime_s(&local_tm, &local_tt);
+#else
+        gmtime_r(&local_tt, &local_tm);
+#endif
+        char eph_key_buf[128];
+        std::snprintf(eph_key_buf, sizeof(eph_key_buf), "%04d-%02d-%02d|%.4f|%.4f|%.1f|%.2f",
+                      local_tm.tm_year + 1900, local_tm.tm_mon + 1, local_tm.tm_mday,
+                      site.latitude, site.longitude, site.elevation_m, site.timezone_offset_hours);
+        const std::string eph_key(eph_key_buf);
+        if (!has_cached_eph_times_ || cached_eph_key_ != eph_key) {
+            cached_eph_times_ = controller_.calculate_ephemeris_times(now);
+            cached_eph_key_ = eph_key;
+            has_cached_eph_times_ = true;
+        }
+        ephemeris_panel_->update_ephemeris(site, phen, cached_eph_times_);
         if (status_bar_) {
             status_bar_->update_ephemeris_badge(site.latitude, site.longitude, phen.moon.altitude_deg);
         }

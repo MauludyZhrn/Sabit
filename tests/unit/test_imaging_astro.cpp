@@ -1,4 +1,5 @@
 #include <iostream>
+#include <fstream>
 #include <vector>
 #include <string>
 #include <cmath>
@@ -853,6 +854,83 @@ void test_hilal_stf_unlinked_gradient_and_enhancements() {
     TEST_ASSERT(!enh_out.empty() && enh_out[0] < 160, "Chroma-safe 10-bit CLAHE must not blow up dark RGB pixels");
 }
 
+// 19. v1.2.6 Rukyat Hilal Audit Regression Tests
+void test_v126_audit_regressions() {
+    // 1. FITS DATE-OBS must NOT be truncated to 18 characters (must keep full 24-char ISO-8601 UTC timestamp)
+    {
+        Frame f = Frame::create_allocated(16, 16, 1, 16);
+        f.timestamp_utc = Clock::now_utc();
+        FitsMetadata m;
+        m.object = "Hilal Audit";
+        const std::string p = "test_v126_dateobs.fits";
+        auto wres = FitsWriter::write_fits_16bit(p, f, m);
+        TEST_ASSERT(wres.is_ok(), "v1.2.6 FITS write should succeed");
+        std::ifstream ifs(p, std::ios::binary);
+        std::string hdr(2880, '\0');
+        ifs.read(hdr.data(), 2880);
+        ifs.close();
+        std::filesystem::remove(p);
+
+        auto pos = hdr.find("DATE-OBS=");
+        TEST_ASSERT(pos != std::string::npos, "DATE-OBS card must exist");
+        std::string card = hdr.substr(pos, 80);
+        auto q1 = card.find('\'');
+        auto q2 = (q1 != std::string::npos) ? card.find('\'', q1 + 1) : std::string::npos;
+        TEST_ASSERT(q1 != std::string::npos && q2 != std::string::npos, "DATE-OBS must be quoted");
+        std::string val = card.substr(q1 + 1, q2 - q1 - 1);
+        while (!val.empty() && val.back() == ' ') val.pop_back();
+        TEST_ASSERT(val.size() >= 20 && val.back() == 'Z', "DATE-OBS must preserve full ISO-8601 UTC timestamp ending in Z");
+    }
+
+    // 2. CalibrationProcessor must safely ignore channel-mismatched MasterDark (1-ch dark on 3-ch RGB)
+    {
+        Frame dark_mono = Frame::create_allocated(32, 32, 1, 16);
+        std::fill_n(dark_mono.pixels.get(), 32 * 32, static_cast<uint16_t>(500));
+        auto md = CalibrationProcessor::create_master_dark({dark_mono});
+        TEST_ASSERT(md.is_ok(), "Create mono master dark");
+
+        CalibrationProcessor cal;
+        cal.set_master_dark(md.value());
+
+        Frame rgb = Frame::create_allocated(32, 32, 3, 16);
+        std::fill_n(rgb.pixels.get(), 32 * 32 * 3, static_cast<uint16_t>(10000));
+        cal.apply(rgb); // Must NOT crash or corrupt RGB buffer
+        TEST_ASSERT(rgb.pixels[0] == 10000 && rgb.pixels[32 * 32 * 3 - 1] == 10000,
+                    "Channel-mismatched MasterDark must be safely skipped");
+    }
+
+    // 3. PlateSolver must honestly reject unmatched star patterns (never return fake Orion solution)
+    {
+        Frame fake = Frame::create_allocated(320, 240, 1, 16);
+        std::fill_n(fake.pixels.get(), 320 * 240, static_cast<uint16_t>(500));
+        // Paint 5 collinear/grid spots that do not match Orion reference triangles
+        const int coords[5][2] = {{40, 40}, {100, 40}, {160, 40}, {220, 40}, {280, 40}};
+        for (const auto& c : coords) {
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    fake.pixels[(c[1] + dy) * 320 + (c[0] + dx)] = 50000;
+                }
+            }
+        }
+        PlateSolveConfig cfg;
+        cfg.focal_length_mm = 400.0;
+        cfg.pixel_size_um = 3.75;
+        auto sol = PlateSolver::solve(fake, cfg);
+        TEST_ASSERT(!sol.solved, "PlateSolver must reject non-matching starfield instead of faking success");
+    }
+
+    // 4. find_moonset must place Moon upper limb at true topocentric horizon (no double-parallax error)
+    {
+        Site jkt = Site::indonesian_presets()[0];
+        auto ms_tp = EphemerisCalculator::find_moonset(jkt, 2026, 3, 19);
+        auto phen = EphemerisCalculator::compute_phenomena(jkt, ms_tp);
+        double dip_deg = (1.76 * std::sqrt(std::max(0.0, jkt.elevation_m))) / 60.0;
+        double expected_h0 = -(0.5667 + 0.2725 * phen.moon.parallax_deg + dip_deg);
+        TEST_ASSERT(std::abs(phen.moon.geometric_alt_deg - expected_h0) < 0.08,
+                    "Moon topocentric geometric altitude at moonset must match -(0.5667 + 0.2725*hp + dip)");
+    }
+}
+
 int main() {
     std::cout << "========================================================\n";
     std::cout << " Sabit Batch 2: Imaging & Astro Unit Test Suite\n";
@@ -876,6 +954,7 @@ int main() {
     RUN_TEST(test_debayer_bilinear_and_pattern_shift);
     RUN_TEST(test_optics_and_bbox_alt_az_projection);
     RUN_TEST(test_hilal_stf_unlinked_gradient_and_enhancements);
+    RUN_TEST(test_v126_audit_regressions);
 
     std::cout << "========================================================\n";
     std::cout << " Summary: " << g_tests_passed << " passed, " << g_tests_failed << " failed.\n";

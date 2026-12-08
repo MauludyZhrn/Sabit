@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <exception>
 #include <clocale>
+#include <memory>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -33,12 +34,12 @@ int main(int argc, char* argv[]) {
     std::setlocale(LC_NUMERIC, "C");
     QLocale::setDefault(QLocale::c());
 
-    try {
-        QApplication app(argc, argv);
-        app.setOrganizationName("Sabit");
-        app.setApplicationName("Sabit Observation System");
-        app.setApplicationVersion("1.2.5");
+    QApplication app(argc, argv);
+    app.setOrganizationName("Sabit");
+    app.setApplicationName("Sabit Observation System");
+    app.setApplicationVersion("1.2.6");
 
+    try {
         QString app_dir = QCoreApplication::applicationDirPath();
 
         // 1. Set Application Window Icon (resolved via applicationDirPath)
@@ -61,7 +62,7 @@ int main(int argc, char* argv[]) {
         if (!QFile::exists(splash_path)) {
             splash_path = "assets/splash.png";
         }
-        QSplashScreen* splash = nullptr;
+        std::unique_ptr<QSplashScreen> splash;
         if (QFile::exists(splash_path)) {
             QPixmap splash_pix(splash_path);
             if (!splash_pix.isNull()) {
@@ -75,7 +76,7 @@ int main(int argc, char* argv[]) {
                     splash_pix = splash_pix.scaledToHeight(max_h, Qt::SmoothTransformation);
                 }
 
-                splash = new QSplashScreen(splash_pix, Qt::WindowStaysOnTopHint | Qt::FramelessWindowHint);
+                splash = std::make_unique<QSplashScreen>(splash_pix, Qt::WindowStaysOnTopHint | Qt::FramelessWindowHint);
                 splash->setAttribute(Qt::WA_TranslucentBackground);
                 QFont splash_font("Segoe UI", 9, QFont::Medium);
                 splash_font.setStyleHint(QFont::SansSerif);
@@ -122,8 +123,7 @@ int main(int argc, char* argv[]) {
 
         if (splash) {
             splash->finish(&window);
-            delete splash;
-            splash = nullptr;
+            splash.reset();
         }
 
         return app.exec();

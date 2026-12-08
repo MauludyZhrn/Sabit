@@ -13,6 +13,7 @@ namespace sabit::camera {
 namespace {
 constexpr uint32_t QHYCCD_SUCCESS_CODE = 0;
 std::mutex g_qhy_sdk_mutex;
+HMODULE g_qhy_module = nullptr;
 bool g_qhy_resource_initialized = false;
 } // namespace
 
@@ -41,23 +42,27 @@ bool QhyCamera::load_sdk() {
         exe_dir.parent_path() / ".onyx_ref" / "Onyx_Test" / "qhyccd.dll"
     };
 
-    HMODULE mod = nullptr;
-    for (const auto& cand : candidates) {
-        std::error_code ec;
-        if (std::filesystem::exists(cand, ec)) {
-            auto parent = std::filesystem::absolute(cand, ec).parent_path();
-            if (!parent.empty()) {
-                SetDllDirectoryA(parent.string().c_str());
+    // Keep a single process-wide HMODULE loaded via LOAD_WITH_ALTERED_SEARCH_PATH (no SetDllDirectoryA race,
+    // and avoids FreeLibrary resetting global QHY/libusb state while g_qhy_resource_initialized is true).
+    HMODULE mod = g_qhy_module;
+    if (!mod) {
+        for (const auto& cand : candidates) {
+            std::error_code ec;
+            if (std::filesystem::exists(cand, ec) && !ec) {
+                auto abs_path = std::filesystem::absolute(cand, ec);
+                if (!ec) {
+                    mod = LoadLibraryExA(abs_path.string().c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+                    if (mod) break;
+                }
             }
-            mod = LoadLibraryA(cand.string().c_str());
-            if (mod) break;
+        }
+        if (!mod) {
+            mod = LoadLibraryA("qhyccd.dll");
+        }
+        if (mod) {
+            g_qhy_module = mod;
         }
     }
-
-    if (!mod) {
-        mod = LoadLibraryA("qhyccd.dll");
-    }
-    SetDllDirectoryA(NULL);
 
     if (!mod) {
         SABIT_LOG_WARN("QHYCCD SDK DLL (qhyccd.dll) not found.");
@@ -98,12 +103,9 @@ bool QhyCamera::load_sdk() {
 }
 
 void QhyCamera::unload_sdk() {
-    if (dll_handle_) {
-        // Note: Do not call ReleaseQHYCCDResource() here as it resets global libusb handles across active instances
-        resource_initialized_ = false;
-        FreeLibrary(reinterpret_cast<HMODULE>(dll_handle_));
-        dll_handle_ = nullptr;
-    }
+    // Keep process-wide g_qhy_module resident once initialized so libusb/QHYCCD state stays intact
+    resource_initialized_ = false;
+    dll_handle_ = nullptr;
 }
 
 int QhyCamera::get_connected_camera_count(const std::string& dll_path) {
@@ -151,20 +153,22 @@ core::Result<CameraCaps> QhyCamera::open(const CameraId& id) {
         return core::Result<CameraCaps>::err(core::ErrorCode::Busy, "QHYCCD Camera already open");
     }
 
-    if (!load_sdk()) {
-        return core::Result<CameraCaps>::err(core::ErrorCode::DriverMissing, "qhyccd.dll could not be loaded");
-    }
-
+    uint32_t num_cams = 0;
     {
         std::lock_guard<std::mutex> sdk_lk(g_qhy_sdk_mutex);
+        if (!load_sdk()) {
+            return core::Result<CameraCaps>::err(core::ErrorCode::DriverMissing, "qhyccd.dll could not be loaded");
+        }
         if (!g_qhy_resource_initialized) {
-            p_InitQHYCCDResource();
+            if (p_InitQHYCCDResource() != QHYCCD_SUCCESS_CODE) {
+                return core::Result<CameraCaps>::err(core::ErrorCode::HardwareError, "InitQHYCCDResource failed");
+            }
             g_qhy_resource_initialized = true;
         }
         resource_initialized_ = true;
+        num_cams = p_ScanQHYCCD();
     }
 
-    uint32_t num_cams = p_ScanQHYCCD();
     if (num_cams == 0 || num_cams == 0xFFFFFFFFU) {
         return core::Result<CameraCaps>::err(core::ErrorCode::NotFound, "No QHYCCD cameras physically connected on USB bus");
     }
@@ -278,9 +282,10 @@ core::Result<CameraCaps> QhyCamera::open(const CameraId& id) {
         }
     }
 
-    // Configure initial baseline parameters matching qhyccd.py
+    // Configure initial baseline parameters clamped to camera capabilities
+    const double init_gain = std::clamp(100.0, caps_.min_gain, caps_.max_gain);
     active_settings_.exposure_us = 100000; // 100 ms
-    active_settings_.gain = 100.0;
+    active_settings_.gain = init_gain;
     active_settings_.binning = 1;
     active_settings_.bit_depth = 16;
 
@@ -288,10 +293,12 @@ core::Result<CameraCaps> QhyCamera::open(const CameraId& id) {
         p_SetQHYCCDParam(cam_handle_, QHY_CONTROL_USBTRAFFIC, 50.0);
         p_SetQHYCCDParam(cam_handle_, QHY_CONTROL_TRANSFERBIT, 16.0);
         p_SetQHYCCDParam(cam_handle_, QHY_CONTROL_EXPOSURE, 100000.0);
-        p_SetQHYCCDParam(cam_handle_, QHY_CONTROL_GAIN, 100.0);
+        p_SetQHYCCDParam(cam_handle_, QHY_CONTROL_GAIN, init_gain);
     }
     if (p_SetQHYCCDBitsMode) {
-        p_SetQHYCCDBitsMode(cam_handle_, 16);
+        if (p_SetQHYCCDBitsMode(cam_handle_, 16) == QHYCCD_SUCCESS_CODE) {
+            bpp_ = 16;
+        }
     }
     if (p_SetQHYCCDBinMode) {
         p_SetQHYCCDBinMode(cam_handle_, 1, 1);
@@ -347,11 +354,14 @@ core::Result<CameraSettings> QhyCamera::apply(const CameraSettings& settings) {
         if (settings.auto_exposure.has_value()) active_settings_.auto_exposure = settings.auto_exposure;
         if (settings.exposure_us.has_value()) active_settings_.exposure_us = std::clamp<int64_t>(*settings.exposure_us, 1, 3600000000LL);
         if (settings.auto_gain.has_value()) active_settings_.auto_gain = settings.auto_gain;
-        if (settings.gain.has_value()) active_settings_.gain = std::clamp(*settings.gain, 0.0, 1000.0);
+        if (settings.gain.has_value()) active_settings_.gain = std::clamp(*settings.gain, caps_.min_gain, caps_.max_gain);
         if (settings.wb_red.has_value()) active_settings_.wb_red = settings.wb_red;
         if (settings.wb_blue.has_value()) active_settings_.wb_blue = settings.wb_blue;
+        if (settings.binning.has_value()) active_settings_.binning = settings.binning;
+        if (settings.bit_depth.has_value()) active_settings_.bit_depth = settings.bit_depth;
+        if (settings.cooler.has_value()) active_settings_.cooler = settings.cooler;
 
-        // Coalesce pending commands so rapid slider drags never block the UI thread
+        // Coalesce pending commands without dropping previously queued fields
         while (!cmd_queue_.empty()) {
             auto stale = std::move(cmd_queue_.front());
             cmd_queue_.pop();
@@ -359,7 +369,7 @@ core::Result<CameraSettings> QhyCamera::apply(const CameraSettings& settings) {
                 stale.promise->set_value(core::Result<CameraSettings>::ok(active_settings_));
             }
         }
-        cmd_queue_.push(Command{settings, nullptr});
+        cmd_queue_.push(Command{active_settings_, nullptr});
         return core::Result<CameraSettings>::ok(active_settings_);
     } else {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -388,10 +398,7 @@ core::Result<CameraSettings> QhyCamera::execute_apply_hardware(const CameraSetti
 
     // 2. Gain
     if (req.gain.has_value() && p_SetQHYCCDParam) {
-        double g = *req.gain;
-        if (g < 0.0 || g > 1000.0) {
-            return core::Result<CameraSettings>::err(core::ErrorCode::OutOfRange, "Gain out of valid range");
-        }
+        double g = std::clamp(*req.gain, caps_.min_gain, caps_.max_gain);
         p_SetQHYCCDParam(cam_handle_, QHY_CONTROL_GAIN, g);
         active_settings_.gain = g;
     }
@@ -406,40 +413,34 @@ core::Result<CameraSettings> QhyCamera::execute_apply_hardware(const CameraSetti
         active_settings_.wb_blue = req.wb_blue;
     }
 
-    // 4. Bit Depth (8-bit or 16-bit) — only reconfigure USB resolution if bit depth actually changed
-    if (req.bit_depth.has_value()) {
-        int bd = (*req.bit_depth == 8) ? 8 : 16;
-        if (static_cast<uint32_t>(bd) != bpp_) {
-            bpp_ = static_cast<uint32_t>(bd);
-            if (p_SetQHYCCDParam) {
-                p_SetQHYCCDParam(cam_handle_, QHY_CONTROL_TRANSFERBIT, static_cast<double>(bd));
-            }
-            if (p_SetQHYCCDBitsMode) {
-                p_SetQHYCCDBitsMode(cam_handle_, bpp_);
-            }
-            if (p_SetQHYCCDResolution) {
-                p_SetQHYCCDResolution(cam_handle_, 0, 0, roi_w_, roi_h_);
-            }
-        }
-        active_settings_.bit_depth = bd;
-    }
+    // 4 & 5. Bit Depth & Hardware Binning (pause live stream around format/ROI changes)
+    const bool bpp_change = req.bit_depth.has_value() && (static_cast<uint32_t>((*req.bit_depth == 8) ? 8 : 16) != bpp_);
+    const int req_bin = req.binning.has_value() ? std::clamp(*req.binning, 1, 4) : active_settings_.binning.value_or(1);
+    const uint32_t target_w = std::max<uint32_t>(1, max_w_ / static_cast<uint32_t>(req_bin));
+    const uint32_t target_h = std::max<uint32_t>(1, max_h_ / static_cast<uint32_t>(req_bin));
+    const bool bin_change = req.binning.has_value() && (target_w != roi_w_ || target_h != roi_h_);
 
-    // 5. Hardware Binning (1x1, 2x2, 3x3, 4x4) — only reconfigure ROI if binning actually changed
-    if (req.binning.has_value()) {
-        int bin = std::clamp(*req.binning, 1, 4);
-        uint32_t target_w = std::max<uint32_t>(1, max_w_ / static_cast<uint32_t>(bin));
-        uint32_t target_h = std::max<uint32_t>(1, max_h_ / static_cast<uint32_t>(bin));
-        if (target_w != roi_w_ || target_h != roi_h_) {
-            if (p_SetQHYCCDBinMode) {
-                p_SetQHYCCDBinMode(cam_handle_, static_cast<uint32_t>(bin), static_cast<uint32_t>(bin));
-            }
+    if (bpp_change || bin_change) {
+        const bool was_streaming = is_streaming_.load();
+        if (was_streaming && p_StopQHYCCDLive) p_StopQHYCCDLive(cam_handle_);
+        if (bpp_change) {
+            int bd = (*req.bit_depth == 8) ? 8 : 16;
+            bpp_ = static_cast<uint32_t>(bd);
+            if (p_SetQHYCCDParam) p_SetQHYCCDParam(cam_handle_, QHY_CONTROL_TRANSFERBIT, static_cast<double>(bd));
+            if (p_SetQHYCCDBitsMode) p_SetQHYCCDBitsMode(cam_handle_, bpp_);
+            active_settings_.bit_depth = bd;
+        }
+        if (bin_change) {
+            if (p_SetQHYCCDBinMode) p_SetQHYCCDBinMode(cam_handle_, static_cast<uint32_t>(req_bin), static_cast<uint32_t>(req_bin));
             roi_w_ = target_w;
             roi_h_ = target_h;
-            if (p_SetQHYCCDResolution) {
-                p_SetQHYCCDResolution(cam_handle_, 0, 0, roi_w_, roi_h_);
-            }
+            active_settings_.binning = req_bin;
         }
-        active_settings_.binning = bin;
+        if (p_SetQHYCCDResolution) p_SetQHYCCDResolution(cam_handle_, 0, 0, roi_w_, roi_h_);
+        if (was_streaming && p_BeginQHYCCDLive) p_BeginQHYCCDLive(cam_handle_);
+    } else {
+        if (req.bit_depth.has_value()) active_settings_.bit_depth = (*req.bit_depth == 8) ? 8 : 16;
+        if (req.binning.has_value()) active_settings_.binning = req_bin;
     }
 
     // 6. TEC Cooler
@@ -481,6 +482,9 @@ core::Result<void> QhyCamera::start(FrameCallback on_frame) {
     if (is_streaming_.load()) {
         return core::Result<void>::ok();
     }
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
 
     frame_callback_ = std::move(on_frame);
     is_streaming_.store(true);
@@ -493,10 +497,9 @@ core::Result<void> QhyCamera::start(FrameCallback on_frame) {
 }
 
 void QhyCamera::stop() {
-    if (is_streaming_.exchange(false)) {
-        if (worker_thread_.joinable()) {
-            worker_thread_.join();
-        }
+    is_streaming_.store(false);
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
     }
 }
 
@@ -505,7 +508,11 @@ bool QhyCamera::try_reconnect() {
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (!is_streaming_.load()) return false;
         SABIT_LOG_INFO("[QHYCCD Reconnect] Attempt ", attempt + 1, " after ", delays_sec[attempt], "s...");
-        std::this_thread::sleep_for(std::chrono::seconds(delays_sec[attempt]));
+        const int slices = delays_sec[attempt] * 20;
+        for (int s = 0; s < slices; ++s) {
+            if (!is_streaming_.load()) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
 
         if (!is_streaming_.load()) return false;
 
@@ -561,8 +568,10 @@ void QhyCamera::camera_worker_loop() {
             }
         }
 
-        // 2. Ensure raw buffer is large enough for GetQHYCCDLiveFrame
-        size_t required_bytes = static_cast<size_t>(roi_w_) * static_cast<size_t>(roi_h_) * 4;
+        // 2. Ensure raw buffer is large enough for 16-bit RGB (6 bytes/pixel) and full max sensor size
+        size_t required_bytes = std::max<size_t>(
+            static_cast<size_t>(max_w_) * static_cast<size_t>(max_h_) * 6,
+            static_cast<size_t>(roi_w_) * static_cast<size_t>(roi_h_) * 6);
         if (p_GetQHYCCDMemLength) {
             uint32_t sdk_len = p_GetQHYCCDMemLength(cam_handle_);
             if (sdk_len > required_bytes && sdk_len < 512ULL * 1024ULL * 1024ULL) {
@@ -582,20 +591,26 @@ void QhyCamera::camera_worker_loop() {
             ? p_GetQHYCCDLiveFrame(cam_handle_, &w, &h, &bpp, &channels, raw_buffer.data())
             : 0xFFFFFFFFU;
 
-        if (ret == QHYCCD_SUCCESS_CODE && w > 0 && h > 0) {
+        if (ret == QHYCCD_SUCCESS_CODE && w > 0 && h > 0 && w <= 32768 && h <= 32768) {
             int out_ch = (channels == 3) ? 3 : 1;
+            const size_t total_samples = static_cast<size_t>(w) * static_cast<size_t>(h) * static_cast<size_t>(out_ch);
+            const size_t bytes_needed = total_samples * ((bpp == 16) ? sizeof(uint16_t) : 1ULL);
+            if (bytes_needed > raw_buffer.size()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                continue;
+            }
             core::Frame frame = core::Frame::create_allocated(
                 static_cast<int>(w),
                 static_cast<int>(h),
                 out_ch,
                 16
             );
+            if (!frame.is_valid()) continue;
             frame.seq = ++seq;
             const int bin_val = active_settings_.binning.value_or(1);
             frame.binning = bin_val;
             frame.bayer = (bin_val > 1 || out_ch == 3) ? core::BayerPattern::None : caps_.bayer;
 
-            size_t total_samples = static_cast<size_t>(w) * static_cast<size_t>(h) * static_cast<size_t>(out_ch);
             uint16_t* dst = frame.pixels.get();
 
             if (bpp == 16) {

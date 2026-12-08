@@ -46,6 +46,7 @@ private:
 
     // Slew target state (protected by mutex_)
     bool slew_active_{false};
+    bool slew_is_equatorial_{false};
     double target_alt_deg_{0.0};
     double target_az_deg_{0.0};
     double target_ra_hours_{0.0};

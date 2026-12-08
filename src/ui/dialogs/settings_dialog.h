@@ -77,6 +77,8 @@ private:
     QDoubleSpinBox* lat_spin_{nullptr};
     QDoubleSpinBox* lon_spin_{nullptr};
     QDoubleSpinBox* elev_spin_{nullptr};
+    double site_tz_offset_{7.0};
+    std::string custom_site_name_;
 
     // Tab 4: Astro Criteria
     QComboBox* criteria_combo_{nullptr};

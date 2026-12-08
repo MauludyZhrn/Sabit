@@ -24,10 +24,17 @@ public:
     void flush();
 
     [[nodiscard]] static const char* csv_header();
-    [[nodiscard]] size_t logged_count() const { return logged_count_; }
-    [[nodiscard]] std::string path() const { return csv_path_; }
+    [[nodiscard]] size_t logged_count() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return logged_count_;
+    }
+    [[nodiscard]] std::string path() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return csv_path_;
+    }
 
 private:
+    void close_unlocked();
     void ensure_header();
 
     std::string csv_path_;

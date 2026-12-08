@@ -7,10 +7,13 @@
 #include <QPushButton>
 #include <QLabel>
 #include <atomic>
+#include <memory>
 #include <thread>
 #include "src/app/app_controller.h"
 
 namespace sabit::ui {
+
+struct HttpAbortHandle;
 
 class ExportDialog : public QDialog {
     Q_OBJECT
@@ -31,6 +34,7 @@ private:
     QPushButton* export_btn_{nullptr};
     QPushButton* email_btn_{nullptr};
     std::atomic<bool> send_in_progress_{false};
+    std::shared_ptr<HttpAbortHandle> abort_handle_;
     std::thread send_thread_;
 };
 

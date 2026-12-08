@@ -68,7 +68,7 @@ void CameraPanel::create_exposure_ui() {
     layout->addWidget(res_readback_lbl_);
 
     connect(resolution_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
-        if (updating_ui_ || !is_connected_ || idx < 0) return;
+        if (is_updating_ui() || !is_connected_ || idx < 0) return;
         if (apply_debounce_timer_ && apply_debounce_timer_->isActive()) {
             apply_debounce_timer_->stop();
         }
@@ -140,21 +140,21 @@ void CameraPanel::create_exposure_ui() {
     layout->addLayout(row3);
 
     connect(lx_mode_chk_, &QCheckBox::toggled, this, [this](bool lx) {
-        updating_ui_ = true;
+        UiGuard guard(updating_ui_depth_);
         int cur = exp_slider_->value();
         int max_ms = lx ? 60000 : 2000;
         exp_slider_->setRange(1, max_ms);
         exp_slider_->setTickInterval(lx ? 5000 : 200);
         exp_slider_->setValue(std::clamp(cur, 1, max_ms));
-        updating_ui_ = false;
     });
 
     connect(exp_slider_, &QSlider::valueChanged, this, [this](int v) {
-        if (updating_ui_) return;
-        updating_ui_ = true;
-        exp_spin_->setValue(static_cast<double>(v));
-        quick_picks_combo_->setCurrentIndex(0);
-        updating_ui_ = false;
+        if (is_updating_ui()) return;
+        {
+            UiGuard guard(updating_ui_depth_);
+            exp_spin_->setValue(static_cast<double>(v));
+            quick_picks_combo_->setCurrentIndex(0);
+        }
         on_controls_edited();
     });
 
@@ -166,31 +166,33 @@ void CameraPanel::create_exposure_ui() {
     });
 
     connect(exp_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double val_ms) {
-        if (updating_ui_) return;
-        updating_ui_ = true;
-        if (val_ms > 2000.0 && !lx_mode_chk_->isChecked()) {
-            lx_mode_chk_->setChecked(true);
-            exp_slider_->setRange(1, 60000);
-            exp_slider_->setTickInterval(5000);
-        }
-        exp_slider_->setValue(std::clamp(static_cast<int>(std::round(val_ms)), exp_slider_->minimum(), exp_slider_->maximum()));
-        updating_ui_ = false;
-        on_controls_edited();
-    });
-
-    connect(quick_picks_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
-        if (updating_ui_ || idx <= 0) return;
-        double preset_ms = quick_picks_combo_->itemData(idx).toDouble();
-        if (preset_ms > 0.0) {
-            updating_ui_ = true;
-            if (preset_ms > 2000.0 && !lx_mode_chk_->isChecked()) {
+        if (is_updating_ui()) return;
+        {
+            UiGuard guard(updating_ui_depth_);
+            if (val_ms > 2000.0 && !lx_mode_chk_->isChecked()) {
                 lx_mode_chk_->setChecked(true);
                 exp_slider_->setRange(1, 60000);
                 exp_slider_->setTickInterval(5000);
             }
-            exp_spin_->setValue(preset_ms);
-            exp_slider_->setValue(std::clamp(static_cast<int>(std::round(preset_ms)), exp_slider_->minimum(), exp_slider_->maximum()));
-            updating_ui_ = false;
+            exp_slider_->setValue(std::clamp(static_cast<int>(std::round(val_ms)), exp_slider_->minimum(), exp_slider_->maximum()));
+        }
+        on_controls_edited();
+    });
+
+    connect(quick_picks_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (is_updating_ui() || idx <= 0) return;
+        double preset_ms = quick_picks_combo_->itemData(idx).toDouble();
+        if (preset_ms > 0.0) {
+            {
+                UiGuard guard(updating_ui_depth_);
+                if (preset_ms > 2000.0 && !lx_mode_chk_->isChecked()) {
+                    lx_mode_chk_->setChecked(true);
+                    exp_slider_->setRange(1, 60000);
+                    exp_slider_->setTickInterval(5000);
+                }
+                exp_spin_->setValue(preset_ms);
+                exp_slider_->setValue(std::clamp(static_cast<int>(std::round(preset_ms)), exp_slider_->minimum(), exp_slider_->maximum()));
+            }
             emit_current_settings();
         }
     });
@@ -372,10 +374,11 @@ void CameraPanel::create_gain_wb_ui() {
 
     // Connections
     connect(gain_slider_, &QSlider::valueChanged, this, [this](int v) {
-        if (updating_ui_) return;
-        updating_ui_ = true;
-        gain_spin_->setValue(static_cast<double>(v));
-        updating_ui_ = false;
+        if (is_updating_ui()) return;
+        {
+            UiGuard guard(updating_ui_depth_);
+            gain_spin_->setValue(static_cast<double>(v));
+        }
         on_controls_edited();
     });
 
@@ -387,10 +390,11 @@ void CameraPanel::create_gain_wb_ui() {
     });
 
     connect(gain_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double val) {
-        if (updating_ui_) return;
-        updating_ui_ = true;
-        gain_slider_->setValue(std::clamp(static_cast<int>(std::round(val)), gain_slider_->minimum(), gain_slider_->maximum()));
-        updating_ui_ = false;
+        if (is_updating_ui()) return;
+        {
+            UiGuard guard(updating_ui_depth_);
+            gain_slider_->setValue(std::clamp(static_cast<int>(std::round(val)), gain_slider_->minimum(), gain_slider_->maximum()));
+        }
         on_controls_edited();
     });
 
@@ -404,49 +408,54 @@ void CameraPanel::create_gain_wb_ui() {
     });
 
     connect(fps_limit_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
-        if (updating_ui_ || idx < 0) return;
+        if (is_updating_ui() || idx < 0) return;
         emit fps_limit_changed(fps_limit_combo_->itemData(idx).toDouble());
     });
 
     connect(gamma_slider_, &QSlider::valueChanged, this, [this](int v) {
-        if (updating_ui_) return;
+        if (is_updating_ui()) return;
         double g = static_cast<double>(v) / 100.0;
-        updating_ui_ = true;
-        gamma_spin_->setValue(g);
-        updating_ui_ = false;
+        {
+            UiGuard guard(updating_ui_depth_);
+            gamma_spin_->setValue(g);
+        }
         emit gamma_changed(g);
     });
 
     connect(gamma_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double g) {
-        if (updating_ui_) return;
-        updating_ui_ = true;
-        gamma_slider_->setValue(std::clamp(static_cast<int>(std::round(g * 100.0)), 10, 300));
-        updating_ui_ = false;
+        if (is_updating_ui()) return;
+        {
+            UiGuard guard(updating_ui_depth_);
+            gamma_slider_->setValue(std::clamp(static_cast<int>(std::round(g * 100.0)), 10, 300));
+        }
         emit gamma_changed(g);
     });
 
     connect(gamma_auto_btn_, &QPushButton::clicked, this, [this]() {
-        updating_ui_ = true;
-        gamma_slider_->setValue(100);
-        gamma_spin_->setValue(1.00);
-        updating_ui_ = false;
+        {
+            UiGuard guard(updating_ui_depth_);
+            gamma_slider_->setValue(100);
+            gamma_spin_->setValue(1.00);
+        }
         emit gamma_changed(1.00);
     });
 
     connect(exp_shift_slider_, &QSlider::valueChanged, this, [this](int v) {
-        if (updating_ui_) return;
+        if (is_updating_ui()) return;
         double shift = static_cast<double>(v) / 100.0;
-        updating_ui_ = true;
-        exp_shift_spin_->setValue(shift);
-        updating_ui_ = false;
+        {
+            UiGuard guard(updating_ui_depth_);
+            exp_shift_spin_->setValue(shift);
+        }
         emit exp_gain_shift_changed(shift);
     });
 
     connect(exp_shift_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double shift) {
-        if (updating_ui_) return;
-        updating_ui_ = true;
-        exp_shift_slider_->setValue(std::clamp(static_cast<int>(std::round(shift * 100.0)), -500, 500));
-        updating_ui_ = false;
+        if (is_updating_ui()) return;
+        {
+            UiGuard guard(updating_ui_depth_);
+            exp_shift_slider_->setValue(std::clamp(static_cast<int>(std::round(shift * 100.0)), -500, 500));
+        }
         emit exp_gain_shift_changed(shift);
     });
 
@@ -476,10 +485,9 @@ void CameraPanel::create_gain_wb_ui() {
 }
 
 void CameraPanel::set_gamma_display(double gamma) {
-    updating_ui_ = true;
+    UiGuard guard(updating_ui_depth_);
     if (gamma_spin_) gamma_spin_->setValue(gamma);
     if (gamma_slider_) gamma_slider_->setValue(std::clamp(static_cast<int>(std::round(gamma * 100.0)), 10, 300));
-    updating_ui_ = false;
 }
 
 void CameraPanel::retranslate_ui() {
@@ -525,42 +533,43 @@ void CameraPanel::reset_to_defaults() {
     if (apply_debounce_timer_ && apply_debounce_timer_->isActive()) {
         apply_debounce_timer_->stop();
     }
-    updating_ui_ = true;
-    bool is_uvc = (current_caps_.driver == "uvc");
-    int def_exp_ms = is_uvc ? 33 : 100;
-    int def_gain = is_uvc ? 0 : 100;
+    {
+        UiGuard guard(updating_ui_depth_);
+        bool is_uvc = (current_caps_.driver == "uvc");
+        int def_exp_ms = is_uvc ? 33 : 100;
+        int def_gain = is_uvc ? 0 : 100;
 
-    if (resolution_combo_ && resolution_combo_->count() > 0) {
-        resolution_combo_->setCurrentIndex(0);
+        if (resolution_combo_ && resolution_combo_->count() > 0) {
+            resolution_combo_->setCurrentIndex(0);
+        }
+
+        if (lx_mode_chk_) lx_mode_chk_->setChecked(false);
+        exp_slider_->setRange(1, 2000);
+        exp_slider_->setValue(def_exp_ms);
+        if (exp_spin_) exp_spin_->setValue(static_cast<double>(def_exp_ms));
+        if (quick_picks_combo_) quick_picks_combo_->setCurrentIndex(0);
+        auto_exp_chk_->setChecked(false);
+        exp_slider_->setEnabled(is_connected_);
+        if (exp_spin_) exp_spin_->setEnabled(is_connected_);
+        if (quick_picks_combo_) quick_picks_combo_->setEnabled(is_connected_);
+
+        gain_slider_->setValue(std::clamp(def_gain, gain_slider_->minimum(), gain_slider_->maximum()));
+        if (gain_spin_) gain_spin_->setValue(static_cast<double>(gain_slider_->value()));
+        auto_gain_chk_->setChecked(false);
+        gain_slider_->setEnabled(is_connected_);
+        if (gain_spin_) gain_spin_->setEnabled(is_connected_);
+
+        if (fps_limit_combo_) fps_limit_combo_->setCurrentIndex(0);
+        if (gamma_slider_) gamma_slider_->setValue(100);
+        if (gamma_spin_) gamma_spin_->setValue(1.00);
+        if (exp_shift_slider_) exp_shift_slider_->setValue(0);
+        if (exp_shift_spin_) exp_shift_spin_->setValue(0.00);
+
+        w_red_slider_->setValue(50);
+        w_blue_slider_->setValue(50);
+        if (w_red_lbl_) w_red_lbl_->setText(QString("%1 (50%)").arg(tr_str("w_red")));
+        if (w_blue_lbl_) w_blue_lbl_->setText(QString("%1 (50%)").arg(tr_str("w_blue")));
     }
-
-    if (lx_mode_chk_) lx_mode_chk_->setChecked(false);
-    exp_slider_->setRange(1, 2000);
-    exp_slider_->setValue(def_exp_ms);
-    if (exp_spin_) exp_spin_->setValue(static_cast<double>(def_exp_ms));
-    if (quick_picks_combo_) quick_picks_combo_->setCurrentIndex(0);
-    auto_exp_chk_->setChecked(false);
-    exp_slider_->setEnabled(is_connected_);
-    if (exp_spin_) exp_spin_->setEnabled(is_connected_);
-    if (quick_picks_combo_) quick_picks_combo_->setEnabled(is_connected_);
-
-    gain_slider_->setValue(std::clamp(def_gain, gain_slider_->minimum(), gain_slider_->maximum()));
-    if (gain_spin_) gain_spin_->setValue(static_cast<double>(gain_slider_->value()));
-    auto_gain_chk_->setChecked(false);
-    gain_slider_->setEnabled(is_connected_);
-    if (gain_spin_) gain_spin_->setEnabled(is_connected_);
-
-    if (fps_limit_combo_) fps_limit_combo_->setCurrentIndex(0);
-    if (gamma_slider_) gamma_slider_->setValue(100);
-    if (gamma_spin_) gamma_spin_->setValue(1.00);
-    if (exp_shift_slider_) exp_shift_slider_->setValue(0);
-    if (exp_shift_spin_) exp_shift_spin_->setValue(0.00);
-
-    w_red_slider_->setValue(50);
-    w_blue_slider_->setValue(50);
-    if (w_red_lbl_) w_red_lbl_->setText(QString("%1 (50%)").arg(tr_str("w_red")));
-    if (w_blue_lbl_) w_blue_lbl_->setText(QString("%1 (50%)").arg(tr_str("w_blue")));
-    updating_ui_ = false;
 
     emit gamma_changed(1.00);
     emit exp_gain_shift_changed(0.00);
@@ -572,37 +581,37 @@ void CameraPanel::apply_preset(int64_t exp_us, double gain) {
     if (apply_debounce_timer_ && apply_debounce_timer_->isActive()) {
         apply_debounce_timer_->stop();
     }
-    updating_ui_ = true;
-    double exp_ms = static_cast<double>(exp_us) / 1000.0;
-    if (exp_ms > 2000.0 && lx_mode_chk_ && !lx_mode_chk_->isChecked()) {
-        lx_mode_chk_->setChecked(true);
-        exp_slider_->setRange(1, 60000);
-    }
-    if (exp_slider_) {
-        exp_slider_->setValue(static_cast<int>(std::round(exp_ms)));
-        exp_slider_->setEnabled(is_connected_);
-    }
-    if (exp_spin_) {
-        exp_spin_->setValue(exp_ms);
-        exp_spin_->setEnabled(is_connected_);
-    }
-    if (auto_exp_chk_) {
-        auto_exp_chk_->setChecked(false);
-    }
+    {
+        UiGuard guard(updating_ui_depth_);
+        double exp_ms = static_cast<double>(exp_us) / 1000.0;
+        if (exp_ms > 2000.0 && lx_mode_chk_ && !lx_mode_chk_->isChecked()) {
+            lx_mode_chk_->setChecked(true);
+            exp_slider_->setRange(1, 60000);
+        }
+        if (exp_slider_) {
+            exp_slider_->setValue(static_cast<int>(std::round(exp_ms)));
+            exp_slider_->setEnabled(is_connected_);
+        }
+        if (exp_spin_) {
+            exp_spin_->setValue(exp_ms);
+            exp_spin_->setEnabled(is_connected_);
+        }
+        if (auto_exp_chk_) {
+            auto_exp_chk_->setChecked(false);
+        }
 
-    if (gain_slider_) {
-        gain_slider_->setValue(static_cast<int>(gain));
-        gain_slider_->setEnabled(is_connected_);
+        if (gain_slider_) {
+            gain_slider_->setValue(static_cast<int>(gain));
+            gain_slider_->setEnabled(is_connected_);
+        }
+        if (gain_spin_) {
+            gain_spin_->setValue(gain);
+            gain_spin_->setEnabled(is_connected_);
+        }
+        if (auto_gain_chk_) {
+            auto_gain_chk_->setChecked(false);
+        }
     }
-    if (gain_spin_) {
-        gain_spin_->setValue(gain);
-        gain_spin_->setEnabled(is_connected_);
-    }
-    if (auto_gain_chk_) {
-        auto_gain_chk_->setChecked(false);
-    }
-
-    updating_ui_ = false;
     emit_current_settings();
 }
 
@@ -610,7 +619,7 @@ void CameraPanel::set_caps(const camera::CameraCaps& caps) {
     if (apply_debounce_timer_ && apply_debounce_timer_->isActive()) {
         apply_debounce_timer_->stop();
     }
-    updating_ui_ = true;
+    UiGuard guard(updating_ui_depth_);
     is_connected_ = true;
     current_caps_ = caps;
 
@@ -742,15 +751,13 @@ void CameraPanel::set_caps(const camera::CameraCaps& caps) {
             w_blue_lbl_->setText(QString("%1 (Mono)").arg(tr_str("w_blue")));
         }
     }
-
-    updating_ui_ = false;
 }
 
 void CameraPanel::set_disconnected() {
     if (apply_debounce_timer_ && apply_debounce_timer_->isActive()) {
         apply_debounce_timer_->stop();
     }
-    updating_ui_ = true;
+    UiGuard guard(updating_ui_depth_);
     is_connected_ = false;
     current_caps_ = {};
 
@@ -847,12 +854,10 @@ void CameraPanel::set_disconnected() {
         w_blue_lbl_->setEnabled(false);
         w_blue_lbl_->setText(QString("%1 (50%)").arg(tr_str("w_blue")));
     }
-
-    updating_ui_ = false;
 }
 
 void CameraPanel::on_controls_edited() {
-    if (updating_ui_ || !is_connected_) return;
+    if (is_updating_ui() || !is_connected_) return;
     if (apply_debounce_timer_) {
         apply_debounce_timer_->start(30);
     } else {
@@ -865,7 +870,7 @@ void CameraPanel::emit_current_settings() {
 }
 
 void CameraPanel::emit_settings_internal(bool include_resolution_mode) {
-    if (updating_ui_ || !is_connected_) return;
+    if (is_updating_ui() || !is_connected_) return;
 
     double exp_ms = exp_spin_ ? exp_spin_->value() : static_cast<double>(exp_slider_->value());
     int64_t exp_us = static_cast<int64_t>(std::round(exp_ms * 1000.0));
@@ -929,7 +934,7 @@ void CameraPanel::update_resolution_readback_label(
 void CameraPanel::update_readback(const camera::CameraStatus& status, int64_t exp_us, double gain, int binning) {
     (void)binning;
 
-    if (!is_connected_ || updating_ui_) return;
+    if (!is_connected_ || is_updating_ui()) return;
 
     // Update separate actual Source vs Capture resolution telemetry label
     const int src_w = (status.source_width > 0) ? status.source_width : current_caps_.active_source_width;
@@ -951,9 +956,8 @@ void CameraPanel::update_readback(const camera::CameraStatus& status, int64_t ex
             for (int i = 1; i < resolution_combo_->count(); ++i) {
                 QVariantList d = resolution_combo_->itemData(i).toList();
                 if (d.size() >= 2 && d[0].toInt() == src_w && d[1].toInt() == src_h) {
-                    updating_ui_ = true;
+                    UiGuard guard(updating_ui_depth_);
                     resolution_combo_->setCurrentIndex(i);
-                    updating_ui_ = false;
                     break;
                 }
             }
@@ -964,10 +968,9 @@ void CameraPanel::update_readback(const camera::CameraStatus& status, int64_t ex
     if (is_auto_exp && exp_slider_ && !exp_slider_->isSliderDown()) {
         double exp_ms = static_cast<double>(exp_us) / 1000.0;
         if (std::abs(exp_slider_->value() - static_cast<int>(exp_ms)) > 2) {
-            updating_ui_ = true;
+            UiGuard guard(updating_ui_depth_);
             exp_slider_->setValue(static_cast<int>(exp_ms));
             if (exp_spin_) exp_spin_->setValue(exp_ms);
-            updating_ui_ = false;
         }
     }
 
@@ -975,10 +978,9 @@ void CameraPanel::update_readback(const camera::CameraStatus& status, int64_t ex
     if (is_auto_gain && gain_slider_ && !gain_slider_->isSliderDown()) {
         int g_val = static_cast<int>(gain);
         if (std::abs(gain_slider_->value() - g_val) > 1) {
-            updating_ui_ = true;
+            UiGuard guard(updating_ui_depth_);
             gain_slider_->setValue(g_val);
             if (gain_spin_) gain_spin_->setValue(gain);
-            updating_ui_ = false;
         }
     }
 }

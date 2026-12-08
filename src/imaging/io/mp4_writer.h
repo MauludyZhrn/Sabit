@@ -46,6 +46,8 @@ private:
     void* mf_sink_writer_{nullptr};
     uint32_t mf_stream_index_{0};
     bool use_mf_h264_{false};
+    bool mf_started_{false};
+    bool com_owned_{false};
 };
 
 } // namespace sabit::imaging::io

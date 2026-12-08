@@ -115,6 +115,19 @@ void ImageStretcher::apply_flip_16bit(core::Frame& frame, int flip_mode) {
 }
 
 Histogram ImageStretcher::compute_histogram(const core::Frame& frame) {
+    if (!frame.is_valid()) {
+        Histogram h;
+        h.bins65k.assign(65536, 0);
+        h.bins256.fill(0);
+        h.bins256_r.fill(0);
+        h.bins256_g.fill(0);
+        h.bins256_b.fill(0);
+        return h;
+    }
+    return compute_histogram(frame.pixels.get(), frame.width, frame.height, frame.channels);
+}
+
+Histogram ImageStretcher::compute_histogram(const uint16_t* px, int width, int height, int channels) {
     Histogram h;
     h.bins65k.assign(65536, 0);
     h.bins256.fill(0);
@@ -122,20 +135,19 @@ Histogram ImageStretcher::compute_histogram(const core::Frame& frame) {
     h.bins256_g.fill(0);
     h.bins256_b.fill(0);
 
-    if (!frame.is_valid()) return h;
+    if (!px || width <= 0 || height <= 0 || channels <= 0) return h;
 
-    const size_t count = frame.pixel_count();
+    const size_t num_px = static_cast<size_t>(width) * static_cast<size_t>(height);
+    const size_t count = num_px * static_cast<size_t>(channels);
     h.total_pixels = count;
     if (count == 0) return h;
 
-    const uint16_t* px = frame.pixels.get();
     uint16_t min_v = 65535;
     uint16_t max_v = 0;
     double sum = 0.0;
 
-    if (frame.channels >= 3) {
-        const size_t num_px = static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height);
-        const int ch = frame.channels;
+    if (channels >= 3) {
+        const int ch = channels;
         h.total_pixels = num_px;
         for (size_t p = 0; p < num_px; ++p) {
             const size_t base = p * ch;
@@ -685,6 +697,12 @@ std::vector<uint8_t> ImageStretcher::convert_to_preview_8bit(
 
         // 6. Adaptive Planet / Crescent Stabilization (Sky-Background-Aware Centroid Lock)
         if (config_.planet_stabilization && w >= 16 && h >= 16) {
+            if (last_stab_w_ != w || last_stab_h_ != h) {
+                ref_centroid_x_ = -1.0f;
+                ref_centroid_y_ = -1.0f;
+                last_stab_w_ = w;
+                last_stab_h_ = h;
+            }
             // Estimate sky floor (median + 3.5*sigma) so bright twilight skies don't pull the centroid
             ChannelStats stab_st = compute_channel_stats_16bit(work16.data(), w, h, ch, (ch >= 3) ? 1 : 0);
             const double sky_sigma = std::max(50.0, 1.4826 * static_cast<double>(stab_st.mad));
@@ -734,6 +752,9 @@ std::vector<uint8_t> ImageStretcher::convert_to_preview_8bit(
                     }
                 }
             }
+        } else {
+            ref_centroid_x_ = -1.0f;
+            ref_centroid_y_ = -1.0f;
         }
 
         src = work16.data();
@@ -742,13 +763,8 @@ std::vector<uint8_t> ImageStretcher::convert_to_preview_8bit(
         ref_centroid_y_ = -1.0f;
     }
 
-    // Compute histogram on the active working buffer so the histogram reflects EV Shift & Preprocessing
-    core::Frame hist_frame = frame;
-    if (!work16.empty()) {
-        hist_frame = core::Frame::create_allocated(w, h, ch, frame.bit_depth);
-        std::memcpy(hist_frame.pixels.get(), work16.data(), count * sizeof(uint16_t));
-    }
-    Histogram hist = compute_histogram(hist_frame);
+    // Compute histogram directly on the active working buffer (zero 144 MB copy!)
+    Histogram hist = compute_histogram(src, w, h, ch);
     if (out_hist) {
         *out_hist = hist;
     }
@@ -818,6 +834,8 @@ std::vector<uint8_t> ImageStretcher::convert_to_preview_8bit(
             }
         } else if (!work16.empty()) {
             std::memcpy(dst16, work16.data(), count * sizeof(uint16_t));
+        } else {
+            std::memcpy(dst16, src, count * sizeof(uint16_t));
         }
         apply_flip_16bit(*out_proc16, config_.flip_mode);
     }
@@ -1039,7 +1057,6 @@ void ImageStretcher::apply_sharpen(uint8_t* img, int w, int h, int channels) con
 
     // Separable 5-tap Gaussian blur [1, 4, 6, 4, 1] / 16 (radius ~2 px for crescent edge detail)
     std::vector<float> tmp(total_len, 0.0f);
-    std::vector<float> blur(total_len, 0.0f);
 
     // Horizontal pass
     for (int y = 0; y < h; ++y) {

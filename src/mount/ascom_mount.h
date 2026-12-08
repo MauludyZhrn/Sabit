@@ -72,6 +72,7 @@ private:
 
     std::atomic<bool> worker_running_{false};
     std::atomic<bool> connected_{false};
+    std::atomic<bool> abort_requested_{false};
     std::thread worker_thread_;
 
     std::mutex cmd_mutex_;

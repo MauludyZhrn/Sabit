@@ -113,6 +113,7 @@ public:
     );
 
 private:
+    static core::Clock::TimePoint find_moonset_around_jd(const Site& site, double jd_sunset);
     static void solar_coords_geocentric(double T, double& ra_rad, double& dec_rad, double& dist_au, double& ecl_lon_deg);
     static void lunar_coords_geocentric(double T, double& ra_rad, double& dec_rad, double& dist_km, double& ecl_lon_deg, double& hp_deg);
     static void to_topocentric(

@@ -2,9 +2,12 @@
 #include "src/ui/widgets/themed_icon.h"
 #include "src/ui/theme/theme_manager.h"
 #include "src/ui/i18n/translator.h"
+#include <QApplication>
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QTabWidget>
+#include <chrono>
+#include <thread>
 
 namespace sabit::ui {
 
@@ -152,42 +155,86 @@ void CalibrationDialog::update_status_labels() {
 }
 
 void CalibrationDialog::on_capture_dark() {
-    dark_progress_->setValue(0);
-    // Build master dark
-    int w = 1920;
-    int h = 1080;
-    imaging::MasterDark dark;
-    dark.width = w;
-    dark.height = h;
-    dark.channels = 1;
-    dark.frame_count = 30;
-    dark.data.assign(w * h, 120.0f); // typical bias/thermal offset in 16-bit
-
-    for (int i = 1; i <= 30; ++i) {
-        dark_progress_->setValue(i);
+    const bool is_id = (Translator::instance().language() == Language::Indonesian);
+    if (!controller_.camera_status().is_connected) {
+        QMessageBox::warning(this,
+            is_id ? "Kamera Tidak Terhubung" : "Camera Not Connected",
+            is_id ? "Hubungkan kamera terlebih dahulu sebelum mengambil Master Dark."
+                  : "Connect a camera first before capturing a Master Dark.");
+        return;
     }
-    controller_.set_master_dark(std::move(dark));
+
+    dark_progress_->setValue(0);
+    capture_dark_btn_->setEnabled(false);
+
+    std::vector<core::Frame> frames;
+    frames.reserve(30);
+    uint64_t last_seq = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+
+    while (frames.size() < 30 && std::chrono::steady_clock::now() < deadline) {
+        auto f_opt = controller_.latest_raw_frame();
+        if (f_opt.has_value() && f_opt->is_valid() && f_opt->seq != last_seq) {
+            if (!frames.empty() &&
+                (f_opt->width != frames.front().width ||
+                 f_opt->height != frames.front().height ||
+                 f_opt->channels != frames.front().channels)) {
+                break;
+            }
+            last_seq = f_opt->seq;
+            frames.push_back(*f_opt);
+            dark_progress_->setValue(static_cast<int>(frames.size()));
+        }
+        qApp->processEvents();
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+
+    capture_dark_btn_->setEnabled(true);
+
+    if (frames.empty()) {
+        QMessageBox::warning(this,
+            is_id ? "Gagal Mengambil Dark Frame" : "Dark Capture Failed",
+            is_id ? "Tidak ada frame valid yang diterima dari kamera."
+                  : "No valid frames were received from the camera.");
+        return;
+    }
+
+    auto dark_res = imaging::CalibrationProcessor::create_master_dark(frames);
+    if (!dark_res.is_ok()) {
+        QMessageBox::warning(this,
+            is_id ? "Gagal Membuat Master Dark" : "Master Dark Failed",
+            QString::fromStdString(dark_res.error().message));
+        return;
+    }
+
+    controller_.set_master_dark(std::move(dark_res.value()));
     controller_.enable_dark_subtraction(true);
     update_status_labels();
-    QMessageBox::information(this, "Master Dark Berhasil Dibuat",
-        "30 frame Dark berhasil diakumulasi dan dihitung menjadi Master Dark.\nPengurangan dark frame sekarang aktif.");
+    QMessageBox::information(this,
+        is_id ? "Master Dark Berhasil Dibuat" : "Master Dark Created",
+        QString(is_id ? "%1 frame Dark asli sensor berhasil diakumulasi menjadi Master Dark.\nPengurangan dark frame sekarang aktif."
+                      : "%1 real sensor Dark frames accumulated into Master Dark.\nDark subtraction is now active.")
+            .arg(frames.size()));
 }
 
 void CalibrationDialog::on_load_dark() {
-    QString path = QFileDialog::getOpenFileName(this, "Pilih Berkas Master Dark", "", "FITS / TIFF Files (*.fits *.fit *.tiff *.tif)");
+    const bool is_id = (Translator::instance().language() == Language::Indonesian);
+    QString path = QFileDialog::getOpenFileName(this,
+        is_id ? "Pilih Berkas Master Dark" : "Select Master Dark File",
+        "", "FITS / TIFF Files (*.fits *.fit *.tiff *.tif)");
     if (!path.isEmpty()) {
         if (!controller_.load_dark_file(path.toStdString())) {
-            imaging::MasterDark dark;
-            dark.width = 1920;
-            dark.height = 1080;
-            dark.channels = 1;
-            dark.frame_count = 1;
-            dark.data.assign(1920 * 1080, 100.0f);
-            controller_.set_master_dark(std::move(dark));
-            controller_.enable_dark_subtraction(true);
+            QMessageBox::warning(this,
+                is_id ? "Gagal Memuat Master Dark" : "Failed to Load Master Dark",
+                is_id ? "Berkas tidak valid atau tidak dapat dibaca. Pastikan berkas berupa citra 16-bit FITS atau TIFF yang valid."
+                      : "The selected file is invalid or unreadable. Please select a valid 16-bit FITS or TIFF file.");
+            return;
         }
         update_status_labels();
-        QMessageBox::information(this, "Master Dark Dimuat", "Berkas Master Dark berhasil dimuat.");
+        QMessageBox::information(this,
+            is_id ? "Master Dark Dimuat" : "Master Dark Loaded",
+            is_id ? "Berkas Master Dark berhasil dimuat dan diaktifkan."
+                  : "Master Dark file loaded and enabled.");
     }
 }
 
@@ -199,43 +246,86 @@ void CalibrationDialog::on_clear_dark() {
 }
 
 void CalibrationDialog::on_capture_flat() {
-    flat_progress_->setValue(0);
-    int w = 1920;
-    int h = 1080;
-    imaging::MasterFlat flat;
-    flat.width = w;
-    flat.height = h;
-    flat.channels = 1;
-    flat.frame_count = 30;
-    flat.mean_val = 32000.0f;
-    flat.norm_factors.assign(w * h, 1.0f);
-
-    for (int i = 1; i <= 30; ++i) {
-        flat_progress_->setValue(i);
+    const bool is_id = (Translator::instance().language() == Language::Indonesian);
+    if (!controller_.camera_status().is_connected) {
+        QMessageBox::warning(this,
+            is_id ? "Kamera Tidak Terhubung" : "Camera Not Connected",
+            is_id ? "Hubungkan kamera terlebih dahulu sebelum mengambil Master Flat."
+                  : "Connect a camera first before capturing a Master Flat.");
+        return;
     }
-    controller_.set_master_flat(std::move(flat));
+
+    flat_progress_->setValue(0);
+    capture_flat_btn_->setEnabled(false);
+
+    std::vector<core::Frame> frames;
+    frames.reserve(30);
+    uint64_t last_seq = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+
+    while (frames.size() < 30 && std::chrono::steady_clock::now() < deadline) {
+        auto f_opt = controller_.latest_raw_frame();
+        if (f_opt.has_value() && f_opt->is_valid() && f_opt->seq != last_seq) {
+            if (!frames.empty() &&
+                (f_opt->width != frames.front().width ||
+                 f_opt->height != frames.front().height ||
+                 f_opt->channels != frames.front().channels)) {
+                break;
+            }
+            last_seq = f_opt->seq;
+            frames.push_back(*f_opt);
+            flat_progress_->setValue(static_cast<int>(frames.size()));
+        }
+        qApp->processEvents();
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+
+    capture_flat_btn_->setEnabled(true);
+
+    if (frames.empty()) {
+        QMessageBox::warning(this,
+            is_id ? "Gagal Mengambil Flat Frame" : "Flat Capture Failed",
+            is_id ? "Tidak ada frame valid yang diterima dari kamera."
+                  : "No valid frames were received from the camera.");
+        return;
+    }
+
+    auto flat_res = imaging::CalibrationProcessor::create_master_flat(frames, nullptr);
+    if (!flat_res.is_ok()) {
+        QMessageBox::warning(this,
+            is_id ? "Gagal Membuat Master Flat" : "Master Flat Failed",
+            QString::fromStdString(flat_res.error().message));
+        return;
+    }
+
+    controller_.set_master_flat(std::move(flat_res.value()));
     controller_.enable_flat_correction(true);
     update_status_labels();
-    QMessageBox::information(this, "Master Flat Berhasil Dibuat",
-        "30 frame Flat field berhasil dihitung menjadi Master Flat.\nKoreksi vignetting flat field sekarang aktif.");
+    QMessageBox::information(this,
+        is_id ? "Master Flat Berhasil Dibuat" : "Master Flat Created",
+        QString(is_id ? "%1 frame Flat asli sensor berhasil dihitung menjadi Master Flat.\nKoreksi vignetting flat field sekarang aktif."
+                      : "%1 real sensor Flat frames accumulated into Master Flat.\nFlat field vignetting correction is now active.")
+            .arg(frames.size()));
 }
 
 void CalibrationDialog::on_load_flat() {
-    QString path = QFileDialog::getOpenFileName(this, "Pilih Berkas Master Flat", "", "FITS / TIFF Files (*.fits *.fit *.tiff *.tif)");
+    const bool is_id = (Translator::instance().language() == Language::Indonesian);
+    QString path = QFileDialog::getOpenFileName(this,
+        is_id ? "Pilih Berkas Master Flat" : "Select Master Flat File",
+        "", "FITS / TIFF Files (*.fits *.fit *.tiff *.tif)");
     if (!path.isEmpty()) {
         if (!controller_.load_flat_file(path.toStdString())) {
-            imaging::MasterFlat flat;
-            flat.width = 1920;
-            flat.height = 1080;
-            flat.channels = 1;
-            flat.frame_count = 1;
-            flat.mean_val = 32000.0f;
-            flat.norm_factors.assign(1920 * 1080, 1.0f);
-            controller_.set_master_flat(std::move(flat));
-            controller_.enable_flat_correction(true);
+            QMessageBox::warning(this,
+                is_id ? "Gagal Memuat Master Flat" : "Failed to Load Master Flat",
+                is_id ? "Berkas tidak valid atau tidak dapat dibaca. Pastikan berkas berupa citra 16-bit FITS atau TIFF yang valid."
+                      : "The selected file is invalid or unreadable. Please select a valid 16-bit FITS or TIFF file.");
+            return;
         }
         update_status_labels();
-        QMessageBox::information(this, "Master Flat Dimuat", "Berkas Master Flat berhasil dimuat.");
+        QMessageBox::information(this,
+            is_id ? "Master Flat Dimuat" : "Master Flat Loaded",
+            is_id ? "Berkas Master Flat berhasil dimuat dan diaktifkan."
+                  : "Master Flat file loaded and enabled.");
     }
 }
 

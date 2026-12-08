@@ -51,8 +51,14 @@ HttpResponse winhttp_get_sync(
     int receive_timeout_ms = 12000,
     const std::function<void(qint64, qint64)>& progress_cb = nullptr,
     const std::atomic<bool>* cancel_flag = nullptr,
-    const QString& save_to_file_path = QString()) {
+    const QString& save_to_file_path = QString(),
+    std::mutex* req_mutex = nullptr,
+    void** active_req_out = nullptr) {
     HttpResponse resp;
+    if (cancel_flag && cancel_flag->load()) {
+        resp.error = "Download cancelled";
+        return resp;
+    }
     std::wstring wurl = url_str.toStdWString();
 
     URL_COMPONENTS uc{};
@@ -116,6 +122,33 @@ HttpResponse winhttp_get_sync(
         return resp;
     }
 
+    auto release_request = [&]() {
+        HINTERNET to_close = nullptr;
+        if (req_mutex && active_req_out) {
+            std::lock_guard<std::mutex> lk(*req_mutex);
+            to_close = static_cast<HINTERNET>(*active_req_out);
+            *active_req_out = nullptr;
+        } else {
+            to_close = hRequest;
+            hRequest = nullptr;
+        }
+        if (to_close) {
+            WinHttpCloseHandle(to_close);
+        }
+    };
+
+    if (req_mutex && active_req_out) {
+        std::lock_guard<std::mutex> lk(*req_mutex);
+        if (cancel_flag && cancel_flag->load()) {
+            WinHttpCloseHandle(hRequest);
+            WinHttpCloseHandle(hConnect);
+            WinHttpCloseHandle(hSession);
+            resp.error = "Download cancelled";
+            return resp;
+        }
+        *active_req_out = hRequest;
+    }
+
     DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
 
@@ -131,7 +164,7 @@ HttpResponse winhttp_get_sync(
     if (!sent || !WinHttpReceiveResponse(hRequest, nullptr)) {
         DWORD err = GetLastError();
         resp.error = QString("Network request failed (code %1)").arg(err);
-        WinHttpCloseHandle(hRequest);
+        release_request();
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
         return resp;
@@ -169,7 +202,7 @@ HttpResponse winhttp_get_sync(
         if (!out_file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
             resp.transport_ok = false;
             resp.error = QString("Failed to open temporary file: %1").arg(save_to_file_path);
-            WinHttpCloseHandle(hRequest);
+            release_request();
             WinHttpCloseHandle(hConnect);
             WinHttpCloseHandle(hSession);
             return resp;
@@ -229,7 +262,7 @@ HttpResponse winhttp_get_sync(
         }
     }
 
-    WinHttpCloseHandle(hRequest);
+    release_request();
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
     return resp;
@@ -275,6 +308,18 @@ UpdateDialog::UpdateDialog(const UpdateInfo& info, QWidget* parent)
 
 UpdateDialog::~UpdateDialog() {
     cancel_download_.store(true);
+    if (abort_state_) {
+        abort_state_->cancelled.store(true);
+        HINTERNET to_close = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(abort_state_->mutex);
+            to_close = static_cast<HINTERNET>(abort_state_->h_request);
+            abort_state_->h_request = nullptr;
+        }
+        if (to_close) {
+            WinHttpCloseHandle(to_close);
+        }
+    }
     if (download_thread_.joinable()) {
         download_thread_.join();
     }
@@ -757,6 +802,11 @@ void UpdateDialog::on_update_now_clicked() {
 
     download_in_progress_.store(true);
     cancel_download_.store(false);
+    if (abort_state_) {
+        abort_state_->cancelled.store(false);
+        std::lock_guard<std::mutex> lk(abort_state_->mutex);
+        abort_state_->h_request = nullptr;
+    }
     if (update_now_btn_) update_now_btn_->setEnabled(false);
     if (later_btn_) later_btn_->setText(is_id ? "Batal" : "Cancel");
     progress_bar_->setVisible(true);
@@ -774,8 +824,9 @@ void UpdateDialog::on_update_now_clicked() {
     const QString temp_dir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
     const QString dest_path = QDir(temp_dir).filePath(QString("Sabit-Setup-v%1-x64.exe").arg(ver));
     QPointer<UpdateDialog> self(this);
+    auto abort_state = abort_state_;
 
-    download_thread_ = std::thread([self, url, fallback_page, dest_path, is_id]() {
+    download_thread_ = std::thread([self, abort_state, url, fallback_page, dest_path, is_id]() {
         const HttpResponse r = winhttp_get_sync(
             url,
             60000,
@@ -805,8 +856,10 @@ void UpdateDialog::on_update_now_clicked() {
                     }
                 }, Qt::QueuedConnection);
             },
-            self ? &self->cancel_download_ : nullptr,
-            dest_path);
+            abort_state ? &abort_state->cancelled : nullptr,
+            dest_path,
+            abort_state ? &abort_state->mutex : nullptr,
+            abort_state ? &abort_state->h_request : nullptr);
 
         bool valid_pe = false;
         if (r.transport_ok && r.status_code >= 200 && r.status_code < 300) {

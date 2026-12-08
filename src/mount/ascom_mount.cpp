@@ -478,6 +478,18 @@ core::Result<void> AscomMount::sync_to_equatorial(double ra_hours, double dec_de
 }
 
 core::Result<void> AscomMount::abort_slew() {
+    abort_requested_.store(true);
+    // Prioritize emergency abort: cancel any queued non-abort commands so AbortSlew executes immediately
+    {
+        std::lock_guard<std::mutex> lk(cmd_mutex_);
+        while (!cmd_queue_.empty()) {
+            auto dropped = std::move(cmd_queue_.front());
+            cmd_queue_.pop();
+            if (dropped.promise) {
+                dropped.promise->set_value(core::Result<void>::err(core::ErrorCode::InvalidState, "Cancelled by Emergency AbortSlew"));
+            }
+        }
+    }
     Command cmd{};
     cmd.type = CmdType::AbortSlew;
     return enqueue_command(std::move(cmd), 3000);
@@ -593,6 +605,18 @@ void AscomMount::mount_worker_loop(std::shared_ptr<std::promise<core::Result<Mou
     }
 
     auto poll_once = [&]() {
+        const bool is_hw_connected = com_get_bool(disp, L"Connected", false);
+        if (!is_hw_connected) {
+            connected_.store(false);
+            MountTelemetry t{};
+            t.connected = false;
+            t.driver_id = pid;
+            t.mount_name = caps.driver_name;
+            t.status_message = "Connection Lost";
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            telemetry_ = t;
+            return;
+        }
         double alt = 0.0, az = 0.0, ra = 0.0, dec = 0.0;
         const bool got_alt = com_try_get_double(disp, L"Altitude", alt) && alt >= -90.0 && alt <= 90.0;
         const bool got_az = com_try_get_double(disp, L"Azimuth", az) && az >= -360.0 && az <= 720.0;
@@ -697,15 +721,25 @@ void AscomMount::mount_worker_loop(std::shared_ptr<std::promise<core::Result<Mou
                         res = core::Result<void>::err(core::ErrorCode::Unsupported, "ST4-only mount cannot GoTo");
                         break;
                     }
+                    if (!std::isfinite(cmd.arg1) || !std::isfinite(cmd.arg2) || cmd.arg1 < -90.0 || cmd.arg1 > 90.0) {
+                        res = core::Result<void>::err(core::ErrorCode::OutOfRange, "Invalid Alt/Az target coordinates");
+                        break;
+                    }
+                    double norm_az = std::fmod(cmd.arg2, 360.0);
+                    if (norm_az < 0.0) norm_az += 360.0;
                     if (com_get_bool(disp, L"AtPark", false) && caps.can_unpark) {
                         (void)com_call_void_method(disp, L"Unpark");
+                    }
+                    // Per ASCOM ITelescopeV3 spec, SlewToAltAz throws InvalidOperationException if Tracking == True
+                    if (caps.can_set_tracking && com_get_bool(disp, L"Tracking", false)) {
+                        (void)com_put_bool(disp, L"Tracking", false);
                     }
                     // ASCOM signature: SlewToAltAzAsync(Azimuth, Altitude)
                     HRESULT hr_slew = E_NOTIMPL;
                     if (caps.can_slew_alt_az_async) {
-                        hr_slew = com_call_two_doubles(disp, L"SlewToAltAzAsync", cmd.arg2, cmd.arg1);
+                        hr_slew = com_call_two_doubles(disp, L"SlewToAltAzAsync", norm_az, cmd.arg1);
                     } else if (caps.can_slew_alt_az) {
-                        hr_slew = com_call_two_doubles(disp, L"SlewToAltAz", cmd.arg2, cmd.arg1);
+                        hr_slew = com_call_two_doubles(disp, L"SlewToAltAz", norm_az, cmd.arg1);
                     }
                     if (FAILED(hr_slew)) {
                         res = core::Result<void>::err(core::ErrorCode::HardwareError,
@@ -718,6 +752,12 @@ void AscomMount::mount_worker_loop(std::shared_ptr<std::promise<core::Result<Mou
                         res = core::Result<void>::err(core::ErrorCode::Unsupported, "ST4-only mount cannot GoTo");
                         break;
                     }
+                    if (!std::isfinite(cmd.arg1) || !std::isfinite(cmd.arg2) || cmd.arg2 < -90.0 || cmd.arg2 > 90.0) {
+                        res = core::Result<void>::err(core::ErrorCode::OutOfRange, "Invalid RA/Dec target coordinates");
+                        break;
+                    }
+                    double norm_ra = std::fmod(cmd.arg1, 24.0);
+                    if (norm_ra < 0.0) norm_ra += 24.0;
                     if (com_get_bool(disp, L"AtPark", false) && caps.can_unpark) {
                         (void)com_call_void_method(disp, L"Unpark");
                     }
@@ -727,9 +767,9 @@ void AscomMount::mount_worker_loop(std::shared_ptr<std::promise<core::Result<Mou
                     // ASCOM signature: SlewToCoordinatesAsync(RightAscensionHours, DeclinationDeg)
                     HRESULT hr_slew = E_NOTIMPL;
                     if (caps.can_slew_async) {
-                        hr_slew = com_call_two_doubles(disp, L"SlewToCoordinatesAsync", cmd.arg1, cmd.arg2);
+                        hr_slew = com_call_two_doubles(disp, L"SlewToCoordinatesAsync", norm_ra, cmd.arg2);
                     } else if (caps.can_slew) {
-                        hr_slew = com_call_two_doubles(disp, L"SlewToCoordinates", cmd.arg1, cmd.arg2);
+                        hr_slew = com_call_two_doubles(disp, L"SlewToCoordinates", norm_ra, cmd.arg2);
                     }
                     if (FAILED(hr_slew)) {
                         res = core::Result<void>::err(core::ErrorCode::HardwareError, "ASCOM SlewToCoordinates failed");
@@ -739,20 +779,33 @@ void AscomMount::mount_worker_loop(std::shared_ptr<std::promise<core::Result<Mou
                 case CmdType::SyncAltAz: {
                     if (!caps.can_sync_alt_az) {
                         res = core::Result<void>::err(core::ErrorCode::Unsupported, "Mount does not support SyncToAltAz");
-                    } else if (FAILED(com_call_two_doubles(disp, L"SyncToAltAz", cmd.arg2, cmd.arg1))) {
-                        res = core::Result<void>::err(core::ErrorCode::HardwareError, "ASCOM SyncToAltAz failed");
+                    } else if (!std::isfinite(cmd.arg1) || !std::isfinite(cmd.arg2) || cmd.arg1 < -90.0 || cmd.arg1 > 90.0) {
+                        res = core::Result<void>::err(core::ErrorCode::OutOfRange, "Invalid Alt/Az sync coordinates");
+                    } else {
+                        double norm_az = std::fmod(cmd.arg2, 360.0);
+                        if (norm_az < 0.0) norm_az += 360.0;
+                        if (FAILED(com_call_two_doubles(disp, L"SyncToAltAz", norm_az, cmd.arg1))) {
+                            res = core::Result<void>::err(core::ErrorCode::HardwareError, "ASCOM SyncToAltAz failed");
+                        }
                     }
                     break;
                 }
                 case CmdType::SyncEquatorial: {
                     if (!caps.can_sync) {
                         res = core::Result<void>::err(core::ErrorCode::Unsupported, "Mount does not support SyncToCoordinates");
-                    } else if (FAILED(com_call_two_doubles(disp, L"SyncToCoordinates", cmd.arg1, cmd.arg2))) {
-                        res = core::Result<void>::err(core::ErrorCode::HardwareError, "ASCOM SyncToCoordinates failed");
+                    } else if (!std::isfinite(cmd.arg1) || !std::isfinite(cmd.arg2) || cmd.arg2 < -90.0 || cmd.arg2 > 90.0) {
+                        res = core::Result<void>::err(core::ErrorCode::OutOfRange, "Invalid RA/Dec sync coordinates");
+                    } else {
+                        double norm_ra = std::fmod(cmd.arg1, 24.0);
+                        if (norm_ra < 0.0) norm_ra += 24.0;
+                        if (FAILED(com_call_two_doubles(disp, L"SyncToCoordinates", norm_ra, cmd.arg2))) {
+                            res = core::Result<void>::err(core::ErrorCode::HardwareError, "ASCOM SyncToCoordinates failed");
+                        }
                     }
                     break;
                 }
                 case CmdType::AbortSlew: {
+                    abort_requested_.store(false);
                     if (FAILED(com_call_void_method(disp, L"AbortSlew"))) {
                         res = core::Result<void>::err(core::ErrorCode::HardwareError, "ASCOM AbortSlew failed");
                     }
@@ -786,8 +839,10 @@ void AscomMount::mount_worker_loop(std::shared_ptr<std::promise<core::Result<Mou
             if (cmd.promise) {
                 cmd.promise->set_value(std::move(res));
             }
-            poll_once();
-            last_poll = std::chrono::steady_clock::now();
+            if (!abort_requested_.load()) {
+                poll_once();
+                last_poll = std::chrono::steady_clock::now();
+            }
         }
 
         auto now = std::chrono::steady_clock::now();

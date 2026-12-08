@@ -155,8 +155,24 @@ core::Result<void> AviWriter::write_frame(const core::Frame& frame) {
         return core::Result<void>::err(core::ErrorCode::InvalidState, "File AVI belum dibuka");
     }
 
+    if (!frame.is_valid()) {
+        return core::Result<void>::err(core::ErrorCode::InvalidState, "Frame tidak valid untuk AVI");
+    }
     if (frame.width != width_ || frame.height != height_) {
         return core::Result<void>::err(core::ErrorCode::OutOfRange, "Dimensi frame tidak cocok dengan konfigurasi AVI");
+    }
+
+    // Guard standard 32-bit RIFF AVI limit (~2 GB) to prevent silent integer overflow & unplayable video
+    std::streampos chunk_pos_pre = file_.tellp();
+    if (chunk_pos_pre < 0 || !file_.good()) {
+        return core::Result<void>::err(core::ErrorCode::HardwareError, "Kesalahan I/O stream AVI");
+    }
+    const uint64_t projected_end = static_cast<uint64_t>(chunk_pos_pre)
+        + 8ULL + static_cast<uint64_t>(frame_data_size_)
+        + 8ULL + (static_cast<uint64_t>(index_entries_.size() + 1) * 16ULL);
+    constexpr uint64_t kMaxStandardAviBytes = 0x7FFF0000ULL; // ~2.0 GB safe limit
+    if (projected_end >= kMaxStandardAviBytes) {
+        return core::Result<void>::err(core::ErrorCode::OutOfRange, "Batas ukuran file AVI 2 GB tercapai (gunakan MP4 untuk durasi panjang)");
     }
 
     // Windows DIB expects bottom-up row order: row y=height-1 is at the start of the buffer
@@ -206,6 +222,9 @@ core::Result<void> AviWriter::write_frame(const core::Frame& frame) {
     write_fourcc(file_, "00db");
     write_u32_le(file_, frame_data_size_);
     file_.write(reinterpret_cast<const char*>(frame_buffer_.data()), frame_data_size_);
+    if (!file_.good()) {
+        return core::Result<void>::err(core::ErrorCode::HardwareError, "Gagal menulis frame ke file AVI (disk penuh / error I/O)");
+    }
 
     AviIndexEntry entry;
     entry.ckid = 0x62643030; // '00db' in little-endian
@@ -221,35 +240,41 @@ core::Result<void> AviWriter::write_frame(const core::Frame& frame) {
 void AviWriter::close() {
     if (!is_open_) return;
 
-    std::streampos movi_end = file_.tellp();
-    uint32_t movi_size = static_cast<uint32_t>(static_cast<std::streamoff>(movi_end) - static_cast<std::streamoff>(pos_movi_size_) - 4);
+    if (file_.good()) {
+        std::streampos movi_end = file_.tellp();
+        if (movi_end >= pos_movi_size_) {
+            uint32_t movi_size = static_cast<uint32_t>(static_cast<std::streamoff>(movi_end) - static_cast<std::streamoff>(pos_movi_size_) - 4);
 
-    // 4. Write 'idx1' chunk
-    write_fourcc(file_, "idx1");
-    uint32_t idx_size = static_cast<uint32_t>(index_entries_.size() * 16);
-    write_u32_le(file_, idx_size);
-    for (const auto& entry : index_entries_) {
-        write_u32_le(file_, entry.ckid);
-        write_u32_le(file_, entry.flags);
-        write_u32_le(file_, entry.offset);
-        write_u32_le(file_, entry.size);
+            // 4. Write 'idx1' chunk
+            write_fourcc(file_, "idx1");
+            uint32_t idx_size = static_cast<uint32_t>(index_entries_.size() * 16);
+            write_u32_le(file_, idx_size);
+            for (const auto& entry : index_entries_) {
+                write_u32_le(file_, entry.ckid);
+                write_u32_le(file_, entry.flags);
+                write_u32_le(file_, entry.offset);
+                write_u32_le(file_, entry.size);
+            }
+
+            std::streampos file_end = file_.tellp();
+            if (file_.good() && file_end >= 8) {
+                uint32_t riff_size = static_cast<uint32_t>(static_cast<std::streamoff>(file_end) - 8);
+
+                // Seek back and update header placeholders
+                file_.seekp(pos_riff_size_);
+                write_u32_le(file_, riff_size);
+
+                file_.seekp(pos_avih_frames_);
+                write_u32_le(file_, frame_count_);
+
+                file_.seekp(pos_strh_frames_);
+                write_u32_le(file_, frame_count_);
+
+                file_.seekp(pos_movi_size_);
+                write_u32_le(file_, movi_size);
+            }
+        }
     }
-
-    std::streampos file_end = file_.tellp();
-    uint32_t riff_size = static_cast<uint32_t>(static_cast<std::streamoff>(file_end) - 8);
-
-    // Seek back and update header placeholders
-    file_.seekp(pos_riff_size_);
-    write_u32_le(file_, riff_size);
-
-    file_.seekp(pos_avih_frames_);
-    write_u32_le(file_, frame_count_);
-
-    file_.seekp(pos_strh_frames_);
-    write_u32_le(file_, frame_count_);
-
-    file_.seekp(pos_movi_size_);
-    write_u32_le(file_, movi_size);
 
     file_.flush();
     file_.close();

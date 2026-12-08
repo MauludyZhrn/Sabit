@@ -31,6 +31,8 @@ VideoWidget::VideoWidget(QWidget* parent) : QGraphicsView(parent) {
 
 void VideoWidget::update_frame(const std::vector<uint8_t>& rgb_data, int width, int height) {
     if (rgb_data.empty() || width <= 0 || height <= 0) return;
+    const size_t expected_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3ULL;
+    if (rgb_data.size() < expected_bytes) return;
 
     bool was_null = current_image_.isNull();
     bool size_changed = (current_image_.width() != width || current_image_.height() != height);
@@ -481,7 +483,11 @@ void VideoWidget::wheelEvent(QWheelEvent* event) {
     double num_degrees = event->angleDelta().y() / 8.0;
     double num_steps = num_degrees / 15.0;
     double factor = std::pow(1.15, num_steps);
-    scale(factor, factor);
+    double cur_zoom = transform().m11();
+    if (cur_zoom <= 0.0) cur_zoom = 1.0;
+    double target_zoom = std::clamp(cur_zoom * factor, 0.1, 20.0);
+    double clamped_factor = target_zoom / cur_zoom;
+    scale(clamped_factor, clamped_factor);
     zoom_factor_ = transform().m11();
     viewport()->update();
     event->accept();

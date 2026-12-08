@@ -78,6 +78,8 @@ private:
     // Media Foundation pointers stored as void* to keep header clean
     void* mf_source_{nullptr};        // IMFMediaSource*
     void* mf_reader_{nullptr};        // IMFSourceReader*
+    bool com_owned_{false};
+    bool mf_started_{false};
     int video_format_{0};             // 0=Auto, 1=RGB32, 2=RGB24, 3=YUY2, 4=NV12
     int default_stride_{0};
     bool hw_exp_supported_{false};

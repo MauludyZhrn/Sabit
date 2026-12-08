@@ -31,13 +31,16 @@ namespace sabit::camera {
 namespace {
 
 struct MFScope {
+    bool com_owned{false};
+    bool mf_started{false};
     MFScope() {
-        CoInitializeEx(NULL, COINIT_MULTITHREADED);
-        MFStartup(MF_VERSION);
+        HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        com_owned = (hr == S_OK || hr == S_FALSE);
+        mf_started = SUCCEEDED(MFStartup(MF_VERSION));
     }
     ~MFScope() {
-        MFShutdown();
-        CoUninitialize();
+        if (mf_started) MFShutdown();
+        if (com_owned) CoUninitialize();
     }
 };
 
@@ -218,14 +221,21 @@ void enum_registry_pnp_video_classes(std::vector<CameraId>& list, std::set<std::
 } // namespace
 
 UvcCamera::UvcCamera() {
-    CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    MFStartup(MF_VERSION);
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    com_owned_ = (hr == S_OK || hr == S_FALSE);
+    mf_started_ = SUCCEEDED(MFStartup(MF_VERSION));
 }
 
 UvcCamera::~UvcCamera() {
     close();
-    MFShutdown();
-    CoUninitialize();
+    if (mf_started_) {
+        MFShutdown();
+        mf_started_ = false;
+    }
+    if (com_owned_) {
+        CoUninitialize();
+        com_owned_ = false;
+    }
 }
 
 void UvcCamera::release_mf_resources() {
@@ -1151,9 +1161,13 @@ core::Result<void> UvcCamera::start(FrameCallback on_frame) {
     if (is_streaming_.load()) {
         return core::Result<void>::ok();
     }
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
 
     frame_callback_ = std::move(on_frame);
     is_streaming_.store(true);
+    is_disconnected_.store(false);
     frames_captured_ = 0;
     frames_dropped_hw_ = 0;
 
@@ -1162,14 +1176,20 @@ core::Result<void> UvcCamera::start(FrameCallback on_frame) {
 }
 
 void UvcCamera::stop() {
-    if (is_streaming_.exchange(false)) {
+    is_streaming_.store(false);
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
         if (mf_reader_) {
             reinterpret_cast<IMFSourceReader*>(mf_reader_)->Flush(
                 static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM));
         }
-        if (worker_thread_.joinable()) {
-            worker_thread_.join();
+        if (mf_source_) {
+            // Shutdown media source to immediately unblock any stalled synchronous ReadSample()
+            reinterpret_cast<IMFMediaSource*>(mf_source_)->Shutdown();
         }
+    }
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
     }
 }
 
@@ -1179,7 +1199,12 @@ bool UvcCamera::try_reconnect() {
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (!is_streaming_.load()) return false;
         SABIT_LOG_INFO("Reconnecting UVC Camera in ", delays_sec[attempt], " s (attempt ", attempt + 1, "/5)...");
-        std::this_thread::sleep_for(std::chrono::seconds(delays_sec[attempt]));
+        const int slices = delays_sec[attempt] * 20;
+        for (int s = 0; s < slices; ++s) {
+            if (!is_streaming_.load()) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (!is_streaming_.load()) return false;
 
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1242,6 +1267,7 @@ bool UvcCamera::try_reconnect() {
 
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
+            device_index_ = matched;
             mf_source_ = pSource;
             mf_reader_ = pReader;
             is_open_ = true;
@@ -1266,7 +1292,12 @@ bool UvcCamera::try_reconnect() {
 }
 
 void UvcCamera::worker_loop() {
-    IMFSourceReader* pReader = reinterpret_cast<IMFSourceReader*>(mf_reader_);
+    MFScope worker_mf_guard;
+    IMFSourceReader* pReader = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        pReader = reinterpret_cast<IMFSourceReader*>(mf_reader_);
+    }
     if (!pReader) return;
 
     auto last_fps_time = std::chrono::steady_clock::now();

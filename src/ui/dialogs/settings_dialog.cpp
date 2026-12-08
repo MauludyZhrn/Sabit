@@ -169,15 +169,25 @@ SettingsDialog::SettingsDialog(
     loc_form->setHorizontalSpacing(18);
     loc_form->setVerticalSpacing(10);
 
+    site_tz_offset_ = current_site.timezone_offset_hours;
+    custom_site_name_ = current_site.name;
+
     site_preset_combo_ = new QComboBox(loc_tab);
     site_preset_combo_->setFixedWidth(280);
     const auto presets = astro::Site::indonesian_presets();
-    int selected_preset_idx = 0;
+    int selected_preset_idx = -1;
     for (size_t i = 0; i < presets.size(); ++i) {
         site_preset_combo_->addItem(QString::fromStdString(presets[i].name), static_cast<int>(i));
         if (presets[i].name == current_site.name) {
             selected_preset_idx = static_cast<int>(i);
         }
+    }
+    if (selected_preset_idx < 0) {
+        QString custom_lbl = current_site.name.empty()
+            ? (is_id ? "Kustom (Manual)" : "Custom (Manual)")
+            : QString::fromStdString(current_site.name);
+        site_preset_combo_->addItem(custom_lbl, -1);
+        selected_preset_idx = site_preset_combo_->count() - 1;
     }
     site_preset_combo_->setCurrentIndex(selected_preset_idx);
 
@@ -206,10 +216,13 @@ SettingsDialog::SettingsDialog(
     elev_spin_->setFixedWidth(180);
 
     connect(site_preset_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, presets](int idx) {
-        if (idx >= 0 && static_cast<size_t>(idx) < presets.size()) {
-            lat_spin_->setValue(presets[idx].latitude);
-            lon_spin_->setValue(presets[idx].longitude);
-            elev_spin_->setValue(presets[idx].elevation_m);
+        const int p_idx = site_preset_combo_->itemData(idx).toInt();
+        if (p_idx >= 0 && static_cast<size_t>(p_idx) < presets.size()) {
+            lat_spin_->setValue(presets[p_idx].latitude);
+            lon_spin_->setValue(presets[p_idx].longitude);
+            elev_spin_->setValue(presets[p_idx].elevation_m);
+            site_tz_offset_ = presets[p_idx].timezone_offset_hours;
+            custom_site_name_ = presets[p_idx].name;
         }
     });
 
@@ -709,12 +722,15 @@ Language SettingsDialog::selected_language() const {
 }
 
 astro::Site SettingsDialog::selected_site() const {
+    const std::string name = site_preset_combo_
+        ? site_preset_combo_->currentText().toStdString()
+        : (custom_site_name_.empty() ? "Semarang" : custom_site_name_);
     auto res = astro::Site::create(
-        site_preset_combo_->currentText().toStdString(),
+        name,
         lat_spin_->value(),
         lon_spin_->value(),
         elev_spin_->value(),
-        7.0,
+        site_tz_offset_,
         true);
     if (res.is_ok()) {
         return res.value();

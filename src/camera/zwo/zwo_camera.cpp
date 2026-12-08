@@ -71,7 +71,15 @@ bool ZwoCamera::load_sdk() {
     p_ASIGetVideoData = reinterpret_cast<Fn_ASIGetVideoData>(load_fn("ASIGetVideoData"));
     p_ASIGetSDKVersion = reinterpret_cast<Fn_ASIGetSDKVersion>(load_fn("ASIGetSDKVersion"));
 
-    return (p_ASIGetNumOfConnectedCameras && p_ASIOpenCamera && p_ASIInitCamera);
+    const bool ok = (p_ASIGetNumOfConnectedCameras && p_ASIGetCameraProperty &&
+                     p_ASIOpenCamera && p_ASIInitCamera && p_ASICloseCamera &&
+                     p_ASIGetControlValue && p_ASISetControlValue &&
+                     p_ASIGetROIFormat && p_ASISetROIFormat &&
+                     p_ASIStartVideoCapture && p_ASIStopVideoCapture && p_ASIGetVideoData);
+    if (!ok) {
+        unload_sdk();
+    }
+    return ok;
 }
 
 void ZwoCamera::unload_sdk() {
@@ -240,11 +248,14 @@ core::Result<CameraSettings> ZwoCamera::apply(const CameraSettings& settings) {
         // Enqueue command to be executed in camera thread with coalescing (non-blocking UI)
         std::lock_guard<std::mutex> lock(cmd_mutex_);
         if (settings.auto_exposure.has_value()) active_settings_.auto_exposure = settings.auto_exposure;
-        if (settings.exposure_us.has_value()) active_settings_.exposure_us = std::clamp<int64_t>(*settings.exposure_us, 32, 3600000000LL);
+        if (settings.exposure_us.has_value()) active_settings_.exposure_us = std::clamp<int64_t>(*settings.exposure_us, 32, 2147000000LL);
         if (settings.auto_gain.has_value()) active_settings_.auto_gain = settings.auto_gain;
         if (settings.gain.has_value()) active_settings_.gain = std::clamp(*settings.gain, 0.0, 600.0);
         if (settings.wb_red.has_value()) active_settings_.wb_red = settings.wb_red;
         if (settings.wb_blue.has_value()) active_settings_.wb_blue = settings.wb_blue;
+        if (settings.binning.has_value()) active_settings_.binning = settings.binning;
+        if (settings.bit_depth.has_value()) active_settings_.bit_depth = settings.bit_depth;
+        if (settings.cooler.has_value()) active_settings_.cooler = settings.cooler;
 
         while (!cmd_queue_.empty()) {
             auto stale = std::move(cmd_queue_.front());
@@ -253,7 +264,7 @@ core::Result<CameraSettings> ZwoCamera::apply(const CameraSettings& settings) {
                 stale.promise->set_value(core::Result<CameraSettings>::ok(active_settings_));
             }
         }
-        cmd_queue_.push(Command{settings, nullptr});
+        cmd_queue_.push(Command{active_settings_, nullptr});
         return core::Result<CameraSettings>::ok(active_settings_);
     } else {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -266,14 +277,15 @@ core::Result<CameraSettings> ZwoCamera::execute_apply_hardware(const CameraSetti
         return core::Result<CameraSettings>::err(core::ErrorCode::InvalidState, "Hardware unavailable");
     }
 
-    // 1. Exposure
+    // 1. Exposure (Windows long is 32-bit signed: clamp <= 2147s to prevent overflow)
     ASI_BOOL exp_auto = (req.auto_exposure.value_or(active_settings_.auto_exposure.value_or(false))) ? ASI_TRUE : ASI_FALSE;
     if (req.exposure_us.has_value() || req.auto_exposure.has_value()) {
         int64_t exp = req.exposure_us.value_or(active_settings_.exposure_us.value_or(100000));
         if (exp < 32 || exp > 3600000000LL) {
             return core::Result<CameraSettings>::err(core::ErrorCode::OutOfRange, "Exposure out of valid range");
         }
-        p_ASISetControlValue(camera_id_, ASI_EXPOSURE, static_cast<long>(exp), exp_auto);
+        long exp_clamped = static_cast<long>(std::min<int64_t>(exp, 2147000000LL));
+        p_ASISetControlValue(camera_id_, ASI_EXPOSURE, exp_clamped, exp_auto);
     }
 
     // 2. Gain
@@ -294,19 +306,22 @@ core::Result<CameraSettings> ZwoCamera::execute_apply_hardware(const CameraSetti
         p_ASISetControlValue(camera_id_, ASI_WB_B, static_cast<long>(*req.wb_blue), ASI_FALSE);
     }
 
-    // 3. Binning & Bit depth
-    int bin = req.binning.value_or(active_settings_.binning.value_or(1));
+    // 3. Binning & Bit depth (align width%8==0, height%2==0; pause video mode around SetROIFormat)
+    int bin = std::max(1, req.binning.value_or(active_settings_.binning.value_or(1)));
     int bd = req.bit_depth.value_or(active_settings_.bit_depth.value_or(16));
     ASI_IMG_TYPE img_type = (bd == 8) ? ASI_IMG_RAW8 : ASI_IMG_RAW16;
 
-    int cur_w = 0, cur_h = 0, cur_bin = 0;
+    int cur_w = 0, cur_h = 0, cur_bin = 1;
     ASI_IMG_TYPE cur_type = ASI_IMG_RAW16;
     p_ASIGetROIFormat(camera_id_, &cur_w, &cur_h, &cur_bin, &cur_type);
 
-    int target_w = caps_.max_width / bin;
-    int target_h = caps_.max_height / bin;
+    int target_w = std::max(8, (caps_.max_width / bin) & ~7);
+    int target_h = std::max(2, (caps_.max_height / bin) & ~1);
     if (target_w != cur_w || target_h != cur_h || bin != cur_bin || img_type != cur_type) {
+        const bool was_streaming = is_streaming_.load();
+        if (was_streaming) p_ASIStopVideoCapture(camera_id_);
         p_ASISetROIFormat(camera_id_, target_w, target_h, bin, img_type);
+        if (was_streaming) p_ASIStartVideoCapture(camera_id_);
     }
 
     // 4. Cooler
@@ -326,11 +341,17 @@ core::Result<CameraSettings> ZwoCamera::execute_apply_hardware(const CameraSetti
 
     p_ASIGetROIFormat(camera_id_, &cur_w, &cur_h, &cur_bin, &cur_type);
 
-    CameraSettings applied;
+    // Preserve non-readback settings (auto_exposure, auto_gain, wb_red, wb_blue, cooler)
+    CameraSettings applied = active_settings_;
     applied.exposure_us = exp_read;
     applied.gain = static_cast<double>(gain_read);
     applied.binning = cur_bin;
-    applied.bit_depth = (cur_type == ASI_IMG_RAW8) ? 8 : 16;
+    applied.bit_depth = (cur_type == ASI_IMG_RAW8 || cur_type == ASI_IMG_Y8) ? 8 : 16;
+    if (req.auto_exposure.has_value()) applied.auto_exposure = req.auto_exposure;
+    if (req.auto_gain.has_value()) applied.auto_gain = req.auto_gain;
+    if (req.wb_red.has_value()) applied.wb_red = req.wb_red;
+    if (req.wb_blue.has_value()) applied.wb_blue = req.wb_blue;
+    if (req.cooler.has_value()) applied.cooler = req.cooler;
     active_settings_ = applied;
 
     return applied;
@@ -344,6 +365,9 @@ core::Result<void> ZwoCamera::start(FrameCallback on_frame) {
     if (is_streaming_.load()) {
         return core::Result<void>::err(core::ErrorCode::InvalidState, "Streaming already active");
     }
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
 
     frame_callback_ = std::move(on_frame);
     is_streaming_.store(true);
@@ -354,19 +378,22 @@ core::Result<void> ZwoCamera::start(FrameCallback on_frame) {
 }
 
 void ZwoCamera::stop() {
-    if (is_streaming_.exchange(false)) {
-        if (worker_thread_.joinable()) {
-            worker_thread_.join();
-        }
+    is_streaming_.store(false);
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
     }
 }
 
 bool ZwoCamera::try_reconnect() {
-    // Exponential backoff: 1, 2, 4, 8 seconds (max 5 attempts, FR-05)
+    // Exponential backoff: 1, 2, 4, 8 seconds (interruptible in 50ms slices)
     int delays_sec[] = {1, 2, 4, 8, 8};
     for (int attempt = 0; attempt < 5; ++attempt) {
         SABIT_LOG_INFO("[ZWO Reconnect] Attempt ", attempt + 1, " after ", delays_sec[attempt], "s...");
-        std::this_thread::sleep_for(std::chrono::seconds(delays_sec[attempt]));
+        const int slices = delays_sec[attempt] * 20;
+        for (int s = 0; s < slices; ++s) {
+            if (!is_streaming_.load()) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
 
         if (!is_streaming_.load()) return false;
 
@@ -395,6 +422,7 @@ void ZwoCamera::camera_worker_loop() {
     uint64_t seq = 0;
     auto last_fps_time = std::chrono::steady_clock::now();
     uint64_t frames_in_second = 0;
+    std::vector<uint8_t> capture_buf;
 
     while (is_streaming_.load()) {
         // 1. Process CMDQ queue
@@ -411,44 +439,60 @@ void ZwoCamera::camera_worker_loop() {
             }
         }
 
-        // 2. Query ROI format to know buffer size
+        // 2. Query ROI format to know buffer size (guard errors & zero dimensions)
         int w = 0, h = 0, bin = 1;
         ASI_IMG_TYPE img_type = ASI_IMG_RAW16;
-        p_ASIGetROIFormat(camera_id_, &w, &h, &bin, &img_type);
-
-        int bytes_per_pixel = (img_type == ASI_IMG_RAW8) ? 1 : 2;
-        long buffer_size = static_cast<long>(w * h * bytes_per_pixel);
-
-        core::Frame frame = core::Frame::create_allocated(w, h, 1, 16);
-        frame.seq = ++seq;
-        frame.binning = bin;
-        frame.bayer = (bin > 1 || !caps_.is_color) ? core::BayerPattern::None : caps_.bayer;
-
-        // 3. Capture frame data (handle 8-bit vs 16-bit buffer properly)
-        std::vector<uint8_t> raw8_buf;
-        unsigned char* capture_ptr = nullptr;
-        if (img_type == ASI_IMG_RAW8) {
-            raw8_buf.resize(static_cast<size_t>(buffer_size));
-            capture_ptr = raw8_buf.data();
-        } else {
-            capture_ptr = reinterpret_cast<unsigned char*>(frame.pixels.get());
+        if (p_ASIGetROIFormat(camera_id_, &w, &h, &bin, &img_type) != ASI_SUCCESS || w <= 0 || h <= 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
         }
 
+        const int bytes_per_pixel = (img_type == ASI_IMG_RAW8 || img_type == ASI_IMG_Y8) ? 1
+                                  : (img_type == ASI_IMG_RGB24) ? 3 : 2;
+        const size_t req_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * static_cast<size_t>(bytes_per_pixel);
+        if (req_bytes == 0 || req_bytes > 512ULL * 1024ULL * 1024ULL) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
+        if (capture_buf.size() < req_bytes) {
+            capture_buf.resize(req_bytes);
+        }
+
+        // 3. Capture into reusable buffer (avoids 250-600 MB/s alloc thrashing during long exposures!)
         ASI_ERROR_CODE err = p_ASIGetVideoData(
             camera_id_,
-            capture_ptr,
-            buffer_size,
+            capture_buf.data(),
+            static_cast<long>(req_bytes),
             200 // timeout in ms
         );
 
         if (err == ASI_SUCCESS) {
-            if (img_type == ASI_IMG_RAW8) {
-                uint16_t* dst = frame.pixels.get();
-                size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
-                for (size_t i = 0; i < total; ++i) {
-                    uint16_t v = raw8_buf[i];
+            const int out_ch = (img_type == ASI_IMG_RGB24) ? 3 : 1;
+            core::Frame frame = core::Frame::create_allocated(w, h, out_ch, 16);
+            if (!frame.is_valid()) continue;
+            frame.seq = ++seq;
+            frame.binning = bin;
+            frame.bayer = (bin > 1 || out_ch == 3 || !caps_.is_color) ? core::BayerPattern::None : caps_.bayer;
+
+            uint16_t* dst = frame.pixels.get();
+            const size_t plane_px = static_cast<size_t>(w) * static_cast<size_t>(h);
+            if (img_type == ASI_IMG_RAW8 || img_type == ASI_IMG_Y8) {
+                for (size_t i = 0; i < plane_px; ++i) {
+                    uint16_t v = capture_buf[i];
                     dst[i] = static_cast<uint16_t>((v << 8) | v);
                 }
+            } else if (img_type == ASI_IMG_RGB24) {
+                // ZWO ASI_IMG_RGB24 is BGR24 -> convert to RGB 16-bit
+                for (size_t i = 0; i < plane_px; ++i) {
+                    uint16_t b = capture_buf[i * 3 + 0];
+                    uint16_t g = capture_buf[i * 3 + 1];
+                    uint16_t r = capture_buf[i * 3 + 2];
+                    dst[i * 3 + 0] = static_cast<uint16_t>((r << 8) | r);
+                    dst[i * 3 + 1] = static_cast<uint16_t>((g << 8) | g);
+                    dst[i * 3 + 2] = static_cast<uint16_t>((b << 8) | b);
+                }
+            } else {
+                std::memcpy(dst, capture_buf.data(), plane_px * sizeof(uint16_t));
             }
             // Read temperature periodically
             long temp_raw = 0;

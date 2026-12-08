@@ -263,8 +263,16 @@ bool SessionSummaryDialog::export_official_pdf(
                 QString::asprintf("Elong: %.2f deg  |  Illum: %.2f %%  |  W: %.2f arcmin",
                                   phen.elongation_deg, phen.illumination_fraction * 100.0, phen.crescent_width_arcmin));
 
-    QString sunset_str = QString::fromStdString(core::Clock::to_iso8601(times.sunset_utc));
-    QString moonset_str = QString::fromStdString(core::Clock::to_iso8601(times.moonset_utc));
+    auto fmt_utc_hms = [](const core::Clock::TimePoint& tp) -> QString {
+        if (tp.time_since_epoch().count() == 0) return "--:--:-- UTC";
+        std::string iso = core::Clock::to_iso8601(tp);
+        if (iso.size() >= 19) {
+            return QString::fromStdString(iso.substr(11, 8)) + " UTC";
+        }
+        return QString::fromStdString(iso);
+    };
+    QString sunset_str = fmt_utc_hms(times.sunset_utc);
+    QString moonset_str = fmt_utc_hms(times.moonset_utc);
     draw_kv_row(is_id ? "Matahari Terbenam / Bulan Terbenam" : "Sunset / Moonset (UTC)",
                 QString("%1  |  %2  (Lag: %3 min)").arg(sunset_str, moonset_str).arg(times.lag_time_minutes, 0, 'f', 1));
 

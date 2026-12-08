@@ -105,8 +105,15 @@ private:
     QLabel* temp_lbl_{nullptr};
 
     std::string last_temp_text_;
-    bool updating_ui_{false};
+    int updating_ui_depth_{0};
     bool pending_readback_{false};
+
+    struct UiGuard {
+        int& depth;
+        explicit UiGuard(int& d) noexcept : depth(d) { ++depth; }
+        ~UiGuard() { --depth; }
+    };
+    [[nodiscard]] bool is_updating_ui() const noexcept { return updating_ui_depth_ > 0; }
 };
 
 } // namespace sabit::ui

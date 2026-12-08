@@ -120,10 +120,13 @@ void EphemerisPanel::update_ephemeris(const astro::Site& site, const astro::Moon
     bool is_id = (Translator::instance().language() == Language::Indonesian);
     auto now_tp = (phen.timestamp_utc.time_since_epoch().count() > 0) ? phen.timestamp_utc : core::Clock::now_utc();
 
-    // 0. Real-Time Gregorian Day/Date + Local Clock & Hijri Date + UTC Clock
+    // 0. Real-Time Gregorian Day/Date + Local Clock & Hijri Date (advances at Maghrib/Sunset) + UTC Clock
     auto ldt = astro::HijriCalendar::decompose_local_time(now_tp, site.timezone_offset_hours);
     auto utc_dt = astro::HijriCalendar::decompose_local_time(now_tp, 0.0);
-    auto hijri = astro::HijriCalendar::from_gregorian(ldt.year, ldt.month, ldt.day);
+    const bool post_maghrib = (times.sunset_utc.time_since_epoch().count() > 0 && now_tp >= times.sunset_utc);
+    const auto hijri_tp = post_maghrib ? (now_tp + std::chrono::hours(24)) : now_tp;
+    auto hijri_ldt = astro::HijriCalendar::decompose_local_time(hijri_tp, site.timezone_offset_hours);
+    auto hijri = astro::HijriCalendar::from_gregorian(hijri_ldt.year, hijri_ldt.month, hijri_ldt.day);
 
     char masehi_buf[128];
     if (is_id) {
@@ -143,11 +146,11 @@ void EphemerisPanel::update_ephemeris(const astro::Site& site, const astro::Moon
     char hijri_buf[128];
     if (is_id) {
         std::snprintf(hijri_buf, sizeof(hijri_buf), "%s, %d %s %d H | %02d:%02d:%02d UTC",
-                      ldt.hijri_weekday_name_id().c_str(), hijri.day, hijri.month_name_id().c_str(), hijri.year,
+                      hijri_ldt.hijri_weekday_name_id().c_str(), hijri.day, hijri.month_name_id().c_str(), hijri.year,
                       utc_dt.hour, utc_dt.minute, utc_dt.second);
     } else {
         std::snprintf(hijri_buf, sizeof(hijri_buf), "%s, %d %s %d AH | %02d:%02d:%02d UTC",
-                      ldt.weekday_name_en().c_str(), hijri.day, hijri.month_name_en().c_str(), hijri.year,
+                      hijri_ldt.weekday_name_en().c_str(), hijri.day, hijri.month_name_en().c_str(), hijri.year,
                       utc_dt.hour, utc_dt.minute, utc_dt.second);
     }
     if (last_hijri_text_ != hijri_buf) {

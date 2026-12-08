@@ -87,9 +87,17 @@ void SabitStatusBar::retranslate_ui() {
 }
 
 void SabitStatusBar::set_record_target(int target_frames) {
-    target_frames_ = target_frames > 0 ? target_frames : 100;
-    frame_bar_->setMaximum(target_frames_);
-    frame_count_badge_->set_text(QString("0/%1").arg(target_frames_));
+    target_frames_ = target_frames > 0 ? target_frames : 0;
+    if (target_frames_ > 0) {
+        frame_bar_->setRange(0, target_frames_);
+        frame_bar_->setValue(0);
+        frame_count_badge_->set_text(QString("0/%1").arg(target_frames_));
+    } else {
+        frame_bar_->setRange(0, 100);
+        frame_bar_->setValue(0);
+        frame_count_badge_->set_text("0/Inf");
+    }
+    last_frame_text_.clear();
 }
 
 void SabitStatusBar::set_custom_status(const QString& text) {
@@ -186,13 +194,28 @@ void SabitStatusBar::update_status(const app::SystemStatus& st) {
 
     // 5. Frame Progress Bar & Pill
     const uint64_t current_rec = st.frames_recorded;
-    const int display_max = target_frames_ > 0 ? target_frames_ : 100;
-    frame_bar_->setMaximum(display_max);
-    frame_bar_->setValue(static_cast<int>(std::min<uint64_t>(current_rec, display_max)));
-
     char fbuf[64];
-    std::snprintf(fbuf, sizeof(fbuf), "%llu/%d",
-                  static_cast<unsigned long long>(current_rec), display_max);
+    if (target_frames_ > 0) {
+        if (frame_bar_->maximum() != target_frames_) {
+            frame_bar_->setRange(0, target_frames_);
+        }
+        frame_bar_->setValue(static_cast<int>(std::min<uint64_t>(current_rec, static_cast<uint64_t>(target_frames_))));
+        std::snprintf(fbuf, sizeof(fbuf), "%llu/%d",
+                      static_cast<unsigned long long>(current_rec), target_frames_);
+    } else {
+        if (st.is_recording) {
+            if (frame_bar_->maximum() != 0) {
+                frame_bar_->setRange(0, 0);
+            }
+        } else {
+            if (frame_bar_->maximum() != 100) {
+                frame_bar_->setRange(0, 100);
+            }
+            frame_bar_->setValue(0);
+        }
+        std::snprintf(fbuf, sizeof(fbuf), "%llu/Inf",
+                      static_cast<unsigned long long>(current_rec));
+    }
     if (last_frame_text_ != fbuf) {
         last_frame_text_ = fbuf;
         frame_count_badge_->set_text(QString::fromUtf8(fbuf));

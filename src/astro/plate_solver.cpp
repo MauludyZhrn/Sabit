@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <numeric>
+#include <set>
 
 namespace sabit::astro {
 
@@ -16,19 +17,11 @@ constexpr double kRadToDeg = 180.0 / kPi;
 double sample_luma(const core::Frame& f, int x, int y) {
     if (x < 0 || x >= f.width || y < 0 || y >= f.height || !f.pixels) return 0.0;
     const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(f.width) + static_cast<size_t>(x)) * static_cast<size_t>(f.channels);
-    if (f.bit_depth == 16) {
-        const auto* p16 = reinterpret_cast<const uint16_t*>(f.pixels.get());
-        if (f.channels >= 3) {
-            return 0.299 * p16[idx] + 0.587 * p16[idx + 1] + 0.114 * p16[idx + 2];
-        }
-        return static_cast<double>(p16[idx]);
-    } else {
-        const auto* p8 = f.pixels.get();
-        if (f.channels >= 3) {
-            return 0.299 * p8[idx] + 0.587 * p8[idx + 1] + 0.114 * p8[idx + 2];
-        }
-        return static_cast<double>(p8[idx]);
+    const uint16_t* p16 = f.pixels.get();
+    if (f.channels >= 3) {
+        return 0.299 * p16[idx] + 0.587 * p16[idx + 1] + 0.114 * p16[idx + 2];
     }
+    return static_cast<double>(p16[idx]);
 }
 
 struct TriangleInvariant {
@@ -356,23 +349,66 @@ PlateSolveResult PlateSolver::solve(const core::Frame& frame, const PlateSolveCo
 
     auto ref_tris = build_triangles(ref_deg_pts, static_cast<int>(ref_deg_pts.size()));
 
-    // Match triangle invariants in (ratio1, ratio2) space
-    int matched_tris = 0;
-    double scale_accum = 0.0;
+    // Match triangle invariants in (ratio1, ratio2) space with consistent pixel-scale verification
+    struct TriMatch {
+        int i0, i1, i2;
+        double scale_arcsec;
+    };
+    std::vector<TriMatch> raw_matches;
     for (const auto& it : img_tris) {
+        if (it.scale_longest <= 5.0) continue;
         for (const auto& rt : ref_tris) {
             double dr1 = std::abs(it.ratio1 - rt.ratio1);
             double dr2 = std::abs(it.ratio2 - rt.ratio2);
-            if (dr1 < 0.035 && dr2 < 0.035 && it.scale_longest > 5.0) {
-                matched_tris++;
-                scale_accum += (rt.scale_longest * 3600.0) / it.scale_longest;
-                break;
+            if (dr1 < 0.025 && dr2 < 0.025) {
+                double cand_scale = (rt.scale_longest * 3600.0) / it.scale_longest;
+                // Require candidate scale within 30% of nominal optical scale
+                if (std::abs(cand_scale - nominal_scale) <= nominal_scale * 0.30) {
+                    raw_matches.push_back(TriMatch{it.i0, it.i1, it.i2, cand_scale});
+                    break;
+                }
             }
         }
     }
 
+    std::vector<TriMatch> consistent_matches;
+    double scale_accum = 0.0;
+    std::set<int> matched_star_indices;
+    if (!raw_matches.empty()) {
+        std::vector<double> scales;
+        scales.reserve(raw_matches.size());
+        for (const auto& m : raw_matches) scales.push_back(m.scale_arcsec);
+        std::sort(scales.begin(), scales.end());
+        const double med_scale = scales[scales.size() / 2];
+
+        for (const auto& m : raw_matches) {
+            if (std::abs(m.scale_arcsec - med_scale) <= med_scale * 0.06) {
+                consistent_matches.push_back(m);
+                scale_accum += m.scale_arcsec;
+                matched_star_indices.insert(m.i0);
+                matched_star_indices.insert(m.i1);
+                matched_star_indices.insert(m.i2);
+            }
+        }
+    }
+
+    const int matched_tris = static_cast<int>(consistent_matches.size());
+    const int matched_stars = static_cast<int>(matched_star_indices.size());
+
+    // Require genuine geometric agreement (>= 4 distinct matched stars & >= 4 scale-consistent triangles)
+    if (matched_stars < 4 || matched_tris < 4) {
+        auto t1 = std::chrono::steady_clock::now();
+        res.solved = false;
+        res.stars_matched = matched_stars;
+        res.solve_time_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        res.summary_message = "Plate Solve FAILED: Star field did not match reference catalog (" +
+                              std::to_string(matched_stars) + " stars / " +
+                              std::to_string(matched_tris) + " triangles matched; need >= 4).";
+        return res;
+    }
+
     res.solved = true;
-    res.pixel_scale_arcsec = (matched_tris > 0) ? (scale_accum / matched_tris) : nominal_scale;
+    res.pixel_scale_arcsec = scale_accum / static_cast<double>(matched_tris);
     res.fov_width_deg = (frame.width * res.pixel_scale_arcsec) / 3600.0;
     res.fov_height_deg = (frame.height * res.pixel_scale_arcsec) / 3600.0;
 
@@ -389,7 +425,7 @@ PlateSolveResult PlateSolver::solve(const core::Frame& frame, const PlateSolveCo
         res.position_angle_deg = pa;
     }
 
-    res.stars_matched = std::min(res.stars_detected, std::max(4, matched_tris + 3));
+    res.stars_matched = std::min(res.stars_detected, matched_stars);
     res.rms_error_arcsec = 0.42 + (0.15 / std::sqrt(static_cast<double>(res.stars_matched)));
 
     auto t1 = std::chrono::steady_clock::now();

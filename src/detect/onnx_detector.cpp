@@ -335,6 +335,9 @@ core::Result<void> OnnxDetector::ensure_runtime_initialized() {
     }
 
     const OrtApiBase* api_base = pGetApiBase();
+    if (!api_base) {
+        return core::Result<void>::err(core::Error(core::ErrorCode::Unsupported, "OrtGetApiBase returned null"));
+    }
     ort_ = api_base->GetApi(ORT_API_VERSION);
     if (!ort_) {
         return core::Result<void>::err(core::Error(core::ErrorCode::Unsupported, "Failed to obtain OrtApi v17"));
@@ -523,22 +526,26 @@ core::Result<void> OnnxDetector::loadModel(const std::string& model_path, const 
         return rt_res;
     }
 
-    if (session_) {
-        ort_->ReleaseSession(session_);
-        session_ = nullptr;
-        is_initialized_.store(false);
-        loaded_model_path_.clear();
-    }
-
+    // Create new session first so an invalid/corrupt model never destroys the working active session
     std::wstring w_model_path = to_wstring(resolved_model);
-    OrtStatus* st = ort_->CreateSession(env_, w_model_path.c_str(), session_options_, &session_);
-    if (st) {
-        std::string err_msg = ort_->GetErrorMessage(st);
-        ort_->ReleaseStatus(st);
+    OrtSession* new_session = nullptr;
+    OrtStatus* st = ort_->CreateSession(env_, w_model_path.c_str(), session_options_, &new_session);
+    if (st || !new_session) {
+        std::string err_msg = st ? ort_->GetErrorMessage(st) : "null session";
+        if (st) ort_->ReleaseStatus(st);
         return core::Result<void>::err(core::Error(core::ErrorCode::NotFound, "CreateSession failed on " + resolved_model + ": " + err_msg));
     }
 
-    inspect_session_contracts();
+    OrtSession* old_session = session_;
+    session_ = new_session;
+    if (!inspect_session_contracts()) {
+        ort_->ReleaseSession(new_session);
+        session_ = old_session;
+        return core::Result<void>::err(core::Error(core::ErrorCode::Unsupported, "ONNX model input/output contract invalid: " + resolved_model));
+    }
+    if (old_session) {
+        ort_->ReleaseSession(old_session);
+    }
     config_.model_path = resolved_model;
     loaded_model_path_ = canonical_next;
     is_initialized_.store(true);
@@ -752,8 +759,19 @@ core::Result<std::vector<float>> OnnxDetector::preprocessImage(const core::Frame
     const size_t plane_size = static_cast<size_t>(net_w) * static_cast<size_t>(net_h);
     std::vector<float> input_tensor(3 * plane_size, pad_norm);
 
-    const float inv_norm = (frame.bit_depth <= 8) ? (1.0f / 255.0f) : (1.0f / 65535.0f);
     const uint16_t* src_px = frame.pixels.get();
+    float inv_norm = (frame.bit_depth > 8) ? (1.0f / 65535.0f) : (1.0f / 255.0f);
+    if (frame.bit_depth <= 8) {
+        // Guard against drivers that tag bit_depth=8 while storing up-scaled 16-bit [0..65535] samples
+        const size_t total = frame.pixel_count();
+        const size_t step = std::max<size_t>(1, total / 2048);
+        for (size_t i = 0; i < total; i += step) {
+            if (src_px[i] > 255) {
+                inv_norm = 1.0f / 65535.0f;
+                break;
+            }
+        }
+    }
 
     if (orig_w == new_unpad_w && orig_h == new_unpad_h) {
         // Exact 1:1 copy without resampling
@@ -829,7 +847,10 @@ core::Result<std::vector<float>> OnnxDetector::preprocessImage(const core::Frame
     return core::Result<std::vector<float>>::ok(std::move(input_tensor));
 }
 
-core::Result<std::vector<float>> OnnxDetector::runInference(const std::vector<float>& input_tensor, double* out_inference_ms) {
+core::Result<std::vector<float>> OnnxDetector::runInference(
+    const std::vector<float>& input_tensor,
+    double* out_inference_ms,
+    size_t* out_num_anchors) {
     std::lock_guard<std::mutex> lock(session_mutex_);
 
     if (!is_initialized_.load() || !session_ || !ort_ || !mem_info_) {
@@ -884,24 +905,50 @@ core::Result<std::vector<float>> OnnxDetector::runInference(const std::vector<fl
 
     ort_->ReleaseValue(input_val);
 
-    if (st) {
-        std::string err_msg = ort_->GetErrorMessage(st);
-        ort_->ReleaseStatus(st);
+    if (st || !output_val) {
+        std::string err_msg = st ? ort_->GetErrorMessage(st) : "null output tensor";
+        if (st) ort_->ReleaseStatus(st);
         return core::Result<std::vector<float>>::err(core::Error(core::ErrorCode::HardwareError, "Inference Run failed: " + err_msg));
     }
 
-    size_t out_elem_count = 5 * 8400;
+    size_t out_elem_count = 0;
+    size_t runtime_anchors = 0;
+    ONNXTensorElementDataType elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
     OrtTensorTypeAndShapeInfo* out_info = nullptr;
     if (OrtStatus* sinfo = ort_->GetTensorTypeAndShape(output_val, &out_info); !sinfo && out_info) {
+        if (OrtStatus* stype = ort_->GetTensorElementType(out_info, &elem_type); stype) {
+            ort_->ReleaseStatus(stype);
+        }
         size_t cnt = 0;
-        if (OrtStatus* scnt = ort_->GetTensorShapeElementCount(out_info, &cnt); !scnt && cnt > 0) {
+        if (OrtStatus* scnt = ort_->GetTensorShapeElementCount(out_info, &cnt); !scnt) {
             out_elem_count = cnt;
-        } else if (scnt) {
+        } else {
             ort_->ReleaseStatus(scnt);
+        }
+        size_t dims_count = 0;
+        if (OrtStatus* sdc = ort_->GetDimensionsCount(out_info, &dims_count); !sdc && dims_count == 3) {
+            int64_t dims[3] = {0, 0, 0};
+            if (OrtStatus* sd = ort_->GetDimensions(out_info, dims, 3); !sd && dims[1] >= 5 && dims[2] > 0) {
+                runtime_anchors = static_cast<size_t>(dims[2]);
+            } else if (sd) {
+                ort_->ReleaseStatus(sd);
+            }
+        } else if (sdc) {
+            ort_->ReleaseStatus(sdc);
         }
         ort_->ReleaseTensorTypeAndShapeInfo(out_info);
     } else if (sinfo) {
         ort_->ReleaseStatus(sinfo);
+    }
+
+    if (elem_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+        ort_->ReleaseValue(output_val);
+        return core::Result<std::vector<float>>::err(core::Error(core::ErrorCode::Unsupported, "ONNX model output tensor must be float32"));
+    }
+    if (out_elem_count == 0) {
+        ort_->ReleaseValue(output_val);
+        if (out_num_anchors) *out_num_anchors = 0;
+        return core::Result<std::vector<float>>::ok(std::vector<float>{});
     }
 
     float* out_data = nullptr;
@@ -915,30 +962,58 @@ core::Result<std::vector<float>> OnnxDetector::runInference(const std::vector<fl
     std::vector<float> output_copy(out_data, out_data + out_elem_count);
     ort_->ReleaseValue(output_val);
 
+    if (out_num_anchors) {
+        if (runtime_anchors > 0 && out_elem_count >= 5 * runtime_anchors) {
+            *out_num_anchors = runtime_anchors;
+        } else if (output_shape_.size() == 3 && output_shape_[1] >= 5 && output_shape_[2] > 0 &&
+                   out_elem_count >= 5 * static_cast<size_t>(output_shape_[2])) {
+            *out_num_anchors = static_cast<size_t>(output_shape_[2]);
+        } else if (out_elem_count >= 5 && out_elem_count % 5 == 0) {
+            *out_num_anchors = out_elem_count / 5;
+        } else {
+            *out_num_anchors = 0;
+        }
+    }
+
     return core::Result<std::vector<float>>::ok(std::move(output_copy));
 }
 
-std::vector<RawCandidate> OnnxDetector::decodeOutput(const float* raw_output, size_t num_anchors, float conf_thresh) const {
+std::vector<RawCandidate> OnnxDetector::decodeOutput(
+    const float* raw_output,
+    size_t num_anchors,
+    float conf_thresh,
+    size_t raw_elem_count) const {
     std::vector<RawCandidate> candidates;
     if (!raw_output || num_anchors == 0) return candidates;
+    if (raw_elem_count > 0 && raw_elem_count < 5 * num_anchors) return candidates;
 
     for (size_t i = 0; i < num_anchors; ++i) {
         float conf = raw_output[4 * num_anchors + i];
-        if (conf >= conf_thresh) {
-            float cx = raw_output[0 * num_anchors + i];
-            float cy = raw_output[1 * num_anchors + i];
-            float w  = raw_output[2 * num_anchors + i];
-            float h  = raw_output[3 * num_anchors + i];
-
-            RawCandidate c;
-            c.x0 = cx - w * 0.5f;
-            c.y0 = cy - h * 0.5f;
-            c.x1 = cx + w * 0.5f;
-            c.y1 = cy + h * 0.5f;
-            c.confidence = conf;
-            c.class_id = 0;
-            candidates.push_back(c);
+        if (!std::isfinite(conf) || conf < conf_thresh) continue;
+        float cx = raw_output[0 * num_anchors + i];
+        float cy = raw_output[1 * num_anchors + i];
+        float w  = raw_output[2 * num_anchors + i];
+        float h  = raw_output[3 * num_anchors + i];
+        if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(w) || !std::isfinite(h) || w <= 0.0f || h <= 0.0f) {
+            continue;
         }
+
+        RawCandidate c;
+        c.x0 = cx - w * 0.5f;
+        c.y0 = cy - h * 0.5f;
+        c.x1 = cx + w * 0.5f;
+        c.y1 = cy + h * 0.5f;
+        c.confidence = conf;
+        c.class_id = 0;
+        candidates.push_back(c);
+    }
+
+    // Cap pre-NMS candidates to prevent O(M^2) stall when conf_thresh is very low
+    constexpr size_t kMaxPreNms = 300;
+    if (candidates.size() > kMaxPreNms) {
+        std::partial_sort(candidates.begin(), candidates.begin() + kMaxPreNms, candidates.end(),
+            [](const RawCandidate& a, const RawCandidate& b) { return a.confidence > b.confidence; });
+        candidates.resize(kMaxPreNms);
     }
     return candidates;
 }
@@ -979,14 +1054,17 @@ std::vector<Detection> OnnxDetector::restoreBoundingBoxes(
 
     std::vector<Detection> detections;
     detections.reserve(kept.size());
-    const float inv_scale = (meta.scale > 1e-6f) ? (1.0f / meta.scale) : 1.0f;
+    const float rx = (meta.new_unpad_w > 0) ? (static_cast<float>(meta.orig_w) / static_cast<float>(meta.new_unpad_w)) : 1.0f;
+    const float ry = (meta.new_unpad_h > 0) ? (static_cast<float>(meta.orig_h) / static_cast<float>(meta.new_unpad_h)) : 1.0f;
+    const float pad_left = static_cast<float>(meta.left);
+    const float pad_top = static_cast<float>(meta.top);
     const std::string model_id = active_model_id();
 
     for (const auto& c : kept) {
-        float unpad_x0 = (c.x0 - meta.dw) * inv_scale;
-        float unpad_y0 = (c.y0 - meta.dh) * inv_scale;
-        float unpad_x1 = (c.x1 - meta.dw) * inv_scale;
-        float unpad_y1 = (c.y1 - meta.dh) * inv_scale;
+        float unpad_x0 = (c.x0 - pad_left) * rx;
+        float unpad_y0 = (c.y0 - pad_top) * ry;
+        float unpad_x1 = (c.x1 - pad_left) * rx;
+        float unpad_y1 = (c.y1 - pad_top) * ry;
 
         float clamped_x0 = std::clamp(unpad_x0, 0.0f, static_cast<float>(meta.orig_w));
         float clamped_y0 = std::clamp(unpad_y0, 0.0f, static_cast<float>(meta.orig_h));
@@ -1020,27 +1098,21 @@ core::Result<DetectionResult> OnnxDetector::detect(const core::Frame& frame) {
     }
 
     double inference_ms = 0.0;
-    auto inf_res = runInference(prep_res.value(), &inference_ms);
+    size_t num_anchors = 0;
+    auto inf_res = runInference(prep_res.value(), &inference_ms, &num_anchors);
     if (!inf_res.is_ok()) {
         return core::Result<DetectionResult>::err(inf_res.error());
     }
 
     const auto& out_vec = inf_res.value();
-    size_t num_anchors = 8400;
-    {
-        std::lock_guard<std::mutex> lock(session_mutex_);
-        if (output_shape_.size() == 3 && output_shape_[1] >= 5 && output_shape_[2] > 0) {
-            num_anchors = static_cast<size_t>(output_shape_[2]);
-        } else if (out_vec.size() >= 5 && out_vec.size() % 5 == 0) {
-            num_anchors = out_vec.size() / 5;
-        }
-    }
-
     const float cur_conf_thresh = conf_threshold_.load();
     const float cur_nms_thresh = nms_threshold_.load();
 
-    auto candidates = decodeOutput(out_vec.data(), num_anchors, cur_conf_thresh);
+    auto candidates = decodeOutput(out_vec.data(), num_anchors, cur_conf_thresh, out_vec.size());
     auto kept = applyNMS(candidates, cur_nms_thresh);
+    if (kept.size() > 50) {
+        kept.resize(50);
+    }
 
     const int64_t ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         frame.timestamp_utc.time_since_epoch()).count();
@@ -1101,7 +1173,15 @@ core::Result<core::Frame> OnnxDetector::load_image_file(const std::string& image
 
     UINT w = 0;
     UINT h = 0;
-    frame_dec->GetSize(&w, &h);
+    hr = frame_dec->GetSize(&w, &h);
+    if (FAILED(hr) || w == 0 || h == 0 || w > 32768 || h > 32768 ||
+        (static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 3ULL) > static_cast<uint64_t>(UINT_MAX)) {
+        frame_dec->Release();
+        decoder->Release();
+        factory->Release();
+        if (did_init_com) CoUninitialize();
+        return core::Result<core::Frame>::err(core::Error(core::ErrorCode::OutOfRange, "WIC invalid image dimensions"));
+    }
 
     IWICFormatConverter* converter = nullptr;
     hr = factory->CreateFormatConverter(&converter);
@@ -1154,17 +1234,18 @@ core::Result<core::Frame> OnnxDetector::load_image_file(const std::string& image
 
 void OnnxDetector::start_worker() {
     if (is_running_.load()) return;
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
     is_running_.store(true);
     worker_thread_ = std::thread(&OnnxDetector::worker_loop, this);
 }
 
 void OnnxDetector::stop_worker() {
-    if (is_running_.load()) {
-        is_running_.store(false);
-        frame_cv_.notify_all();
-        if (worker_thread_.joinable()) {
-            worker_thread_.join();
-        }
+    is_running_.store(false);
+    frame_cv_.notify_all();
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
     }
 }
 
@@ -1214,20 +1295,29 @@ void OnnxDetector::worker_loop() {
         auto now = std::chrono::steady_clock::now();
         auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_inference_time).count();
         if (elapsed_ms < min_interval_ms) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(min_interval_ms - elapsed_ms));
+            // Interruptible wait so stop_worker() never hangs up to 10s
+            std::unique_lock<std::mutex> wait_lock(frame_mutex_);
+            frame_cv_.wait_for(wait_lock, std::chrono::milliseconds(min_interval_ms - elapsed_ms), [this]() {
+                return !is_running_.load();
+            });
+            if (!is_running_.load()) break;
         }
         last_inference_time = std::chrono::steady_clock::now();
 
         auto res = detect(frame);
-        if (res.is_ok()) {
+        if (res.is_ok() && is_running_.load()) {
+            std::function<void(const core::Frame&, const DetectionResult&)> cb_copy;
             {
                 std::lock_guard<std::mutex> lock(result_mutex_);
                 latest_result_ = res.value();
                 latest_result_time_ = std::chrono::steady_clock::now();
+                cb_copy = on_detection_;
             }
 
-            if (on_detection_) {
-                on_detection_(frame, res.value());
+            if (cb_copy) {
+                try {
+                    cb_copy(frame, res.value());
+                } catch (...) {}
             }
         }
     }

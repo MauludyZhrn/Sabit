@@ -95,6 +95,9 @@ ExportDialog::ExportDialog(app::AppController& controller, QWidget* parent)
 }
 
 ExportDialog::~ExportDialog() {
+    if (abort_handle_) {
+        abort_handle_->abort();
+    }
     if (send_thread_.joinable()) {
         send_thread_.join();
     }
@@ -138,15 +141,19 @@ void ExportDialog::on_send_email() {
         send_thread_.join();
     }
 
+    abort_handle_ = std::make_shared<HttpAbortHandle>();
+    auto abort_handle = abort_handle_;
     QPointer<ExportDialog> self(this);
-    send_thread_ = std::thread([self, dest, mask, diag_summary, logs_payload, is_id]() {
+    send_thread_ = std::thread([self, abort_handle, dest, mask, diag_summary, logs_payload, is_id]() {
         const DirectReportResult res = ReportIssueDialog::send_direct_report_sync(
             "[Sabit Diagnostics Package] Observation Audit Report",
             "[Diagnostics Export]",
             "Sabit Diagnostics Export Tool",
             QString("Automated diagnostic package submission from Sabit Export Dialog.\nRedacted: %1").arg(mask ? "Yes" : "No"),
             diag_summary,
-            logs_payload);
+            logs_payload,
+            QString(),
+            abort_handle);
 
         QMetaObject::invokeMethod(self, [self, res, dest, mask, is_id]() {
             if (!self) return;

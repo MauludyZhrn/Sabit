@@ -84,7 +84,9 @@ public:
     bool export_diagnostic_zip(const std::string& zip_dest_path, bool mask_coordinates = false) const;
 
 private:
-    void calculate_disk_usage();
+    void finish_locked();
+    void calculate_disk_usage_locked();
+    void write_manifest_unlocked(const SessionInfo& snap, const std::string& logs_dir, const std::string& captures_dir) const;
 
     mutable std::mutex mutex_;
     SessionInfo info_{};

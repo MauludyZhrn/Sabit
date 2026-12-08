@@ -105,9 +105,10 @@ public:
     static float solve_mtf_midtone(float x, float target_y) noexcept;
 
     /**
-     * Compute 65k and 256-bin histograms + median & MAD from 16-bit frame.
+     * Compute 65k and 256-bin histograms + median & MAD from 16-bit frame or raw buffer.
      */
     static Histogram compute_histogram(const core::Frame& frame);
+    static Histogram compute_histogram(const uint16_t* px, int w, int h, int channels);
 
     /**
      * Apply geometric flip (1=H, 2=V, 3=Both) in-place to a 16-bit frame.
@@ -159,6 +160,8 @@ private:
     bool last_unlinked_rgb_{true};
     float ref_centroid_x_{-1.0f};
     float ref_centroid_y_{-1.0f};
+    int last_stab_w_{0};
+    int last_stab_h_{0};
 };
 
 } // namespace sabit::imaging

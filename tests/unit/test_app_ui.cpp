@@ -792,16 +792,59 @@ void test_ui_offscreen_lifecycle(int argc, char** argv) {
     std::cout << "  PASS: Adaptive 480p mode switching, CameraPanel selector & Src/Cap telemetry separation verified." << std::endl;
 }
 
+void test_v126_deadlock_and_snapshot_regressions() {
+    std::cout << "[TEST] v1.2.6 Session Deadlock & Non-Destructive Snapshot Regressions..." << std::endl;
+    std::string test_root = "test_v126_session_root";
+    std::error_code ec;
+    std::filesystem::remove_all(test_root, ec);
+
+    // 1. Session::start() twice back-to-back must NOT deadlock
+    app::Session sess;
+    camera::CameraCaps caps;
+    caps.model = "TestCam";
+    caps.driver = "sim";
+    TEST_CHECK(sess.start(test_root, "Semarang", "Hilal", caps, "Tester"), "First Session::start() succeeds");
+    TEST_CHECK(sess.start(test_root, "Jakarta", "Moon", caps, "Tester"), "Second Session::start() while active must not deadlock");
+
+    // 2. Session::export_diagnostic_zip() while active must NOT deadlock
+    std::string diag_dir = test_root + "/diag_export";
+    TEST_CHECK(sess.export_diagnostic_zip(diag_dir, true), "export_diagnostic_zip() while active must not deadlock");
+    TEST_CHECK(std::filesystem::exists(diag_dir + "/session.json", ec), "Exported session.json exists");
+    sess.finish();
+
+    // 3. capture_single_snapshot() must succeed WITHOUT stopping an active recording
+    app::AppController ctrl;
+    ctrl.set_captures_dir(test_root + "/caps");
+    auto conn = ctrl.connect_camera(camera::CameraId{"sim", "hilal", "Sim Hilal"});
+    TEST_CHECK(conn.is_ok(), "Connect simulator camera for snapshot regression test");
+    for (int i = 0; i < 50 && !ctrl.latest_raw_frame().has_value(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    TEST_CHECK(ctrl.latest_raw_frame().has_value(), "Simulator delivered raw frame");
+
+    TEST_CHECK(ctrl.start_recording("fits", -1, "Hilal"), "Start continuous recording");
+    TEST_CHECK(ctrl.is_recording(), "Recording is active");
+    TEST_CHECK(ctrl.capture_single_snapshot("fits", "Hilal"), "Single snapshot succeeds during recording");
+    TEST_CHECK(ctrl.is_recording(), "Active recording must NOT be aborted by capture_single_snapshot()");
+    ctrl.stop_recording();
+    ctrl.end_session();
+    ctrl.disconnect_camera();
+
+    std::filesystem::remove_all(test_root, ec);
+    std::cout << "  PASS: v1.2.6 deadlock and non-destructive snapshot regressions verified." << std::endl;
+}
+
 int main(int argc, char** argv) {
     std::cout << "=== Sabit Batch 4 Tests (App Controller & UI) ===" << std::endl;
 
     try {
         test_session_lifecycle();
         test_controller_pipeline_and_recording();
+        test_v126_deadlock_and_snapshot_regressions();
         test_theme_and_translator();
         test_ui_offscreen_lifecycle(argc, argv);
 
-        std::cout << "\n>>> ALL BATCH 4 TESTS PASSED (6/6) <<<" << std::endl;
+        std::cout << "\n>>> ALL BATCH 4 TESTS PASSED (7/7) <<<" << std::endl;
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << std::endl;

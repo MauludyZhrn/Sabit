@@ -9,9 +9,11 @@
 #include <QString>
 #include <QByteArray>
 #include <atomic>
+#include <memory>
+#include <mutex>
 #include <thread>
 
-#define SABIT_CURRENT_VERSION "1.2.5"
+#define SABIT_CURRENT_VERSION "1.2.6"
 
 namespace sabit::ui {
 
@@ -68,6 +70,12 @@ private:
 
     std::atomic<bool> cancel_download_{false};
     std::atomic<bool> download_in_progress_{false};
+    struct DownloadAbortState {
+        std::atomic<bool> cancelled{false};
+        std::mutex mutex;
+        void* h_request{nullptr};
+    };
+    std::shared_ptr<DownloadAbortState> abort_state_{std::make_shared<DownloadAbortState>()};
     std::thread download_thread_;
 };
 
