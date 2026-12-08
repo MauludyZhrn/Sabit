@@ -37,7 +37,7 @@ int main(int argc, char* argv[]) {
         QApplication app(argc, argv);
         app.setOrganizationName("Sabit");
         app.setApplicationName("Sabit Observation System");
-        app.setApplicationVersion("1.2.4");
+        app.setApplicationVersion("1.2.5");
 
         QString app_dir = QCoreApplication::applicationDirPath();
 
