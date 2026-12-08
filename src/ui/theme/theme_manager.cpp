@@ -204,12 +204,19 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
 
     QString qss = QString::fromUtf8(R"(
         * {
-            font-family: 'Segoe UI Variable', 'Inter', 'Space Grotesk', 'Segoe UI', sans-serif;
+            font-family: 'Plus Jakarta Sans', 'Segoe UI Variable', 'Segoe UI', sans-serif;
             font-size: 12px;
         }
-        QMainWindow, QDialog {
+        QMainWindow, QDialog, QMessageBox {
             background-color: @BG@;
             color: @TEXT@;
+        }
+        QToolTip {
+            background-color: @SURFACE@;
+            color: @TEXT@;
+            border: 1px solid @BORDER@;
+            border-radius: 6px;
+            padding: 5px 8px;
         }
         QWidget {
             color: @TEXT@;
@@ -315,7 +322,7 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         }
         QToolButton#RecordButton:checked {
             background-color: @DANGER@;
-            color: #FFFFFF;
+            color: @ON_DANGER@;
             border: 1px solid @DANGER@;
             font-weight: 700;
         }
@@ -335,29 +342,29 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         /* ---------- AI 3-state Flat Toggle ---------- */
         #AiToggle[aiState="off"] {
             color: @MUTED@;
-            border: 1px solid transparent;
+            border: 1px solid @BORDER_CONTROL@;
             background-color: transparent;
             font-weight: 500;
-            border-radius: 4px;
+            border-radius: 6px;
         }
         #AiToggle[aiState="off"]:hover {
             color: @TEXT@;
-            border: 1px solid @BORDER_SUBTLE@;
+            border: 1px solid @FOCUS@;
             background-color: @HOVER@;
         }
         #AiToggle[aiState="loading"] {
             color: @WARN@;
             border: 1px solid @WARN@;
-            background-color: rgba(245, 158, 11, 0.12);
+            background-color: @WARN_ALPHA_12@;
             font-weight: 600;
-            border-radius: 4px;
+            border-radius: 6px;
         }
         #AiToggle[aiState="on"] {
             background-color: @ACCENT_ALPHA_16@;
             color: @ACCENT@;
             border: 1px solid @ACCENT@;
             font-weight: 600;
-            border-radius: 4px;
+            border-radius: 6px;
         }
         #AiToggle[aiState="on"]:hover {
             background-color: @ACCENT_ALPHA_26@;
@@ -374,42 +381,47 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             color: @MUTED@;
         }
         QPushButton#ResetButton {
-            background-color: @SURFACE@;
+            background-color: transparent;
             color: @MUTED@;
-            border: 1px solid @BORDER@;
-            border-radius: 5px;
+            border: 1px solid transparent;
+            border-radius: 6px;
             padding: 3px 10px;
             font-size: 11px;
-            min-height: 18px;
+            min-height: 20px;
         }
         QPushButton#ResetButton:hover {
-            color: @ACCENT@;
-            background-color: @SURFACE2@;
-            border-color: @ACCENT@;
+            color: @TEXT@;
+            background-color: @HOVER@;
+            border-color: @BORDER@;
         }
         QFrame#SectionCard, QFrame#FluentCard {
             background-color: @SURFACE@;
             border: 1px solid @BORDER@;
-            border-radius: 4px;
+            border-radius: 10px;
+        }
+        QLabel#CardHeaderTitle {
+            color: @TEXT@;
+            font-size: 13px;
+            font-weight: 600;
         }
         QPushButton#SectionHeader {
-            background-color: @SURFACE2@;
+            background-color: @SURFACE@;
             color: @TEXT@;
             border: none;
             border-bottom: 1px solid @BORDER@;
-            border-top-left-radius: 4px;
-            border-top-right-radius: 4px;
+            border-top-left-radius: 10px;
+            border-top-right-radius: 10px;
             border-bottom-left-radius: 0px;
             border-bottom-right-radius: 0px;
             text-align: left;
-            padding: 4px 8px;
-            min-height: 18px;
-            font-size: 11px;
+            padding: 6px 10px;
+            min-height: 20px;
+            font-size: 13px;
             font-weight: 600;
         }
         QPushButton#SectionHeader[collapsed="true"] {
             border-bottom: none;
-            border-radius: 4px;
+            border-radius: 10px;
         }
         QPushButton#SectionHeader:hover {
             background-color: @HOVER@;
@@ -503,13 +515,13 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         QProgressBar#FrameProgress {
             background-color: @VIDEO_BG@;
             border: 1px solid @BORDER@;
-            border-radius: 5px;
-            max-height: 10px;
-            min-height: 10px;
+            border-radius: 4px;
+            max-height: 8px;
+            min-height: 8px;
         }
         QProgressBar#FrameProgress::chunk {
             background-color: @ACCENT@;
-            border-radius: 4px;
+            border-radius: 3px;
         }
 
         /* ---------- Fluent Controls ---------- */
@@ -517,30 +529,28 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             background-color: @SURFACE2@;
             color: @TEXT@;
             border: 1px solid @BORDER@;
-            border-radius: 6px;
+            border-radius: 8px;
             padding: 5px 14px;
             min-height: 20px;
             font-weight: 500;
         }
         QPushButton:hover {
             background-color: @HOVER@;
-            border-color: @FOCUS@;
+            border-color: @BORDER_CONTROL@;
         }
         QPushButton:pressed {
             background-color: @BORDER_SUBTLE@;
         }
-        QPushButton:disabled {
-            color: @MUTED@;
-            background-color: @SURFACE@;
-        }
         QPushButton[class="primary"] {
+            background-color: @TEXT@;
+            color: @BG@;
+            border-color: @TEXT@;
+            font-weight: 600;
+        }
+        QPushButton[class="primary"]:hover {
             background-color: @ACCENT@;
             color: @ON_ACCENT@;
             border-color: @ACCENT@;
-            font-weight: 700;
-        }
-        QPushButton[class="primary"]:hover {
-            background-color: @FOCUS@;
         }
         QPushButton[class="danger"] {
             background-color: @DANGER_BG@;
@@ -550,46 +560,58 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         }
         QPushButton[class="danger"]:hover {
             background-color: @DANGER@;
-            color: #FFFFFF;
+            color: @ON_DANGER@;
             border-color: @DANGER@;
+        }
+        QPushButton:focus, QToolButton:focus {
+            border: 2px solid @FOCUS@;
+        }
+        QPushButton:disabled {
+            background-color: @SURFACE@;
+            color: @MUTED@;
+            border: 1px dashed @BORDER@;
         }
         QLineEdit {
             background-color: @SURFACE2@;
             color: @TEXT@;
-            border: 1px solid @BORDER@;
-            border-radius: 4px;
-            padding: 1px 6px;
-            font-size: 11px;
-            min-height: 18px;
+            border: 1px solid @BORDER_CONTROL@;
+            border-radius: 8px;
+            padding: 3px 8px;
+            font-size: 12px;
+            min-height: 24px;
         }
         QComboBox {
             background-color: @SURFACE2@;
             color: @TEXT@;
-            border: 1px solid @BORDER@;
-            border-radius: 4px;
-            padding: 1px 18px 1px 6px;
-            font-size: 11px;
-            min-height: 18px;
+            border: 1px solid @BORDER_CONTROL@;
+            border-radius: 8px;
+            padding: 3px 20px 3px 8px;
+            font-size: 12px;
+            min-height: 24px;
         }
         QSpinBox, QDoubleSpinBox {
             background-color: @SURFACE2@;
             color: @TEXT@;
-            border: 1px solid @BORDER@;
-            border-radius: 4px;
-            padding: 1px 16px 1px 6px;
-            font-size: 11px;
-            min-height: 18px;
+            border: 1px solid @BORDER_CONTROL@;
+            border-radius: 8px;
+            padding: 3px 18px 3px 8px;
+            font-size: 12px;
+            min-height: 24px;
         }
         QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover, QComboBox:hover {
-            border-color: @MUTED@;
+            border-color: @TEXT@;
         }
         QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
-            border-color: @FOCUS@;
+            border: 2px solid @FOCUS@;
             background-color: @SURFACE@;
         }
-        QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
+        QLineEdit[error="true"], QSpinBox[error="true"], QDoubleSpinBox[error="true"], QComboBox[error="true"] {
+            border: 1px solid @DANGER@;
+        }
+        QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
             color: @MUTED@;
             background-color: @SURFACE@;
+            border-color: @BORDER@;
         }
         QComboBox::drop-down {
             subcontrol-origin: border;
@@ -653,15 +675,22 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             background: transparent;
         }
         QCheckBox::indicator {
-            width: 15px;
-            height: 15px;
-            border: 1px solid @MUTED@;
+            width: 16px;
+            height: 16px;
+            border: 1px solid @BORDER_CONTROL@;
             background-color: @SURFACE2@;
             border-radius: 4px;
+        }
+        QCheckBox::indicator:hover {
+            border-color: @TEXT@;
         }
         QCheckBox::indicator:checked {
             background-color: @ACCENT@;
             border-color: @ACCENT@;
+            image: url(@CHECK_MARK@);
+        }
+        QCheckBox:focus::indicator {
+            border: 2px solid @FOCUS@;
         }
 
         /* ---------- Fluent Sliders ---------- */
@@ -700,12 +729,12 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             border-color: @BORDER@;
         }
 
-        QPlainTextEdit, QTextEdit {
-            background-color: @VIDEO_BG@;
-            color: @CONSOLE_FG@;
+        QPlainTextEdit, QTextEdit, QTextBrowser {
+            background-color: @SURFACE2@;
+            color: @TEXT@;
             border: 1px solid @BORDER@;
-            border-radius: 6px;
-            padding: 6px;
+            border-radius: 8px;
+            padding: 8px;
         }
         QPlainTextEdit#TerminalLogView {
             background-color: @SURFACE2@;
@@ -733,23 +762,26 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             color: @ACCENT@;
         }
         QTabWidget::pane {
-            border: 1px solid @BORDER@;
-            border-radius: 6px;
+            border: none;
+            border-top: 1px solid @BORDER@;
             background-color: @SURFACE@;
         }
         QTabBar::tab {
-            background-color: @BG@;
+            background-color: transparent;
             color: @MUTED@;
-            border: 1px solid @BORDER@;
-            padding: 7px 16px;
+            border: none;
+            border-bottom: 2px solid transparent;
+            padding: 7px 14px;
             margin-right: 4px;
-            border-top-left-radius: 6px;
-            border-top-right-radius: 6px;
+            font-weight: 500;
+        }
+        QTabBar::tab:hover {
+            color: @TEXT@;
         }
         QTabBar::tab:selected {
-            background-color: @SURFACE@;
-            color: @ACCENT@;
-            border-bottom-color: @SURFACE@;
+            background-color: transparent;
+            color: @TEXT@;
+            border-bottom: 2px solid @ACCENT@;
             font-weight: 600;
         }
         QScrollArea {
@@ -771,6 +803,22 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         }
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
             height: 0;
+        }
+        QScrollBar:horizontal {
+            background: @BG@;
+            height: 8px;
+            margin: 0;
+        }
+        QScrollBar::handle:horizontal {
+            background: @SURFACE2@;
+            min-width: 24px;
+            border-radius: 4px;
+        }
+        QScrollBar::handle:horizontal:hover {
+            background: @MUTED@;
+        }
+        QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+            width: 0;
         }
         QSplitter::handle {
             background-color: @BORDER@;
@@ -806,6 +854,7 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
     }
     const QString down_path = QDir::fromNativeSeparators(icon_dir + "/chevron_down.svg");
     const QString up_path = QDir::fromNativeSeparators(icon_dir + "/chevron_up.svg");
+    const QString check_path = QDir::fromNativeSeparators(icon_dir + "/check_mark.svg");
 
     {
         QFile f_down(down_path);
@@ -818,16 +867,25 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             QString svg = QString("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"%1\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m18 15-6-6-6 6\"/></svg>\n").arg(c.text);
             f_up.write(svg.toUtf8());
         }
+        QFile f_check(check_path);
+        if (f_check.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            QString svg = QString("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"%1\" stroke-width=\"3.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polyline points=\"20 6 9 17 4 12\"/></svg>\n").arg(c.on_accent);
+            f_check.write(svg.toUtf8());
+        }
     }
 
     const QColor acc_col(c.accent);
     const QString accent_alpha_16 = QString("rgba(%1, %2, %3, 0.16)").arg(acc_col.red()).arg(acc_col.green()).arg(acc_col.blue());
     const QString accent_alpha_26 = QString("rgba(%1, %2, %3, 0.26)").arg(acc_col.red()).arg(acc_col.green()).arg(acc_col.blue());
+    const QColor warn_col(c.warn);
+    const QString warn_alpha_12 = QString("rgba(%1, %2, %3, 0.12)").arg(warn_col.red()).arg(warn_col.green()).arg(warn_col.blue());
 
     qss.replace("@CHEVRON_DOWN@", down_path);
     qss.replace("@CHEVRON_UP@", up_path);
+    qss.replace("@CHECK_MARK@", check_path);
     qss.replace("@ACCENT_ALPHA_16@", accent_alpha_16);
     qss.replace("@ACCENT_ALPHA_26@", accent_alpha_26);
+    qss.replace("@WARN_ALPHA_12@", warn_alpha_12);
     qss.replace("@BG@", c.bg);
     qss.replace("@SURFACE2@", c.surface2);
     qss.replace("@SURFACE@", c.surface);

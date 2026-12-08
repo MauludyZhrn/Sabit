@@ -3,6 +3,7 @@
 #include <QMessageBox>
 #include <QIcon>
 #include <QDir>
+#include <QFontDatabase>
 #include <QSplashScreen>
 #include <QPixmap>
 #include <QScreen>
@@ -86,7 +87,21 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // 3. Load Qlementine theme tokens & initialize QlementineStyle with Deep Space Fluent (Night Red: Ctrl+Shift+N)
+        // 3. Load bundled offline fonts (if present in assets/fonts/)
+        {
+            QString fonts_dir = app_dir + "/assets/fonts";
+            if (!QDir(fonts_dir).exists() && QDir("assets/fonts").exists()) {
+                fonts_dir = QDir("assets/fonts").absolutePath();
+            }
+            if (QDir(fonts_dir).exists()) {
+                const QStringList ttf_files = QDir(fonts_dir).entryList({"*.ttf", "*.otf"}, QDir::Files);
+                for (const QString& fname : ttf_files) {
+                    QFontDatabase::addApplicationFont(fonts_dir + "/" + fname);
+                }
+            }
+        }
+
+        // 4. Load Qlementine theme tokens & initialize QlementineStyle
         sabit::ui::ThemeManager::instance().load_tokens();
         sabit::ui::ThemeManager::instance().apply_theme(&app, sabit::ui::ThemeType::Dark);
         if (splash) {

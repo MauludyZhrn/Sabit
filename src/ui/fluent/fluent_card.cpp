@@ -15,10 +15,6 @@ FluentCard::FluentCard(const QString& title, QWidget* parent)
     if (!title.isEmpty()) {
         title_lbl_ = new QLabel(title, this);
         title_lbl_->setObjectName("CardHeaderTitle");
-        QFont f = title_lbl_->font();
-        f.setWeight(QFont::DemiBold);
-        f.setPointSize(9);
-        title_lbl_->setFont(f);
         main_layout->addWidget(title_lbl_);
     }
 
@@ -49,13 +45,7 @@ void FluentCard::paintEvent(QPaintEvent* /*event*/) {
 
     p.setPen(QPen(QColor(colors.border), 1.0));
     p.setBrush(QColor(colors.surface));
-    p.drawRoundedRect(cardRect, 7.0, 7.0);
-
-    // Subtle Fluent top specular edge highlight
-    QColor topHighlight(colors.border);
-    topHighlight = topHighlight.lighter(125);
-    p.setPen(QPen(topHighlight, 1.0));
-    p.drawLine(QPointF(cardRect.left() + 7.0, cardRect.top()), QPointF(cardRect.right() - 7.0, cardRect.top()));
+    p.drawRoundedRect(cardRect, 10.0, 10.0);
 }
 
 } // namespace sabit::ui

@@ -95,13 +95,19 @@ void FluentToggleSwitch::paintEvent(QPaintEvent* /*event*/) {
         trackFill = QColor(colors.surface);
     }
 
-    const QColor offBorder = hovered ? QColor(colors.muted) : QColor(colors.border);
+    const QColor offBorder = hovered ? QColor(colors.text) : QColor(colors.border_control);
     const QColor onBorder = QColor(colors.accent);
     QColor borderCol = oclero::qlementine::WidgetAnimator::interpolateColor(offBorder, onBorder, thumb_pos_);
 
     const qreal trackY = (height() - kTrackHeight) / 2.0;
-    const QRectF trackRect(1.0, trackY, kTrackWidth, kTrackHeight);
+    const QRectF trackRect(2.0, trackY, kTrackWidth, kTrackHeight);
     const qreal radius = kTrackHeight / 2.0;
+
+    if (hasFocus()) {
+        p.setPen(QPen(QColor(colors.focus), 2.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(trackRect.adjusted(-1.5, -1.5, 1.5, 1.5), radius + 1.5, radius + 1.5);
+    }
 
     p.setPen(QPen(borderCol, 1.0));
     p.setBrush(trackFill);

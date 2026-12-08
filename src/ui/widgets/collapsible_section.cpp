@@ -48,7 +48,7 @@ CollapsibleSection::CollapsibleSection(const QString& title, QWidget* parent)
 void CollapsibleSection::update_chevron_icon(qreal angle_deg) {
     chevron_angle_ = angle_deg;
     const auto& colors = ThemeManager::instance().current_colors();
-    header_btn_->setIcon(themed_rotated_icon("icon_collapse.svg", colors.accent, chevron_angle_, 15));
+    header_btn_->setIcon(themed_rotated_icon("icon_collapse.svg", colors.muted, chevron_angle_, 15));
 }
 
 void CollapsibleSection::refresh_theme() {
