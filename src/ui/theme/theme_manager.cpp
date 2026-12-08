@@ -498,6 +498,17 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         QPushButton[class="primary"]:hover {
             background-color: @FOCUS@;
         }
+        QPushButton[class="danger"] {
+            background-color: @DANGER_BG@;
+            color: @DANGER@;
+            border-color: @DANGER@;
+            font-weight: 600;
+        }
+        QPushButton[class="danger"]:hover {
+            background-color: @DANGER@;
+            color: #FFFFFF;
+            border-color: @DANGER@;
+        }
         QLineEdit {
             background-color: @SURFACE2@;
             color: @TEXT@;

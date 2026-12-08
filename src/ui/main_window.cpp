@@ -241,6 +241,7 @@ void MainWindow::create_menus() {
     act_theme_light_ = m_view_->addAction(tr_str("theme_light"), this, [this]() {
         ThemeManager::instance().apply_theme(qApp, ThemeType::Light);
         refresh_theme_icons();
+        save_persisted_settings();
         bool is_id = (Translator::instance().language() == Language::Indonesian);
         video_widget_->show_toast(is_id ? "Tema Terang Aktif" : "Light Theme Active");
     });
@@ -250,6 +251,7 @@ void MainWindow::create_menus() {
     act_theme_dark_ = m_view_->addAction(tr_str("theme_dark"), this, [this]() {
         ThemeManager::instance().apply_theme(qApp, ThemeType::Dark);
         refresh_theme_icons();
+        save_persisted_settings();
         bool is_id = (Translator::instance().language() == Language::Indonesian);
         video_widget_->show_toast(is_id ? "Tema Gelap Sabit Aktif" : "Dark Sabit Theme Active");
     });
@@ -554,7 +556,7 @@ void MainWindow::update_ai_toolbar_button(AiButtonState state) {
         case AiButtonState::On:
             btn_ai_toggle_->setText(tr_str("ai_on"));
             btn_ai_toggle_->setProperty("aiState", "on");
-            btn_ai_toggle_->setIcon(themed_icon("sync.svg", colors.on_accent, 16));
+            btn_ai_toggle_->setIcon(themed_icon("sync.svg", colors.accent, 16));
             break;
     }
     repolish(btn_ai_toggle_);
@@ -802,7 +804,6 @@ void MainWindow::setup_shortcuts() {
     if (act_configure_capture_) act_configure_capture_->setShortcut(QKeySequence("Ctrl+Shift+C"));
     if (act_stop_) act_stop_->setShortcut(QKeySequence(Qt::Key_F7));
     if (act_snapshot_) act_snapshot_->setShortcut(QKeySequence(Qt::Key_F5));
-    if (act_cap_open_folder_) act_cap_open_folder_->setShortcut(QKeySequence("Ctrl+O"));
     if (act_delete_capture_) act_delete_capture_->setShortcut(QKeySequence("Ctrl+D"));
     if (act_plate_solve_) act_plate_solve_->setShortcut(QKeySequence("Ctrl+P"));
     if (act_obs_guide_) act_obs_guide_->setShortcut(QKeySequence(Qt::Key_F1));
@@ -1638,7 +1639,7 @@ void MainWindow::refresh_theme_icons() {
     if (btn_reticle_) btn_reticle_->setIcon(themed_icon("reticle.svg", colors.text, 14));
     if (btn_grid_) btn_grid_->setIcon(themed_icon("grid.svg", colors.text, 14));
 
-    for (auto* sec : {hist_sec_, eph_sec_, cam_exp_sec_, gain_wb_sec_, proc_sec_, log_sec_}) {
+    for (auto* sec : {hist_sec_, eph_sec_, cam_exp_sec_, gain_wb_sec_, proc_sec_, mount_sec_, log_sec_}) {
         if (sec) sec->refresh_theme();
     }
 
@@ -1655,10 +1656,12 @@ void MainWindow::on_toggle_night_red() {
     if (current == ThemeType::NightRed) {
         ThemeManager::instance().apply_theme(qApp, ThemeType::Dark);
         refresh_theme_icons();
+        save_persisted_settings();
         video_widget_->show_toast(is_id ? "Tema Gelap Sabit Aktif" : "Dark Sabit Theme Active");
     } else {
         ThemeManager::instance().apply_theme(qApp, ThemeType::NightRed);
         refresh_theme_icons();
+        save_persisted_settings();
         video_widget_->show_toast(is_id ? "Mode Night Vision Red Aktif" : "Night Vision Red Mode Active");
     }
 }
@@ -2234,11 +2237,18 @@ void MainWindow::load_persisted_settings() {
         }
     }
 
-    // 5. Update checker settings
+    // 5. General & Update checker settings (including persisted theme)
     if (root.contains("general") && root["general"].isObject()) {
         QJsonObject gen_obj = root["general"].toObject();
         if (gen_obj.contains("auto_check_updates")) {
             auto_check_updates_ = gen_obj["auto_check_updates"].toBool(true);
+        }
+        if (gen_obj.contains("theme")) {
+            const QString theme = gen_obj["theme"].toString("dark");
+            ThemeManager::instance().apply_theme(
+                qApp,
+                theme == "night_red" ? ThemeType::NightRed : (theme == "light" ? ThemeType::Light : ThemeType::Dark));
+            refresh_theme_icons();
         }
     }
     if (root.contains("auto_check_updates")) {
@@ -2256,7 +2266,8 @@ void MainWindow::save_persisted_settings() {
     // General
     QJsonObject gen;
     gen["language"] = (Translator::instance().language() == Language::Indonesian ? "id" : "en");
-    gen["theme"] = (ThemeManager::instance().current_theme() == ThemeType::NightRed ? "night_red" : "dark");
+    const auto cur_theme = ThemeManager::instance().current_theme();
+    gen["theme"] = (cur_theme == ThemeType::NightRed) ? "night_red" : ((cur_theme == ThemeType::Light) ? "light" : "dark");
     gen["prevent_sleep"] = true;
     gen["auto_check_updates"] = auto_check_updates_;
     root["general"] = gen;
