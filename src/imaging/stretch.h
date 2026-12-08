@@ -9,6 +9,12 @@
 
 namespace sabit::imaging {
 
+enum class AutoStretchMode {
+    StfHilal = 0,        // Median + MAD Screen Transfer Function (MTF) tuned for twilight/hilal
+    StfAggressive = 1,   // High-contrast STF for daylight / ultra-thin young lunar crescent
+    PercentileLinear = 2 // Classic 0.2%..99.8% linear percentile stretch
+};
+
 struct Histogram {
     std::vector<uint32_t> bins65k;       // Full 16-bit resolution
     std::array<uint32_t, 256> bins256;   // 256-bin luminance/combined for UI graph (>= 5 Hz)
@@ -20,40 +26,44 @@ struct Histogram {
     double mean_val{0.0};
     double stddev_val{0.0};
     uint16_t median_val{0};
+    double mad_val{0.0};                 // Median Absolute Deviation (robust sky noise estimator)
     uint64_t total_pixels{0};
 };
 
 struct StretchConfig {
     bool stretch_enabled{true};
     bool auto_stretch{false};
-    float black_point{0.0f};  // 0..65535
+    AutoStretchMode auto_stretch_mode{AutoStretchMode::StfHilal};
+    bool unlinked_rgb{true};    // Per-channel RGB STF to neutralize colored twilight sky cast
+    float black_point{0.0f};    // 0..65535 ADU
     float white_point{65535.0f};
-    float gamma{1.0f};        // gamma exponent (< 1.0 brightens shadows)
+    float gamma{1.0f};          // gamma exponent (> 1.0 brightens midtones)
     float exp_gain_shift{0.0f}; // EV shift (-5.0 to +5.0, multiplier = 2^shift)
 
     // Auto stretch parameters
-    float auto_black_percentile{0.002f}; // 0.2% lowest
-    float auto_white_percentile{0.998f}; // 99.8% highest
-    float ema_alpha{0.18f}; // Temporal smoothing parameter (TC-022 anti-flicker)
+    float auto_black_percentile{0.002f}; // 0.2% lowest (PercentileLinear mode / lower bound)
+    float auto_white_percentile{0.998f}; // 99.8% highest (PercentileLinear mode / upper bound)
+    float ema_alpha{0.18f};              // Temporal smoothing parameter (TC-022 anti-flicker)
 
     // Optional visual enhancements & SharpCap-style preprocessing (preview)
     bool clahe_enabled{false};
-    float clahe_clip_limit{2.5f};
+    float clahe_clip_limit{2.0f};        // 1.0..4.0 (gentle default for low-contrast hilal)
     int clahe_tiles_x{8};
     int clahe_tiles_y{8};
 
     bool sharpen_enabled{false};
-    float sharpen_strength{0.5f};
+    float sharpen_strength{0.65f};
+    float sharpen_threshold{6.0f};       // Noise gate (8-bit units) to avoid amplifying sky grain
 
     bool invert_enabled{false};
 
     // SharpCap Reference Image 2 Preprocessing & Image Controls
     bool timestamp_frames{false};
-    int banding_suppression{0};      // 0..100
+    int banding_suppression{0};          // 0..100
     bool planet_stabilization{false};
-    int background_subtraction{0};   // 0=Off, 1=Simple, 2=Blended Offset, 3=Linear Gradient
+    int background_subtraction{0};       // 0=Off, 1=Simple, 2=Blended, 3=2D Linear Plane, 4=Twilight 2D Quadratic Sky-Flat
     bool remove_satellite_trails{false};
-    int flip_mode{0};                // 0=None, 1=Horizontal, 2=Vertical, 3=Both
+    int flip_mode{0};                    // 0=None, 1=Horizontal, 2=Vertical, 3=Both
     bool mask_over_exposed{false};
     bool ca_reduction{false};
 };
@@ -79,19 +89,37 @@ public:
         return wp / 65535.0f;
     }
     [[nodiscard]] float effective_gamma() const noexcept {
-        return config_.stretch_enabled ? config_.gamma : 1.0f;
+        if (!config_.stretch_enabled) return 1.0f;
+        return config_.auto_stretch ? smooth_gamma_ : config_.gamma;
     }
 
     /**
-     * Compute 65k and 256-bin histograms from 16-bit frame.
+     * PixInsight / Siril Midtone Transfer Function:
+     * Maps x in [0,1] -> [0,1] with mtf(m, m) = 0.5.
+     */
+    static float eval_mtf(float x, float midtone) noexcept;
+
+    /**
+     * Solve midtone parameter m such that eval_mtf(x, m) == target_y.
+     */
+    static float solve_mtf_midtone(float x, float target_y) noexcept;
+
+    /**
+     * Compute 65k and 256-bin histograms + median & MAD from 16-bit frame.
      */
     static Histogram compute_histogram(const core::Frame& frame);
 
     /**
+     * Apply geometric flip (1=H, 2=V, 3=Both) in-place to a 16-bit frame.
+     */
+    static void apply_flip_16bit(core::Frame& frame, int flip_mode);
+
+    /**
      * Convert 16-bit frame to 8-bit preview frame (LatestSlot consumer).
-     * Applies stretch (manual or auto EMA), followed by optional CLAHE/Sharpen/Invert.
-     * Optionally outputs the 16-bit preprocessed/stretched/flipped frame into out_proc16.
-     * Returns 8-bit pixels in std::vector<uint8_t>.
+     * Applies stretch (manual or auto STF/EMA), pre-8bit 10-bit CLAHE, noise-gated
+     * Gaussian Unsharp Mask, Invert, Over-Exposure Mask, and Flip.
+     * Optionally outputs 16-bit processed frame into out_proc16 (leave nullptr to keep
+     * scientific FITS/TIFF 16-bit frames strictly non-destructive!).
      */
     std::vector<uint8_t> convert_to_preview_8bit(
         const core::Frame& frame,
@@ -100,14 +128,35 @@ public:
     );
 
 private:
-    void update_auto_points(const Histogram& hist);
-    void apply_clahe(uint8_t* img, int w, int h, int channels = 1) const;
+    struct ChannelStretch {
+        float bp{0.0f};
+        float wp{65535.0f};
+        float mtf_m{0.5f};   // 0.5 == linear identity
+        bool use_mtf{false};
+    };
+
+    struct ChannelStats {
+        float median{0.0f};
+        float mad{0.0f};
+        float p_low{0.0f};
+        float p_high{65535.0f};
+    };
+
+    ChannelStats compute_channel_stats_16bit(const uint16_t* src, int w, int h, int ch, int target_ch) const;
+    ChannelStretch solve_stf_from_stats(const ChannelStats& st) const;
+    void update_auto_points(const Histogram& hist, const uint16_t* src, int w, int h, int ch);
+    void apply_background_subtraction_2d(std::vector<uint16_t>& work16, int w, int h, int ch, bool quadratic) const;
+    void apply_clahe_10bit(uint16_t* lum10, int w, int h) const;
     void apply_sharpen(uint8_t* img, int w, int h, int channels = 1) const;
 
     StretchConfig config_;
     float smooth_black_{0.0f};
     float smooth_white_{65535.0f};
+    float smooth_gamma_{1.0f};
+    std::array<ChannelStretch, 3> smooth_ch_{};
     bool smooth_initialized_{false};
+    AutoStretchMode last_auto_mode_{AutoStretchMode::StfHilal};
+    bool last_unlinked_rgb_{true};
     float ref_centroid_x_{-1.0f};
     float ref_centroid_y_{-1.0f};
 };

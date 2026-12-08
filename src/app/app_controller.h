@@ -136,14 +136,18 @@ public:
     // Stretch & Visual Peningkatan
     void set_stretch_enabled(bool enable);
     void set_auto_stretch(bool enable);
+    void set_auto_stretch_mode(imaging::AutoStretchMode mode);
+    void set_unlinked_rgb(bool enable);
     void set_manual_stretch(double black_point, double white_point);
     void set_manual_stretch_full(double black_point, double white_point, double gamma);
     void set_gamma(double gamma);
     void set_exp_gain_shift(double shift_ev);
     void set_fps_limit(double max_fps);
     void enable_clahe(bool enable);
+    void set_clahe_clip_limit(float clip_limit);
     void enable_unsharp_mask(bool enable);
     void enable_invert(bool enable);
+    [[nodiscard]] imaging::StretchConfig stretch_config() const;
 
     // Image Controls & Preprocessing (SharpCap-style)
     void set_timestamp_frames(bool enable);
@@ -272,7 +276,7 @@ private:
 
     // Stretch
     imaging::ImageStretcher stretcher_;
-    std::mutex stretcher_mutex_;
+    mutable std::mutex stretcher_mutex_;
 
     // AI
     detect::OnnxDetector detector_;

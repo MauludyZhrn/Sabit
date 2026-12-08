@@ -5,10 +5,13 @@
 #include <QCheckBox>
 #include <QSlider>
 #include <QSpinBox>
+#include <QDoubleSpinBox>
 #include <QComboBox>
 #include <QPushButton>
 #include <QLabel>
+#include <optional>
 #include "src/imaging/stacker.h"
+#include "src/imaging/stretch.h"
 
 namespace sabit::ui {
 
@@ -21,7 +24,8 @@ public:
     void apply_hilal_siang_preset();
     void apply_hilal_senja_preset();
     void set_offline_status(const QString& status);
-    void sync_stretch_ui(double black_pt, double white_pt, bool auto_stretch, bool invert);
+    void sync_stretch_ui(double black_pt, double white_pt, bool auto_stretch, std::optional<bool> invert = std::nullopt);
+    void set_invert_ui(bool invert);
     [[nodiscard]] imaging::StackMethod current_stack_method() const;
     [[nodiscard]] bool is_align_enabled() const;
     void set_align_enabled(bool enabled);
@@ -33,8 +37,11 @@ signals:
     void preset_daylight_requested();
     void preset_twilight_requested();
     void auto_stretch_toggled(bool enabled);
+    void auto_stretch_mode_changed(imaging::AutoStretchMode mode);
+    void unlinked_rgb_toggled(bool enabled);
     void manual_stretch_changed(double black_pt, double white_pt);
     void clahe_toggled(bool enabled);
+    void clahe_clip_limit_changed(float clip_limit);
     void sharpen_toggled(bool enabled);
     void invert_toggled(bool enabled);
     void stacking_toggled(bool enabled);
@@ -84,11 +91,14 @@ private:
     // Stretch
     QPushButton* calibration_wizard_btn_{nullptr};
     QCheckBox* auto_stretch_chk_{nullptr};
+    QComboBox* auto_stretch_mode_combo_{nullptr};
+    QCheckBox* unlinked_rgb_chk_{nullptr};
     QLabel* b_lbl_{nullptr};
     QSlider* black_slider_{nullptr};
     QLabel* w_lbl_{nullptr};
     QSlider* white_slider_{nullptr};
     QCheckBox* clahe_chk_{nullptr};
+    QDoubleSpinBox* clahe_clip_spin_{nullptr};
     QCheckBox* sharpen_chk_{nullptr};
     QCheckBox* invert_chk_{nullptr};
 

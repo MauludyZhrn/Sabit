@@ -954,22 +954,28 @@ void MainWindow::setup_central_layout() {
     connect(histogram_widget_, &HistogramWidget::stretch_changed, this, [this](double bp, double wp, double gamma) {
         controller_.set_manual_stretch_full(bp, wp, gamma);
         if (camera_panel_) camera_panel_->set_gamma_display(gamma);
-        if (processing_panel_) processing_panel_->sync_stretch_ui(bp, wp, false, false);
+        if (processing_panel_) processing_panel_->sync_stretch_ui(bp, wp, false);
     });
     connect(histogram_widget_, &HistogramWidget::stretch_enabled_toggled, this, [this](bool en) {
         controller_.set_stretch_enabled(en);
     });
     connect(histogram_widget_, &HistogramWidget::auto_stretch_toggled, this, [this](bool en) {
         controller_.set_auto_stretch(en);
-        if (processing_panel_) processing_panel_->sync_stretch_ui(0.0, 1.0, en, false);
+        const auto cfg = controller_.stretch_config();
+        if (processing_panel_) {
+            processing_panel_->sync_stretch_ui(cfg.black_point / 65535.0, cfg.white_point / 65535.0, en);
+        }
     });
     connect(histogram_widget_, &HistogramWidget::invert_toggled, this, [this](bool en) {
         controller_.enable_invert(en);
+        if (processing_panel_) processing_panel_->set_invert_ui(en);
     });
     connect(histogram_widget_, &HistogramWidget::reset_stretch_requested, this, [this]() {
         controller_.set_stretch_enabled(true);
         controller_.set_auto_stretch(false);
         controller_.set_manual_stretch_full(0.0, 1.0, 1.0);
+        controller_.enable_invert(false);
+        if (histogram_widget_) histogram_widget_->set_invert_active(false);
         if (camera_panel_) camera_panel_->set_gamma_display(1.0);
         if (processing_panel_) processing_panel_->sync_stretch_ui(0.0, 1.0, false, false);
     });
@@ -1024,12 +1030,21 @@ void MainWindow::setup_central_layout() {
         controller_.set_auto_stretch(en);
         if (histogram_widget_) histogram_widget_->set_auto_stretch_active(en);
     });
+    connect(processing_panel_, &ProcessingPanel::auto_stretch_mode_changed, this, [this](imaging::AutoStretchMode mode) {
+        controller_.set_auto_stretch_mode(mode);
+    });
+    connect(processing_panel_, &ProcessingPanel::unlinked_rgb_toggled, this, [this](bool en) {
+        controller_.set_unlinked_rgb(en);
+    });
     connect(processing_panel_, &ProcessingPanel::manual_stretch_changed, this, [this](double bp, double wp) {
         controller_.set_manual_stretch(bp, wp);
         if (histogram_widget_) histogram_widget_->set_stretch_points(bp, wp);
     });
     connect(processing_panel_, &ProcessingPanel::clahe_toggled, this, [this](bool en) {
         controller_.enable_clahe(en);
+    });
+    connect(processing_panel_, &ProcessingPanel::clahe_clip_limit_changed, this, [this](float clip) {
+        controller_.set_clahe_clip_limit(clip);
     });
     connect(processing_panel_, &ProcessingPanel::sharpen_toggled, this, [this](bool en) {
         controller_.enable_unsharp_mask(en);
@@ -1153,8 +1168,8 @@ void MainWindow::on_preset_daylight() {
     if (camera_panel_) {
         camera_panel_->apply_preset(20000, 50.0); // 20 ms, 50 dB
     }
-    controller_.session().log_event("Preset: Hilal Siang diaktifkan (Exp: 20ms, Gain: 50dB, AutoStretch, CLAHE, Sharpen)");
-    SABIT_LOG_INFO("Preset: Hilal Siang diaktifkan (Exp: 20ms, Gain: 50dB, AutoStretch, CLAHE, Sharpen)");
+    controller_.session().log_event("Preset: Hilal Siang diaktifkan (Exp: 20ms, Gain: 50dB, Sky-Flat 2D, STF Hilal Aggressive, Unlinked RGB, CLAHE 1.8, Sharpen)");
+    SABIT_LOG_INFO("Preset: Hilal Siang diaktifkan (Exp: 20ms, Gain: 50dB, Sky-Flat 2D, STF Hilal Aggressive, Unlinked RGB, CLAHE 1.8, Sharpen)");
     video_widget_->show_toast(tr_str("preset_daylight_activated"));
 }
 
@@ -1162,8 +1177,8 @@ void MainWindow::on_preset_twilight() {
     if (camera_panel_) {
         camera_panel_->apply_preset(100000, 200.0); // 100 ms, 200 dB
     }
-    controller_.session().log_event("Preset: Hilal Senja diaktifkan (Exp: 100ms, Gain: 200dB, Stretch 40-210, CLAHE)");
-    SABIT_LOG_INFO("Preset: Hilal Senja diaktifkan (Exp: 100ms, Gain: 200dB, Stretch 40-210, CLAHE)");
+    controller_.session().log_event("Preset: Hilal Senja diaktifkan (Exp: 100ms, Gain: 200dB, Linear Gradient 2D, STF Hilal Balanced, Unlinked RGB, CLAHE 1.5)");
+    SABIT_LOG_INFO("Preset: Hilal Senja diaktifkan (Exp: 100ms, Gain: 200dB, Linear Gradient 2D, STF Hilal Balanced, Unlinked RGB, CLAHE 1.5)");
     video_widget_->show_toast(tr_str("preset_twilight_activated"));
 }
 
@@ -2440,7 +2455,7 @@ void MainWindow::on_about_clicked() {
     if (is_id) {
         QMessageBox::about(this, "Tentang Sabit",
             "<h3>Sabit \xe2\x80\x94 Presisi Otomatis Pengamatan Hilal</h3>"
-            "<p><b>Versi 1.2.3</b> (Native C++20 / Qt 6.8)</p>"
+            "<p><b>Versi 1.2.4</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Aplikasi observasi dan pembuktian rukyatul hilal terintegrasi dengan pemrosesan citra 16-bit, "
             "<i>plate solving</i> astrometri bintang, kontrol <b>ASCOM Telescope Mount</b>, kalkulasi astronomi toposentrik presisi, "
             "dan deteksi kecerdasan buatan (<i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i>) berkoordinat Alt/Az nyata.</p>"
@@ -2453,7 +2468,7 @@ void MainWindow::on_about_clicked() {
     } else {
         QMessageBox::about(this, "About Sabit",
             "<h3>Sabit \xe2\x80\x94 Automated Precision for Lunar Sighting</h3>"
-            "<p><b>Version 1.2.3</b> (Native C++20 / Qt 6.8)</p>"
+            "<p><b>Version 1.2.4</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Integrated lunar crescent (<i>hilal</i>) sighting application featuring 16-bit astronomical image processing, "
             "astrometric star plate solving, <b>ASCOM Telescope Mount</b> integration, precision topocentric ephemeris calculations, "
             "and <i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i> AI detection with auditable Alt/Az telemetry.</p>"

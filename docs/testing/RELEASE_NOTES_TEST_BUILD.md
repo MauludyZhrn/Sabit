@@ -1,7 +1,7 @@
-﻿# Catatan Rilis Versi Uji Coba: SABIT v1.2.3 (Research Test Build)
+﻿# Catatan Rilis Versi Uji Coba: SABIT v1.2.4 (Research Test Build)
 
 Aplikasi: SABIT -- Scientific Astronomical Imaging & Observation Toolkit
-Versi: 1.2.3 (Release Build x64)
+Versi: 1.2.4 (Release Build x64)
 Arsitektur: Native C++20 / Qt 6.8 (Windows 64-bit)
 Tujuan: Pengujian Lapangan dan Pengumpulan Data Riset Tesis Magister Ilmu Falak (UIN Walisongo Semarang)
 Pengembang: Achmad Mauludy Zahron

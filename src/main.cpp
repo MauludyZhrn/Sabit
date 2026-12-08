@@ -36,7 +36,7 @@ int main(int argc, char* argv[]) {
         QApplication app(argc, argv);
         app.setOrganizationName("Sabit");
         app.setApplicationName("Sabit Observation System");
-        app.setApplicationVersion("1.2.3");
+        app.setApplicationVersion("1.2.4");
 
         QString app_dir = QCoreApplication::applicationDirPath();
 
@@ -80,7 +80,8 @@ int main(int argc, char* argv[]) {
                 splash_font.setStyleHint(QFont::SansSerif);
                 splash->setFont(splash_font);
                 splash->show();
-                splash->showMessage("Memuat konfigurasi dan tema...\n", Qt::AlignBottom | Qt::AlignHCenter, QColor("#334155"));
+                const QColor splash_text_col("#CBD5E1");
+                splash->showMessage("Memuat konfigurasi dan tema...\n", Qt::AlignBottom | Qt::AlignHCenter, splash_text_col);
                 app.processEvents();
             }
         }
@@ -89,14 +90,14 @@ int main(int argc, char* argv[]) {
         sabit::ui::ThemeManager::instance().load_tokens();
         sabit::ui::ThemeManager::instance().apply_theme(&app, sabit::ui::ThemeType::Dark);
         if (splash) {
-            splash->showMessage("Menginisialisasi kontroler kamera & efemeris...\n", Qt::AlignBottom | Qt::AlignHCenter, QColor("#334155"));
+            splash->showMessage("Menginisialisasi kontroler kamera & efemeris...\n", Qt::AlignBottom | Qt::AlignHCenter, QColor("#CBD5E1"));
             app.processEvents();
         }
 
         // 4. Initialize application controller & pipeline
         sabit::app::AppController controller;
         if (splash) {
-            splash->showMessage("Menyiapkan workstation...\n", Qt::AlignBottom | Qt::AlignHCenter, QColor("#334155"));
+            splash->showMessage("Menyiapkan workstation...\n", Qt::AlignBottom | Qt::AlignHCenter, QColor("#CBD5E1"));
             app.processEvents();
         }
 

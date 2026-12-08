@@ -158,6 +158,55 @@ void test_controller_pipeline_and_recording() {
         controller.stop_recording();
     }
 
+    // Verify manual stretch 0.0..1.0 -> 0..65535 ADU scaling (Bug #1 regression guard)
+    controller.set_manual_stretch(0.25, 0.75);
+    {
+        auto sc = controller.stretch_config();
+        TEST_CHECK(std::abs(sc.black_point - 0.25f * 65535.0f) < 5.0f, "Manual stretch black_point must scale 0..1 to 16-bit ADU");
+        TEST_CHECK(std::abs(sc.white_point - 0.75f * 65535.0f) < 5.0f, "Manual stretch white_point must scale 0..1 to 16-bit ADU");
+    }
+    controller.set_manual_stretch_full(0.0, 1.0, 1.5);
+    {
+        auto sc = controller.stretch_config();
+        TEST_CHECK(sc.black_point < 1.0f && sc.white_point > 65530.0f && std::abs(sc.gamma - 1.5f) < 0.01f,
+                   "Manual stretch full reset (0..1) must map to full 16-bit range");
+    }
+
+    // Verify FITS 16-bit recording remains strictly non-destructive even when preview Invert + Auto-STF are ON (Bug #2 guard)
+    controller.set_auto_stretch(true);
+    controller.enable_invert(true);
+    std::string nd_test_dir = "Captures_NonDestructiveTest";
+    if (std::filesystem::exists(nd_test_dir)) std::filesystem::remove_all(nd_test_dir);
+    controller.set_captures_dir(nd_test_dir);
+    controller.start_recording("fits", 1, "HilalND");
+    for (int i = 0; i < 60 && controller.is_recording(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    controller.stop_recording();
+    std::string nd_fits;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(nd_test_dir)) {
+        if (entry.is_regular_file() && entry.path().extension().string() == ".fits") {
+            nd_fits = entry.path().string();
+            break;
+        }
+    }
+    TEST_CHECK(!nd_fits.empty(), "Non-destructive FITS file must be written");
+    auto nd_read = imaging::io::FitsWriter::read_fits_16bit(nd_fits);
+    TEST_CHECK(nd_read.is_ok(), "Read back non-destructive FITS");
+    // Simulator Hilal dusk frame has dark sky background (mean << 32768); if Invert were baked in, mean would be > 45000!
+    {
+        double sum = 0.0;
+        for (size_t i = 0; i < nd_read.value().pixel_count(); ++i) sum += nd_read.value().pixels[i];
+        double mean_val = sum / std::max<size_t>(1, nd_read.value().pixel_count());
+        TEST_CHECK(mean_val < 35000.0, "FITS 16-bit scientific pixels must NOT be inverted by preview invert/stretch");
+    }
+    controller.enable_invert(false);
+    controller.set_auto_stretch(false);
+    controller.set_manual_stretch_full(0.0, 1.0, 1.0);
+    controller.end_session();
+    controller.set_captures_dir("Captures");
+    if (std::filesystem::exists(nd_test_dir)) std::filesystem::remove_all(nd_test_dir);
+
     controller.end_session();
     controller.disconnect_camera();
 
@@ -429,17 +478,17 @@ void test_ui_offscreen_lifecycle(int argc, char** argv) {
                "Formatted release notes must contain rendered Markdown HTML tags");
 
     m_info.update_available = false;
-    m_info.latest_version = "1.2.3";
+    m_info.latest_version = "1.2.4";
     ui::UpdateDialog dlg_uptodate(m_info);
     TEST_CHECK(!dlg_uptodate.windowTitle().isEmpty(), "UpdateDialog (up to date) title check");
 
     ui::LiveLogPanel log_panel;
     TEST_CHECK(log_panel.log_view() != nullptr, "LiveLogPanel log view must exist");
     TEST_CHECK(log_panel.log_view()->objectName() == "TerminalLogView", "LiveLogPanel must use TerminalLogView objectName");
-    log_panel.append_log_line("[12:00:00] [INFO ] [System] Version=v1.2.3 FPS=30.0");
+    log_panel.append_log_line("[12:00:00] [INFO ] [System] Version=v1.2.4 FPS=30.0");
     log_panel.append_log_line("[12:00:01] [WARN ] [UVC] Frame drop detected Count=1");
     log_panel.append_log_line("[12:00:02] [ERROR] [AI] Test error telemetry Code=500");
-    TEST_CHECK(log_panel.log_view()->toPlainText().contains("Version=v1.2.3"), "LiveLogPanel append check");
+    TEST_CHECK(log_panel.log_view()->toPlainText().contains("Version=v1.2.4"), "LiveLogPanel append check");
 
     std::cout << "  PASS: Check for Updates, Release Notes HTML & Terminal LiveLogPanel verified." << std::endl;
 

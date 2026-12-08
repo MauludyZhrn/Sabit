@@ -44,15 +44,15 @@ void HistogramWidget::update_histogram_rgb(const std::vector<uint32_t>& bins_r,
 
 void HistogramWidget::set_stretch_points(double black_pt, double white_pt) {
     if (active_drag_ != DragHandle::None) return;
-    black_pt_ = std::clamp(black_pt, 0.0, 0.99);
-    white_pt_ = std::clamp(white_pt, black_pt_ + 0.01, 1.0);
+    black_pt_ = std::clamp(black_pt, 0.0, 0.998);
+    white_pt_ = std::clamp(white_pt, black_pt_ + 0.002, 1.0);
     update();
 }
 
 void HistogramWidget::set_stretch_state(double black_pt, double white_pt, double gamma, bool enabled) {
     if (active_drag_ != DragHandle::None) return;
-    black_pt_ = std::clamp(black_pt, 0.0, 0.99);
-    white_pt_ = std::clamp(white_pt, black_pt_ + 0.01, 1.0);
+    black_pt_ = std::clamp(black_pt, 0.0, 0.998);
+    white_pt_ = std::clamp(white_pt, black_pt_ + 0.002, 1.0);
     gamma_ = std::clamp(gamma, 0.10, 3.00);
     stretch_enabled_ = enabled;
     update();
@@ -66,6 +66,65 @@ void HistogramWidget::set_auto_stretch_active(bool active) {
 void HistogramWidget::set_invert_active(bool active) {
     invert_enabled_ = active;
     update();
+}
+
+void HistogramWidget::toggle_peak_zoom() {
+    if (peak_zoom_) {
+        reset_zoom();
+        return;
+    }
+    const auto& src = !bins_.empty() ? bins_ : bins_g_;
+    if (src.size() < 8) {
+        reset_zoom();
+        return;
+    }
+    // Locate the sky background peak (skip bin 0 & 255 saturated rails)
+    size_t peak_i = 1;
+    uint32_t peak_v = 0;
+    for (size_t i = 1; i + 1 < src.size(); ++i) {
+        if (src[i] > peak_v) {
+            peak_v = src[i];
+            peak_i = i;
+        }
+    }
+    if (peak_v == 0) {
+        reset_zoom();
+        return;
+    }
+    // Find half-window around peak & current stretch markers for fine <1% Hilal adjustment
+    const double peak_norm = static_cast<double>(peak_i) / static_cast<double>(src.size() - 1);
+    double lo = std::min(peak_norm - 0.06, black_pt_ - 0.01);
+    double hi = std::max(peak_norm + 0.10, (white_pt_ < 0.98) ? (white_pt_ + 0.01) : (peak_norm + 0.10));
+    if (hi - lo < 0.04) {
+        lo = peak_norm - 0.02;
+        hi = peak_norm + 0.02;
+    }
+    if (hi - lo > 0.60) {
+        lo = peak_norm - 0.08;
+        hi = peak_norm + 0.12;
+    }
+    view_min_ = std::clamp(lo, 0.0, 0.96);
+    view_max_ = std::clamp(hi, view_min_ + 0.04, 1.0);
+    peak_zoom_ = true;
+    update();
+}
+
+void HistogramWidget::reset_zoom() {
+    peak_zoom_ = false;
+    view_min_ = 0.0;
+    view_max_ = 1.0;
+    update();
+}
+
+double HistogramWidget::value_to_plot_x(double norm_val, const QRectF& pr) const {
+    const double span = std::max(0.001, view_max_ - view_min_);
+    const double rel = (norm_val - view_min_) / span;
+    return pr.left() + rel * pr.width();
+}
+
+double HistogramWidget::plot_x_to_value(double px, const QRectF& pr) const {
+    const double rel = std::clamp((px - pr.left()) / std::max(1.0, pr.width()), 0.0, 1.0);
+    return std::clamp(view_min_ + rel * (view_max_ - view_min_), 0.0, 1.0);
 }
 
 void HistogramWidget::clear() {
@@ -112,11 +171,11 @@ HistogramWidget::DragHandle HistogramWidget::hit_test_handle(const QPointF& pos)
     if (!pr.adjusted(-6.0, 0.0, 6.0, 0.0).contains(pos)) {
         return DragHandle::None;
     }
-    const qreal w = pr.width();
-    const qreal bx = pr.left() + black_pt_ * w;
-    const qreal wx = pr.left() + white_pt_ * w;
+    const qreal bx = value_to_plot_x(black_pt_, pr);
+    const qreal wx = value_to_plot_x(white_pt_, pr);
     const double mid_ratio = std::pow(0.5, gamma_);
-    const qreal mx = bx + mid_ratio * (wx - bx);
+    const double mid_val = black_pt_ + mid_ratio * (white_pt_ - black_pt_);
+    const qreal mx = value_to_plot_x(mid_val, pr);
 
     const qreal db = std::abs(pos.x() - bx);
     const qreal dm = std::abs(pos.x() - mx);
@@ -127,6 +186,14 @@ HistogramWidget::DragHandle HistogramWidget::hit_test_handle(const QPointF& pos)
     if (db <= threshold && db <= dw) return DragHandle::Black;
     if (dw <= threshold) return DragHandle::White;
     return DragHandle::None;
+}
+
+void HistogramWidget::mouseDoubleClickEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton && plot_rect().contains(event->position())) {
+        toggle_peak_zoom();
+        return;
+    }
+    QWidget::mouseDoubleClickEvent(event);
 }
 
 void HistogramWidget::mousePressEvent(QMouseEvent* event) {
@@ -151,6 +218,7 @@ void HistogramWidget::mousePressEvent(QMouseEvent* event) {
                 gamma_ = 1.0;
                 auto_stretch_ = false;
                 stretch_enabled_ = true;
+                reset_zoom();
                 emit reset_stretch_requested();
             } else if (btn == 5) {
                 emit save_requested();
@@ -174,18 +242,24 @@ void HistogramWidget::mouseMoveEvent(QMouseEvent* event) {
     const QPointF pos = event->position();
     if (active_drag_ != DragHandle::None) {
         const QRectF pr = plot_rect();
-        const qreal norm_x = std::clamp((pos.x() - pr.left()) / std::max(1.0, pr.width()), 0.0, 1.0);
+        const double norm_val = plot_x_to_value(pos.x(), pr);
+        // Allow ultra-fine 0.2% stretch window for daylight / young crescent hilal
+        constexpr double kMinSpan = 0.002;
         if (active_drag_ == DragHandle::Black) {
-            black_pt_ = std::clamp(norm_x, 0.0, white_pt_ - 0.02);
+            black_pt_ = std::clamp(norm_val, 0.0, white_pt_ - kMinSpan);
         } else if (active_drag_ == DragHandle::White) {
-            white_pt_ = std::clamp(norm_x, black_pt_ + 0.02, 1.0);
+            white_pt_ = std::clamp(norm_val, black_pt_ + kMinSpan, 1.0);
         } else if (active_drag_ == DragHandle::MidGamma) {
-            const double span = std::max(0.02, white_pt_ - black_pt_);
-            const double rel = std::clamp((norm_x - black_pt_) / span, 0.08, 0.92);
+            const double span = std::max(kMinSpan, white_pt_ - black_pt_);
+            const double rel = std::clamp((norm_val - black_pt_) / span, 0.08, 0.92);
             // rel = 0.5^gamma => gamma = log(rel) / log(0.5)
             gamma_ = std::clamp(std::log(rel) / std::log(0.5), 0.10, 3.00);
         }
         emit stretch_changed(black_pt_, white_pt_, gamma_);
+        setToolTip(QString("Black: %1% | Gamma: %2 | White: %3%")
+                       .arg(black_pt_ * 100.0, 0, 'f', 1)
+                       .arg(gamma_, 0, 'f', 2)
+                       .arg(white_pt_ * 100.0, 0, 'f', 1));
         update();
         return;
     }
@@ -195,11 +269,14 @@ void HistogramWidget::mouseMoveEvent(QMouseEvent* event) {
         hovered_btn_ = btn;
         if (btn == 0) setToolTip("Enable / Disable Display Stretch");
         else if (btn == 1) setToolTip("Invert Display");
-        else if (btn == 2) setToolTip("Auto-Stretch Histogram (Lightning)");
+        else if (btn == 2) setToolTip("Auto-Stretch Histogram (STF Hilal)");
         else if (btn == 3) setToolTip("Toggle Logarithmic / Linear Histogram Scale");
-        else if (btn == 4) setToolTip("Reset Display Stretch to Default (Linear)");
+        else if (btn == 4) setToolTip("Reset Display Stretch & Zoom to Default");
         else if (btn == 5) setToolTip("Quick Capture / Save Stretched Snapshot");
-        else setToolTip("Drag dashed yellow lines to adjust Black Point, Midtones (Gamma), or White Point");
+        else setToolTip(QString("Drag yellow lines (B: %1% | G: %2 | W: %3%) - Double-click plot to toggle Peak Zoom")
+                            .arg(black_pt_ * 100.0, 0, 'f', 1)
+                            .arg(gamma_, 0, 'f', 2)
+                            .arg(white_pt_ * 100.0, 0, 'f', 1));
         update();
     }
 
@@ -280,7 +357,6 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
             for (size_t i = 0; i < b_vec.size(); ++i) max_bin = std::max(max_bin, b_vec[i]);
         }
 
-        const qreal w = pr.width();
         const qreal h = pr.height();
         const double log_max = std::log1p(static_cast<double>(max_bin));
 
@@ -288,10 +364,13 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
             if (vec.size() < 2) return;
             QPainterPath linePath;
             QPainterPath fillPath;
-            fillPath.moveTo(pr.left(), pr.bottom());
+            bool started = false;
+            qreal first_x = pr.left();
+            qreal last_x = pr.right();
 
             for (size_t i = 0; i < vec.size(); ++i) {
-                const qreal x = pr.left() + (static_cast<qreal>(i) * w) / (vec.size() - 1);
+                const double bin_norm = static_cast<double>(i) / static_cast<double>(vec.size() - 1);
+                const qreal x = value_to_plot_x(bin_norm, pr);
                 qreal norm = 0.0;
                 if (log_scale_ && log_max > 0.0) {
                     norm = std::log1p(static_cast<double>(vec[i])) / log_max;
@@ -300,14 +379,21 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
                 }
                 const qreal bar_h = std::clamp(norm * (h - 6.0), 0.0, h - 6.0);
                 const qreal y = pr.bottom() - 1.0 - bar_h;
-                if (i == 0) {
+                if (!started) {
+                    first_x = x;
                     linePath.moveTo(x, y);
+                    fillPath.moveTo(x, pr.bottom());
+                    fillPath.lineTo(x, y);
+                    started = true;
                 } else {
                     linePath.lineTo(x, y);
+                    fillPath.lineTo(x, y);
                 }
-                fillPath.lineTo(x, y);
+                last_x = x;
             }
-            fillPath.lineTo(pr.right(), pr.bottom());
+            if (!started) return;
+            fillPath.lineTo(last_x, pr.bottom());
+            fillPath.lineTo(first_x, pr.bottom());
             fillPath.closeSubpath();
 
             QLinearGradient grad(0, pr.top(), 0, pr.bottom());
@@ -344,10 +430,11 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
 
         const qreal w = pr.width();
         const qreal h = pr.height();
-        const qreal bx = pr.left() + black_pt_ * w;
-        const qreal wx = pr.left() + white_pt_ * w;
+        const qreal bx = value_to_plot_x(black_pt_, pr);
+        const qreal wx = value_to_plot_x(white_pt_, pr);
         const double mid_ratio = std::pow(0.5, gamma_);
-        const qreal mx = bx + mid_ratio * (wx - bx);
+        const double mid_val = black_pt_ + mid_ratio * (white_pt_ - black_pt_);
+        const qreal mx = value_to_plot_x(mid_val, pr);
 
         const QColor yellowLineCol = is_night_red ? QColor("#FF4444") : QColor("#FACC15");
         const QColor yellowDashCol = is_night_red ? QColor("#CC2222") : QColor("#CA8A04");
@@ -364,8 +451,9 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
         QPainterPath curvePath;
         const int steps = 96;
         for (int i = 0; i <= steps; ++i) {
-            const double t = static_cast<double>(i) / steps;
-            const qreal x = pr.left() + t * w;
+            const double screen_rel = static_cast<double>(i) / steps;
+            const qreal x = pr.left() + screen_rel * w;
+            const double t = view_min_ + screen_rel * (view_max_ - view_min_);
             double out_y = t;
             if (stretch_enabled_) {
                 if (t <= black_pt_) {
@@ -373,7 +461,7 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
                 } else if (t >= white_pt_) {
                     out_y = 1.0;
                 } else {
-                    const double norm = (t - black_pt_) / std::max(0.001, white_pt_ - black_pt_);
+                    const double norm = (t - black_pt_) / std::max(0.0005, white_pt_ - black_pt_);
                     out_y = std::pow(norm, 1.0 / std::max(0.10, gamma_));
                 }
             }
@@ -389,6 +477,20 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
         }
         p.setPen(QPen(yellowLineCol, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.drawPath(curvePath);
+
+        if (peak_zoom_) {
+            QFont zf = p.font();
+            zf.setPointSize(7);
+            zf.setBold(true);
+            p.setFont(zf);
+            QString zlabel = QString("ZOOM %1%-%2%")
+                                 .arg(view_min_ * 100.0, 0, 'f', 0)
+                                 .arg(view_max_ * 100.0, 0, 'f', 0);
+            QRectF zrect(pr.left() + 4.0, pr.top() + 3.0, 88.0, 14.0);
+            p.fillRect(zrect, QColor(15, 23, 42, 200));
+            p.setPen(QColor("#38BDF8"));
+            p.drawText(zrect, Qt::AlignCenter, zlabel);
+        }
         p.restore();
     }
 

@@ -113,7 +113,8 @@ ProcessingPanel::ProcessingPanel(QWidget* parent) : QWidget(parent) {
     bg_sub_combo_->addItem("Off", 0);
     bg_sub_combo_->addItem("Simple Offset", 1);
     bg_sub_combo_->addItem("Blended Offset", 2);
-    bg_sub_combo_->addItem("Linear Gradient", 3);
+    bg_sub_combo_->addItem("Linear Gradient (2D)", 3);
+    bg_sub_combo_->addItem("Twilight Sky-Flat (2D)", 4);
     preproc_grid->addWidget(bg_lbl, row, 0);
     preproc_grid->addWidget(bg_sub_combo_, row, 1, 1, 2);
     ++row;
@@ -162,24 +163,39 @@ ProcessingPanel::ProcessingPanel(QWidget* parent) : QWidget(parent) {
 
     layout->addLayout(preproc_grid);
 
-    // 1. Stretch Controls (Linear 1:1 default to match SharpCap)
+    // 1. Stretch Controls (Linear 1:1 default; STF Median+MAD MTF when Auto-Stretch is enabled)
     auto stretch_grp = new QWidget(this);
     auto s_layout = new QVBoxLayout(stretch_grp);
     s_layout->setContentsMargins(0, 0, 0, 0);
     s_layout->setSpacing(4);
 
+    auto auto_row = new QHBoxLayout();
+    auto_row->setContentsMargins(0, 0, 0, 0);
+    auto_row->setSpacing(6);
     auto_stretch_chk_ = new FluentToggleSwitch(tr_str("auto_stretch"), this);
     auto_stretch_chk_->setChecked(false);
-    s_layout->addWidget(auto_stretch_chk_);
+    auto_stretch_mode_combo_ = new QComboBox(this);
+    auto_stretch_mode_combo_->addItem("STF Hilal (Balanced)", static_cast<int>(imaging::AutoStretchMode::StfHilal));
+    auto_stretch_mode_combo_->addItem("STF Hilal (Aggressive)", static_cast<int>(imaging::AutoStretchMode::StfAggressive));
+    auto_stretch_mode_combo_->addItem("Linear Percentile", static_cast<int>(imaging::AutoStretchMode::PercentileLinear));
+    auto_stretch_mode_combo_->setToolTip("Mode kurva Auto-Stretch (Median+MAD MTF untuk rukyat hilal atau Linear)");
+    auto_row->addWidget(auto_stretch_chk_);
+    auto_row->addWidget(auto_stretch_mode_combo_, 1);
+    s_layout->addLayout(auto_row);
 
-    b_lbl_ = new QLabel(QString("%1 0%").arg(tr_str("black_point")), this);
+    unlinked_rgb_chk_ = new FluentToggleSwitch("Unlinked RGB (Sky Neutral)", this);
+    unlinked_rgb_chk_->setChecked(true);
+    unlinked_rgb_chk_->setToolTip("Netralkan warna latar langit senja per-channel R/G/B saat Auto-Stretch aktif");
+    s_layout->addWidget(unlinked_rgb_chk_);
+
+    b_lbl_ = new QLabel(QString("%1 0.0%").arg(tr_str("black_point")), this);
     b_lbl_->setObjectName("FieldLabel");
     black_slider_ = new QSlider(Qt::Horizontal, this);
     black_slider_->setRange(0, 1000);
     black_slider_->setValue(0);
     black_slider_->setEnabled(true);
 
-    w_lbl_ = new QLabel(QString("%1 100%").arg(tr_str("white_point")), this);
+    w_lbl_ = new QLabel(QString("%1 100.0%").arg(tr_str("white_point")), this);
     w_lbl_->setObjectName("FieldLabel");
     white_slider_ = new QSlider(Qt::Horizontal, this);
     white_slider_->setRange(0, 1000);
@@ -193,12 +209,27 @@ ProcessingPanel::ProcessingPanel(QWidget* parent) : QWidget(parent) {
 
     layout->addWidget(stretch_grp);
 
-    // 2. Visual Enhancements (preview-only)
+    // 2. Visual Enhancements (preview-only; scientific FITS remains untouched)
+    auto clahe_row = new QHBoxLayout();
+    clahe_row->setContentsMargins(0, 0, 0, 0);
+    clahe_row->setSpacing(6);
     clahe_chk_ = new FluentToggleSwitch(tr_str("clahe"), this);
+    clahe_clip_spin_ = new QDoubleSpinBox(this);
+    clahe_clip_spin_->setRange(1.0, 4.0);
+    clahe_clip_spin_->setSingleStep(0.2);
+    clahe_clip_spin_->setDecimals(1);
+    clahe_clip_spin_->setValue(2.0);
+    clahe_clip_spin_->setPrefix("Clip ");
+    clahe_clip_spin_->setFixedWidth(74);
+    clahe_clip_spin_->setEnabled(false);
+    clahe_clip_spin_->setToolTip("Batas kontras lokal CLAHE 10-bit (1.2-2.0 ideal untuk hilal rendah noise)");
+    clahe_row->addWidget(clahe_chk_, 1);
+    clahe_row->addWidget(clahe_clip_spin_);
+
     sharpen_chk_ = new FluentToggleSwitch(tr_str("sharpen"), this);
     invert_chk_ = new FluentToggleSwitch(tr_str("invert"), this);
 
-    layout->addWidget(clahe_chk_);
+    layout->addLayout(clahe_row);
     layout->addWidget(sharpen_chk_);
     layout->addWidget(invert_chk_);
 
@@ -364,28 +395,55 @@ ProcessingPanel::ProcessingPanel(QWidget* parent) : QWidget(parent) {
         }
     });
 
+    connect(auto_stretch_mode_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (updating_ui_) return;
+        auto m = static_cast<imaging::AutoStretchMode>(auto_stretch_mode_combo_->itemData(idx).toInt());
+        emit auto_stretch_mode_changed(m);
+    });
+
+    connect(unlinked_rgb_chk_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!updating_ui_) {
+            emit unlinked_rgb_toggled(checked);
+        }
+    });
+
     auto on_manual_slider = [this]() {
         if (updating_ui_) return;
         int b_val = black_slider_->value();
         int w_val = white_slider_->value();
-        if (b_val >= w_val) {
-            w_val = std::min(1000, b_val + 10);
+        constexpr int kMinGap = 5; // 0.5% fine gap for low-contrast Hilal
+        if (b_val > 1000 - kMinGap) {
+            b_val = 1000 - kMinGap;
+            updating_ui_ = true;
+            black_slider_->setValue(b_val);
+            updating_ui_ = false;
+        }
+        if (w_val < b_val + kMinGap) {
+            w_val = std::min(1000, b_val + kMinGap);
             updating_ui_ = true;
             white_slider_->setValue(w_val);
             updating_ui_ = false;
         }
         double bp = b_val / 1000.0;
         double wp = w_val / 1000.0;
-        b_lbl_->setText(QString("%1 %2%").arg(tr_str("black_point")).arg(static_cast<int>(bp * 100.0)));
-        w_lbl_->setText(QString("%1 %2%").arg(tr_str("white_point")).arg(static_cast<int>(wp * 100.0)));
+        b_lbl_->setText(QString("%1 %2%").arg(tr_str("black_point")).arg(bp * 100.0, 0, 'f', 1));
+        w_lbl_->setText(QString("%1 %2%").arg(tr_str("white_point")).arg(wp * 100.0, 0, 'f', 1));
         emit manual_stretch_changed(bp, wp);
     };
 
     connect(black_slider_, &QSlider::valueChanged, this, on_manual_slider);
     connect(white_slider_, &QSlider::valueChanged, this, on_manual_slider);
 
-    connect(clahe_chk_, &QCheckBox::toggled, this, &ProcessingPanel::clahe_toggled);
-    connect(sharpen_chk_, &QCheckBox::toggled, this, &ProcessingPanel::sharpen_toggled);
+    connect(clahe_chk_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (clahe_clip_spin_) clahe_clip_spin_->setEnabled(checked);
+        if (!updating_ui_) emit clahe_toggled(checked);
+    });
+    connect(clahe_clip_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+        if (!updating_ui_) emit clahe_clip_limit_changed(static_cast<float>(v));
+    });
+    connect(sharpen_chk_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!updating_ui_) emit sharpen_toggled(checked);
+    });
     connect(invert_chk_, &QCheckBox::toggled, this, [this](bool checked) {
         if (!updating_ui_) emit invert_toggled(checked);
     });
@@ -404,43 +462,70 @@ ProcessingPanel::ProcessingPanel(QWidget* parent) : QWidget(parent) {
     connect(calibration_wizard_btn_, &QPushButton::clicked, this, &ProcessingPanel::open_calibration_wizard_requested);
 }
 
-void ProcessingPanel::sync_stretch_ui(double black_pt, double white_pt, bool auto_stretch, bool invert) {
+void ProcessingPanel::sync_stretch_ui(double black_pt, double white_pt, bool auto_stretch, std::optional<bool> invert) {
     updating_ui_ = true;
     if (auto_stretch_chk_) auto_stretch_chk_->setChecked(auto_stretch);
     if (black_slider_) {
         black_slider_->setEnabled(!auto_stretch);
-        black_slider_->setValue(std::clamp(static_cast<int>(std::round(black_pt * 1000.0)), 0, 990));
+        black_slider_->setValue(std::clamp(static_cast<int>(std::round(black_pt * 1000.0)), 0, 995));
     }
     if (white_slider_) {
         white_slider_->setEnabled(!auto_stretch);
-        white_slider_->setValue(std::clamp(static_cast<int>(std::round(white_pt * 1000.0)), 10, 1000));
+        white_slider_->setValue(std::clamp(static_cast<int>(std::round(white_pt * 1000.0)), 5, 1000));
     }
-    if (b_lbl_) b_lbl_->setText(QString("%1 %2%").arg(tr_str("black_point")).arg(static_cast<int>(black_pt * 100.0)));
-    if (w_lbl_) w_lbl_->setText(QString("%1 %2%").arg(tr_str("white_point")).arg(static_cast<int>(white_pt * 100.0)));
+    if (b_lbl_) b_lbl_->setText(QString("%1 %2%").arg(tr_str("black_point")).arg(black_pt * 100.0, 0, 'f', 1));
+    if (w_lbl_) w_lbl_->setText(QString("%1 %2%").arg(tr_str("white_point")).arg(white_pt * 100.0, 0, 'f', 1));
+    if (invert.has_value() && invert_chk_) {
+        invert_chk_->setChecked(*invert);
+    }
+    updating_ui_ = false;
+}
+
+void ProcessingPanel::set_invert_ui(bool invert) {
+    updating_ui_ = true;
     if (invert_chk_) invert_chk_->setChecked(invert);
     updating_ui_ = false;
 }
 
 void ProcessingPanel::apply_hilal_siang_preset() {
-    auto_stretch_chk_->setChecked(true);
-    clahe_chk_->setChecked(true);
-    sharpen_chk_->setChecked(true);
-    invert_chk_->setChecked(false);
+    // Daylight Hilal: 2D Quadratic Sky-Flat + Aggressive STF + Unlinked RGB + gentle 10-bit CLAHE + Noise-Gated Unsharp
+    if (bg_sub_combo_) bg_sub_combo_->setCurrentIndex(4); // Twilight Sky-Flat (2D)
+    if (auto_stretch_mode_combo_) auto_stretch_mode_combo_->setCurrentIndex(1); // STF Hilal (Aggressive)
+    if (unlinked_rgb_chk_) unlinked_rgb_chk_->setChecked(true);
+    if (auto_stretch_chk_) auto_stretch_chk_->setChecked(true);
+    if (clahe_clip_spin_) clahe_clip_spin_->setValue(1.8);
+    if (clahe_chk_) clahe_chk_->setChecked(true);
+    if (sharpen_chk_) sharpen_chk_->setChecked(true);
+    if (invert_chk_) invert_chk_->setChecked(false);
+    emit background_subtraction_changed(4);
+    emit auto_stretch_mode_changed(imaging::AutoStretchMode::StfAggressive);
+    emit unlinked_rgb_toggled(true);
+    emit auto_stretch_toggled(true);
+    emit clahe_clip_limit_changed(1.8f);
+    emit clahe_toggled(true);
+    emit sharpen_toggled(true);
+    emit invert_toggled(false);
     emit preset_daylight_requested();
 }
 
 void ProcessingPanel::apply_hilal_senja_preset() {
-    auto_stretch_chk_->setChecked(false);
-    black_slider_->setEnabled(true);
-    white_slider_->setEnabled(true);
-    black_slider_->setValue(157);
-    white_slider_->setValue(824);
-    b_lbl_->setText(QString("%1 %2%").arg(tr_str("black_point")).arg(15));
-    w_lbl_->setText(QString("%1 %2%").arg(tr_str("white_point")).arg(82));
-    clahe_chk_->setChecked(true);
-    sharpen_chk_->setChecked(false);
-    invert_chk_->setChecked(false);
-    emit manual_stretch_changed(0.157, 0.824);
+    // Twilight Hilal: 2D Linear Gradient Removal + Balanced STF (Median+MAD MTF) + Unlinked RGB + subtle CLAHE
+    if (bg_sub_combo_) bg_sub_combo_->setCurrentIndex(3); // Linear Gradient (2D)
+    if (auto_stretch_mode_combo_) auto_stretch_mode_combo_->setCurrentIndex(0); // STF Hilal (Balanced)
+    if (unlinked_rgb_chk_) unlinked_rgb_chk_->setChecked(true);
+    if (auto_stretch_chk_) auto_stretch_chk_->setChecked(true);
+    if (clahe_clip_spin_) clahe_clip_spin_->setValue(1.5);
+    if (clahe_chk_) clahe_chk_->setChecked(true);
+    if (sharpen_chk_) sharpen_chk_->setChecked(false);
+    if (invert_chk_) invert_chk_->setChecked(false);
+    emit background_subtraction_changed(3);
+    emit auto_stretch_mode_changed(imaging::AutoStretchMode::StfHilal);
+    emit unlinked_rgb_toggled(true);
+    emit auto_stretch_toggled(true);
+    emit clahe_clip_limit_changed(1.5f);
+    emit clahe_toggled(true);
+    emit sharpen_toggled(false);
+    emit invert_toggled(false);
     emit preset_twilight_requested();
 }
 
@@ -484,6 +569,8 @@ void ProcessingPanel::reset_to_defaults() {
 
     // Reset Stretch
     if (auto_stretch_chk_) auto_stretch_chk_->setChecked(false);
+    if (auto_stretch_mode_combo_) auto_stretch_mode_combo_->setCurrentIndex(0);
+    if (unlinked_rgb_chk_) unlinked_rgb_chk_->setChecked(true);
     if (black_slider_) {
         black_slider_->setEnabled(true);
         black_slider_->setValue(0);
@@ -492,11 +579,15 @@ void ProcessingPanel::reset_to_defaults() {
         white_slider_->setEnabled(true);
         white_slider_->setValue(1000);
     }
-    if (b_lbl_) b_lbl_->setText(QString("%1 0%").arg(tr_str("black_point")));
-    if (w_lbl_) w_lbl_->setText(QString("%1 100%").arg(tr_str("white_point")));
+    if (b_lbl_) b_lbl_->setText(QString("%1 0.0%").arg(tr_str("black_point")));
+    if (w_lbl_) w_lbl_->setText(QString("%1 100.0%").arg(tr_str("white_point")));
 
     // Reset Enhancements
     if (clahe_chk_) clahe_chk_->setChecked(false);
+    if (clahe_clip_spin_) {
+        clahe_clip_spin_->setValue(2.0);
+        clahe_clip_spin_->setEnabled(false);
+    }
     if (sharpen_chk_) sharpen_chk_->setChecked(false);
     if (invert_chk_) invert_chk_->setChecked(false);
 
@@ -519,8 +610,11 @@ void ProcessingPanel::reset_to_defaults() {
     emit mask_over_exposed_changed(false);
     emit ca_reduction_changed(false);
     emit auto_stretch_toggled(false);
+    emit auto_stretch_mode_changed(imaging::AutoStretchMode::StfHilal);
+    emit unlinked_rgb_toggled(true);
     emit manual_stretch_changed(0.0, 1.0);
     emit clahe_toggled(false);
+    emit clahe_clip_limit_changed(2.0f);
     emit sharpen_toggled(false);
     emit invert_toggled(false);
     emit stacking_toggled(false);
@@ -541,11 +635,11 @@ void ProcessingPanel::retranslate_ui() {
     if (auto_stretch_chk_) auto_stretch_chk_->setText(tr_str("auto_stretch"));
     if (b_lbl_ && black_slider_) {
         double bp = black_slider_->value() / 1000.0;
-        b_lbl_->setText(QString("%1 %2%").arg(tr_str("black_point")).arg(static_cast<int>(bp * 100.0)));
+        b_lbl_->setText(QString("%1 %2%").arg(tr_str("black_point")).arg(bp * 100.0, 0, 'f', 1));
     }
     if (w_lbl_ && white_slider_) {
         double wp = white_slider_->value() / 1000.0;
-        w_lbl_->setText(QString("%1 %2%").arg(tr_str("white_point")).arg(static_cast<int>(wp * 100.0)));
+        w_lbl_->setText(QString("%1 %2%").arg(tr_str("white_point")).arg(wp * 100.0, 0, 'f', 1));
     }
     if (clahe_chk_) clahe_chk_->setText(tr_str("clahe"));
     if (sharpen_chk_) sharpen_chk_->setText(tr_str("sharpen"));

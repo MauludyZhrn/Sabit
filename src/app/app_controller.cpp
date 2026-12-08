@@ -516,12 +516,31 @@ void AppController::set_auto_stretch(bool enable) {
     stretcher_.set_config(cfg);
 }
 
+void AppController::set_auto_stretch_mode(imaging::AutoStretchMode mode) {
+    std::lock_guard<std::mutex> lock(stretcher_mutex_);
+    auto cfg = stretcher_.config();
+    cfg.auto_stretch_mode = mode;
+    stretcher_.set_config(cfg);
+}
+
+void AppController::set_unlinked_rgb(bool enable) {
+    std::lock_guard<std::mutex> lock(stretcher_mutex_);
+    auto cfg = stretcher_.config();
+    cfg.unlinked_rgb = enable;
+    stretcher_.set_config(cfg);
+}
+
 void AppController::set_manual_stretch(double black_point, double white_point) {
     std::lock_guard<std::mutex> lock(stretcher_mutex_);
     auto cfg = stretcher_.config();
     cfg.auto_stretch = false;
-    cfg.black_point = static_cast<float>(black_point);
-    cfg.white_point = static_cast<float>(white_point);
+    // Normalize 0.0..1.0 UI coordinates into 16-bit ADU (0..65535) while remaining safe if caller passes ADU directly
+    double bp_adu = (black_point <= 1.0 && white_point <= 1.0) ? (black_point * 65535.0) : black_point;
+    double wp_adu = (black_point <= 1.0 && white_point <= 1.0) ? (white_point * 65535.0) : white_point;
+    bp_adu = std::clamp(bp_adu, 0.0, 65470.0);
+    wp_adu = std::clamp(wp_adu, bp_adu + 65.0, 65535.0);
+    cfg.black_point = static_cast<float>(bp_adu);
+    cfg.white_point = static_cast<float>(wp_adu);
     stretcher_.set_config(cfg);
 }
 
@@ -529,16 +548,20 @@ void AppController::set_manual_stretch_full(double black_point, double white_poi
     std::lock_guard<std::mutex> lock(stretcher_mutex_);
     auto cfg = stretcher_.config();
     cfg.auto_stretch = false;
-    cfg.black_point = static_cast<float>(black_point);
-    cfg.white_point = static_cast<float>(white_point);
-    cfg.gamma = static_cast<float>(gamma);
+    double bp_adu = (black_point <= 1.0 && white_point <= 1.0) ? (black_point * 65535.0) : black_point;
+    double wp_adu = (black_point <= 1.0 && white_point <= 1.0) ? (white_point * 65535.0) : white_point;
+    bp_adu = std::clamp(bp_adu, 0.0, 65470.0);
+    wp_adu = std::clamp(wp_adu, bp_adu + 65.0, 65535.0);
+    cfg.black_point = static_cast<float>(bp_adu);
+    cfg.white_point = static_cast<float>(wp_adu);
+    cfg.gamma = static_cast<float>(std::clamp(gamma, 0.10, 3.00));
     stretcher_.set_config(cfg);
 }
 
 void AppController::set_gamma(double gamma) {
     std::lock_guard<std::mutex> lock(stretcher_mutex_);
     auto cfg = stretcher_.config();
-    cfg.gamma = static_cast<float>(gamma);
+    cfg.gamma = static_cast<float>(std::clamp(gamma, 0.10, 3.00));
     stretcher_.set_config(cfg);
 }
 
@@ -560,6 +583,13 @@ void AppController::enable_clahe(bool enable) {
     stretcher_.set_config(cfg);
 }
 
+void AppController::set_clahe_clip_limit(float clip_limit) {
+    std::lock_guard<std::mutex> lock(stretcher_mutex_);
+    auto cfg = stretcher_.config();
+    cfg.clahe_clip_limit = std::clamp(clip_limit, 1.0f, 6.0f);
+    stretcher_.set_config(cfg);
+}
+
 void AppController::enable_unsharp_mask(bool enable) {
     std::lock_guard<std::mutex> lock(stretcher_mutex_);
     auto cfg = stretcher_.config();
@@ -572,6 +602,11 @@ void AppController::enable_invert(bool enable) {
     auto cfg = stretcher_.config();
     cfg.invert_enabled = enable;
     stretcher_.set_config(cfg);
+}
+
+imaging::StretchConfig AppController::stretch_config() const {
+    std::lock_guard<std::mutex> lock(stretcher_mutex_);
+    return stretcher_.config();
 }
 
 void AppController::set_timestamp_frames(bool enable) {
@@ -1017,12 +1052,15 @@ void AppController::processing_worker() {
         imaging::Histogram hist{};
         {
             std::lock_guard<std::mutex> lock(stretcher_mutex_);
-            auto stretched8 = stretcher_.convert_to_preview_8bit(proc_frame, &hist, &proc_frame);
+            // Keep proc_frame strictly linear & non-destructive for scientific 16-bit FITS/TIFF recording!
+            // Preview stretch, auto-STF, gamma, CLAHE, sharpen, and invert apply ONLY to stretched8.
+            auto stretched8 = stretcher_.convert_to_preview_8bit(proc_frame, &hist, nullptr);
+            const auto scfg = stretcher_.config();
             preview.stretch_black_pt = stretcher_.effective_black_norm();
             preview.stretch_white_pt = stretcher_.effective_white_norm();
             preview.stretch_gamma = stretcher_.effective_gamma();
-            preview.stretch_enabled = stretcher_.config().stretch_enabled;
-            preview.timestamp_frames = stretcher_.config().timestamp_frames;
+            preview.stretch_enabled = scfg.stretch_enabled;
+            preview.timestamp_frames = scfg.timestamp_frames;
 
             if (is_recording_.load()) {
                 if (record_format_ == "png" || record_format_ == "jpg" || record_format_ == "jpeg" ||
@@ -1046,7 +1084,26 @@ void AppController::processing_worker() {
                     }
                     record_ring_buffer_.push(vis_frame);
                 } else {
-                    record_ring_buffer_.push(proc_frame);
+                    // Scientific 16-bit FITS / TIFF: linear calibrated/stacked data, only geometric flip applied
+                    if (scfg.flip_mode > 0) {
+                        core::Frame sci_frame = core::Frame::create_allocated(
+                            proc_frame.width, proc_frame.height, proc_frame.channels, proc_frame.bit_depth);
+                        sci_frame.seq = proc_frame.seq;
+                        sci_frame.exposure_us = proc_frame.exposure_us;
+                        sci_frame.gain = proc_frame.gain;
+                        sci_frame.sensor_temp_c = proc_frame.sensor_temp_c;
+                        sci_frame.binning = proc_frame.binning;
+                        sci_frame.bayer = proc_frame.bayer;
+                        sci_frame.timestamp_utc = proc_frame.timestamp_utc;
+                        sci_frame.source_width = proc_frame.effective_source_width();
+                        sci_frame.source_height = proc_frame.effective_source_height();
+                        sci_frame.source_fps = proc_frame.source_fps;
+                        std::memcpy(sci_frame.pixels.get(), proc_frame.pixels.get(), proc_frame.byte_size());
+                        imaging::ImageStretcher::apply_flip_16bit(sci_frame, scfg.flip_mode);
+                        record_ring_buffer_.push(std::move(sci_frame));
+                    } else {
+                        record_ring_buffer_.push(proc_frame);
+                    }
                 }
             }
 
@@ -1054,9 +1111,29 @@ void AppController::processing_worker() {
                 // Already 3-channel RGB — move directly without 3x grayscale replication!
                 preview.rgb_pixels = std::move(stretched8);
             } else {
-                // Replicate 8-bit grayscale to 3-channel RGB for display
+                // Replicate 8-bit grayscale to 3-channel RGB for display (with Mono Mask Over-Exposed support)
                 preview.rgb_pixels.resize(stretched8.size() * 3);
+                const int pw = proc_frame.width;
+                const int ph = proc_frame.height;
+                const uint16_t* raw16 = proc_frame.pixels.get();
+                const bool flip_h = (scfg.flip_mode == 1 || scfg.flip_mode == 3);
+                const bool flip_v = (scfg.flip_mode == 2 || scfg.flip_mode == 3);
+                const bool mask_mono = scfg.mask_over_exposed && raw16 != nullptr &&
+                                       stretched8.size() == static_cast<size_t>(pw) * static_cast<size_t>(ph);
+
                 for (size_t i = 0; i < stretched8.size(); ++i) {
+                    if (mask_mono) {
+                        const int y = static_cast<int>(i / pw);
+                        const int x = static_cast<int>(i % pw);
+                        const int sy = flip_v ? (ph - 1 - y) : y;
+                        const int sx = flip_h ? (pw - 1 - x) : x;
+                        if (raw16[static_cast<size_t>(sy) * pw + sx] >= 64800) {
+                            preview.rgb_pixels[i * 3 + 0] = 255;
+                            preview.rgb_pixels[i * 3 + 1] = 0;
+                            preview.rgb_pixels[i * 3 + 2] = 220;
+                            continue;
+                        }
+                    }
                     uint8_t val = stretched8[i];
                     preview.rgb_pixels[i * 3 + 0] = val;
                     preview.rgb_pixels[i * 3 + 1] = val;

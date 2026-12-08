@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/MauludyZhrn/Sabit/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.2.3-8B5CF6?style=for-the-badge" alt="Release v1.2.3" />
+    <img src="https://img.shields.io/badge/Release-v1.2.4-8B5CF6?style=for-the-badge" alt="Release v1.2.4" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0EA5E9?style=for-the-badge" alt="Platform Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Stack-C%2B%2B20%20%7C%20Qt%206.8-22C55E?style=for-the-badge" alt="Stack C++20 / Qt 6.8" />
@@ -23,7 +23,7 @@
 <p align="center">
   <a href="https://sabit-landing-page.vercel.app/"><strong>Website Resmi: Sabit — Presisi Terotomasi untuk Observasi Hilal</strong></a>
   &nbsp;&middot;&nbsp;
-  <a href="https://github.com/MauludyZhrn/Sabit/releases/latest"><strong>Download v1.2.3 (Windows x64)</strong></a>
+  <a href="https://github.com/MauludyZhrn/Sabit/releases/latest"><strong>Download v1.2.4 (Windows x64)</strong></a>
   &nbsp;&middot;&nbsp;
   <a href="docs/HILAL_MODEL_INTEGRATION.md"><strong>Panduan AI Dual-Model</strong></a>
   &nbsp;&middot;&nbsp;
@@ -58,12 +58,12 @@ Mengamati hilal muda memiliki tantangan fisika dan komputasi yang ketat:
 ### Opsi 1 — Installer Windows `.exe` (Direkomendasikan untuk Pengguna Umum)
 
 1. Kunjungi website resmi **[Sabit — Presisi Terotomasi untuk Observasi Hilal](https://sabit-landing-page.vercel.app/)** atau buka halaman **[GitHub Releases](https://github.com/MauludyZhrn/Sabit/releases/latest)**.
-2. Unduh file **`Sabit-Setup-v1.2.3-x64.exe`** (Windows 10/11 64-bit).
+2. Unduh file **`Sabit-Setup-v1.2.4-x64.exe`** (Windows 10/11 64-bit).
 3. *(Opsional)* Verifikasi keaslian installer terhadap berkas `SHA256SUMS.txt` dari halaman release menggunakan PowerShell:
    ```powershell
-   Get-FileHash .\Sabit-Setup-v1.2.3-x64.exe -Algorithm SHA256
+   Get-FileHash .\Sabit-Setup-v1.2.4-x64.exe -Algorithm SHA256
    ```
-4. Jalankan installer `Sabit-Setup-v1.2.3-x64.exe`. Instalasi bersifat *per-user* ke `%LOCALAPPDATA%\Programs\Sabit` sehingga **tidak memerlukan hak Administrator**. Paket installer sudah membundel runtime Qt6, ONNX Runtime, model AI YOLOv8s & YOLOv8n, serta panduan pengguna.
+4. Jalankan installer `Sabit-Setup-v1.2.4-x64.exe`. Instalasi bersifat *per-user* ke `%LOCALAPPDATA%\Programs\Sabit` sehingga **tidak memerlukan hak Administrator**. Paket installer sudah membundel runtime Qt6, ONNX Runtime, model AI YOLOv8s & YOLOv8n, serta panduan pengguna.
 5. Jalankan **Sabit** dari Start Menu atau ikon Desktop. Untuk pembaruan versi mendatang, gunakan menu **`Help -> Check for Updates`** langsung dari dalam aplikasi.
 
 ### Opsi 2 — Build dari Source Code (Developer)

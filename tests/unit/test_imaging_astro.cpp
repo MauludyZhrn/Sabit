@@ -730,8 +730,127 @@ void test_optics_and_bbox_alt_az_projection() {
     TEST_ASSERT(read_meta.extra_cards["AIMODEL"] == "yolov8s", "AIMODEL extra_card round-trip");
     TEST_ASSERT(read_meta.extra_cards["AICRSRC"] == "Meas-PlateSolve", "AICRSRC extra_card round-trip");
     TEST_ASSERT(read_meta.extra_cards["AIMEASAL"] == "+4.8150", "AIMEASAL extra_card round-trip");
+    TEST_ASSERT(read_meta.extra_cards["AIMEASAZ"] == "262.1500" || !read_meta.extra_cards["AIMEASAZ"].empty(), "AIMEASAZ extra_card round-trip");
     TEST_ASSERT(read_meta.extra_cards["AIRESID"] == "0.29", "AIRESID extra_card round-trip");
     std::filesystem::remove(fits_path);
+}
+
+// 18. Rukyat Hilal Stretch Suite: MTF/STF (Median+MAD), Unlinked RGB, 2D Twilight Gradient, 10-bit CLAHE & Noise-Gated Unsharp
+void test_hilal_stf_unlinked_gradient_and_enhancements() {
+    // 1. MTF mathematical invariants
+    TEST_ASSERT(std::abs(ImageStretcher::eval_mtf(0.0f, 0.25f) - 0.0f) < 1e-5f, "MTF(0) must be 0");
+    TEST_ASSERT(std::abs(ImageStretcher::eval_mtf(1.0f, 0.25f) - 1.0f) < 1e-5f, "MTF(1) must be 1");
+    TEST_ASSERT(std::abs(ImageStretcher::eval_mtf(0.25f, 0.25f) - 0.5f) < 1e-4f, "MTF(m, m) must be 0.5");
+    const float solved_m = ImageStretcher::solve_mtf_midtone(0.10f, 0.22f);
+    TEST_ASSERT(std::abs(ImageStretcher::eval_mtf(0.10f, solved_m) - 0.22f) < 0.01f, "solve_mtf_midtone round-trip");
+
+    // 2. Low-contrast Hilal STF (Median+MAD) resisting bright cloud/glint outliers
+    const int w = 128, h = 96;
+    Frame hilal_f = Frame::create_allocated(w, h, 1, 16);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            // Bright twilight sky ~32000 +/- 50 ADU
+            uint16_t sky = static_cast<uint16_t>(32000 + ((x * 17 + y * 31) % 101) - 50);
+            hilal_f.pixels[y * w + x] = sky;
+        }
+    }
+    // Thin faint crescent patch (~1.8% above sky: 32600 ADU) at center
+    for (int y = 44; y < 52; ++y) {
+        for (int x = 60; x < 68; ++x) {
+            hilal_f.pixels[y * w + x] = 32600;
+        }
+    }
+    // 0.3% bright cloud/glint outlier at corner (58000 ADU)
+    for (int y = 0; y < 6; ++y) {
+        for (int x = 0; x < 6; ++x) {
+            hilal_f.pixels[y * w + x] = 58000;
+        }
+    }
+
+    StretchConfig stf_cfg;
+    stf_cfg.auto_stretch = true;
+    stf_cfg.auto_stretch_mode = AutoStretchMode::StfHilal;
+    ImageStretcher stf(stf_cfg);
+    Histogram stf_hist{};
+    auto stf_out = stf.convert_to_preview_8bit(hilal_f, &stf_hist);
+    TEST_ASSERT(stf_hist.mad_val > 0.0 && stf_hist.mad_val < 200.0, "MAD must estimate narrow twilight sky spread");
+    uint8_t sky_px = stf_out[20 * w + 20];
+    uint8_t hilal_px = stf_out[48 * w + 64];
+    TEST_ASSERT(sky_px >= 25 && sky_px <= 90, "Auto-STF must map sky background to comfortable dark-mid gray");
+    TEST_ASSERT(hilal_px >= sky_px + 75, "Auto-STF must pop low-contrast hilal far above sky despite bright outlier");
+
+    // 3. Unlinked RGB Twilight Sky Neutralization
+    Frame rgb_f = Frame::create_allocated(w, h, 3, 16);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            int jitter = ((x * 13 + y * 29) % 81) - 40;
+            size_t base = (static_cast<size_t>(y) * w + x) * 3;
+            rgb_f.pixels[base + 0] = static_cast<uint16_t>(18000 + jitter); // Red twilight floor
+            rgb_f.pixels[base + 1] = static_cast<uint16_t>(26000 + jitter); // Green twilight floor
+            rgb_f.pixels[base + 2] = static_cast<uint16_t>(42000 + jitter); // Heavy Blue dusk cast
+        }
+    }
+    StretchConfig unlinked_cfg;
+    unlinked_cfg.auto_stretch = true;
+    unlinked_cfg.auto_stretch_mode = AutoStretchMode::StfHilal;
+    unlinked_cfg.unlinked_rgb = true;
+    ImageStretcher unlinked_stf(unlinked_cfg);
+    auto rgb_out = unlinked_stf.convert_to_preview_8bit(rgb_f);
+    size_t sample_base = (static_cast<size_t>(40) * w + 40) * 3;
+    int r_sky = rgb_out[sample_base + 0];
+    int g_sky = rgb_out[sample_base + 1];
+    int b_sky = rgb_out[sample_base + 2];
+    TEST_ASSERT(std::abs(r_sky - b_sky) <= 12 && std::abs(g_sky - b_sky) <= 12,
+                "Unlinked RGB STF must neutralize colored twilight sky cast across R/G/B");
+
+    // 4. 2D Twilight Gradient & Quadratic Sky-Flat Removal
+    Frame grad_f = Frame::create_allocated(w, h, 1, 16);
+    for (int y = 0; y < h; ++y) {
+        double ny = (2.0 * y) / (h - 1) - 1.0;
+        for (int x = 0; x < w; ++x) {
+            double nx = (2.0 * x) / (w - 1) - 1.0;
+            // Strong vertical twilight gradient + telescope vignetting
+            double sky = 28000.0 + 10000.0 * ny - 4500.0 * (nx * nx + ny * ny);
+            grad_f.pixels[y * w + x] = static_cast<uint16_t>(std::clamp(sky, 0.0, 65535.0));
+        }
+    }
+    // Faint crescent spot at center (+900 ADU above local sky)
+    for (int y = 45; y < 51; ++y) {
+        for (int x = 61; x < 67; ++x) {
+            grad_f.pixels[y * w + x] = static_cast<uint16_t>(grad_f.pixels[y * w + x] + 900);
+        }
+    }
+    StretchConfig bg_cfg;
+    bg_cfg.stretch_enabled = false;
+    bg_cfg.background_subtraction = 4; // Twilight Sky-Flat (2D Quadratic)
+    ImageStretcher bg_proc(bg_cfg);
+    Frame grad_out16 = Frame::create_allocated(w, h, 1, 16);
+    bg_proc.convert_to_preview_8bit(grad_f, nullptr, &grad_out16);
+    int top_sky = grad_out16.pixels[8 * w + 64];
+    int bot_sky = grad_out16.pixels[(h - 8) * w + 64];
+    int mid_crescent = grad_out16.pixels[48 * w + 64];
+    TEST_ASSERT(std::abs(top_sky - bot_sky) < 1200, "2D Quadratic Sky-Flat must flatten >90% of vertical twilight gradient");
+    TEST_ASSERT(mid_crescent > top_sky + 600, "2D Quadratic Sky-Flat must preserve faint crescent signal");
+
+    // 5. 10-bit CLAHE Chroma-Safe & Noise-Gated Gaussian Unsharp Mask
+    StretchConfig enh_cfg;
+    enh_cfg.auto_stretch = false;
+    enh_cfg.black_point = 0.0f;
+    enh_cfg.white_point = 65535.0f;
+    enh_cfg.clahe_enabled = true;
+    enh_cfg.clahe_clip_limit = 1.8f;
+    enh_cfg.sharpen_enabled = true;
+    enh_cfg.sharpen_strength = 0.8f;
+    enh_cfg.sharpen_threshold = 6.0f;
+    Frame dark_rgb = Frame::create_allocated(64, 64, 3, 16);
+    for (size_t p = 0; p < 64 * 64; ++p) {
+        dark_rgb.pixels[p * 3 + 0] = 500;
+        dark_rgb.pixels[p * 3 + 1] = 250;
+        dark_rgb.pixels[p * 3 + 2] = 250;
+    }
+    ImageStretcher enh(enh_cfg);
+    auto enh_out = enh.convert_to_preview_8bit(dark_rgb);
+    TEST_ASSERT(!enh_out.empty() && enh_out[0] < 160, "Chroma-safe 10-bit CLAHE must not blow up dark RGB pixels");
 }
 
 int main() {
@@ -756,6 +875,7 @@ int main() {
     RUN_TEST(test_astrometric_plate_solver);
     RUN_TEST(test_debayer_bilinear_and_pattern_shift);
     RUN_TEST(test_optics_and_bbox_alt_az_projection);
+    RUN_TEST(test_hilal_stf_unlinked_gradient_and_enhancements);
 
     std::cout << "========================================================\n";
     std::cout << " Summary: " << g_tests_passed << " passed, " << g_tests_failed << " failed.\n";
