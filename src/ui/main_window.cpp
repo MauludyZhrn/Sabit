@@ -567,21 +567,20 @@ void MainWindow::create_toolbars() {
     tb->setMovable(false);
     tb->setFloatable(false);
     tb->setContextMenuPolicy(Qt::PreventContextMenu);
-    tb->setIconSize(QSize(16, 16));
-    tb->setMinimumHeight(44);
-    tb->setMaximumHeight(48);
+    tb->setIconSize(QSize(14, 14));
+    tb->setFixedHeight(36);
 
     auto* tb_container = new QWidget(tb);
     tb_container->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     auto* hbox = new QHBoxLayout(tb_container);
-    hbox->setContentsMargins(8, 4, 8, 4);
-    hbox->setSpacing(6);
+    hbox->setContentsMargins(4, 2, 4, 2);
+    hbox->setSpacing(3);
 
     auto add_divider = [&]() {
         auto* div = new QFrame(tb_container);
         div->setObjectName("ToolbarDivider");
         div->setFrameShape(QFrame::VLine);
-        div->setFixedSize(1, 20);
+        div->setFixedSize(1, 16);
         hbox->addWidget(div, 0, Qt::AlignVCenter);
     };
 
@@ -600,7 +599,7 @@ void MainWindow::create_toolbars() {
     btn_record_->setCheckable(true);
     btn_record_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     btn_record_->setCursor(Qt::PointingHandCursor);
-    btn_record_->setMinimumHeight(32);
+    btn_record_->setFixedHeight(26);
     connect(btn_record_, &QToolButton::clicked, this, &MainWindow::on_record_clicked);
     hbox->addWidget(btn_record_, 0, Qt::AlignVCenter);
 
@@ -611,7 +610,7 @@ void MainWindow::create_toolbars() {
     btn_stop_->setToolTip(is_id ? "Hentikan Perekaman Aktif (F7)" : "Stop Active Recording (F7)");
     btn_stop_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     btn_stop_->setCursor(Qt::PointingHandCursor);
-    btn_stop_->setMinimumHeight(32);
+    btn_stop_->setFixedHeight(26);
     btn_stop_->setEnabled(false); // Disabled when not recording!
     connect(btn_stop_, &QToolButton::clicked, this, &MainWindow::on_stop_clicked);
     hbox->addWidget(btn_stop_, 0, Qt::AlignVCenter);
@@ -623,7 +622,7 @@ void MainWindow::create_toolbars() {
     btn_quick_capture_->setToolTip(is_id ? "Ambil Satu Frame Citra (F5)" : "Quick Frame Snapshot (F5)");
     btn_quick_capture_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     btn_quick_capture_->setCursor(Qt::PointingHandCursor);
-    btn_quick_capture_->setMinimumHeight(32);
+    btn_quick_capture_->setFixedHeight(26);
     connect(btn_quick_capture_, &QToolButton::clicked, this, &MainWindow::on_snapshot_clicked);
     hbox->addWidget(btn_quick_capture_, 0, Qt::AlignVCenter);
 
@@ -639,9 +638,7 @@ void MainWindow::create_toolbars() {
 
     target_combo_ = new QComboBox(tb_container);
     target_combo_->setEditable(true);
-    target_combo_->setMinimumWidth(104);
-    target_combo_->setMaximumWidth(140);
-    target_combo_->setMinimumHeight(30);
+    target_combo_->setFixedSize(108, 26);
     target_combo_->setAccessibleName(tr_str("target_name"));
     target_combo_->setToolTip(is_id ? "Nama objek observasi (misal Hilal, Moon, Sun)" : "Target object name (e.g. Hilal, Moon, Sun)");
     const QStringList default_targets = {
@@ -665,8 +662,7 @@ void MainWindow::create_toolbars() {
     format_combo_->addItem(".jpg");
     format_combo_->addItem(".mp4");
     format_combo_->addItem(".avi");
-    format_combo_->setMinimumWidth(68);
-    format_combo_->setMinimumHeight(30);
+    format_combo_->setFixedSize(66, 26);
     format_combo_->setAccessibleName(tr_str("format"));
     format_combo_->setToolTip(is_id ? "Format berkas citra / video rekaman" : "Recording file container / image format");
     hbox->addWidget(format_combo_, 0, Qt::AlignVCenter);
@@ -679,8 +675,7 @@ void MainWindow::create_toolbars() {
     limit_val_spin_ = new QSpinBox(tb_container);
     limit_val_spin_->setRange(1, 100000);
     limit_val_spin_->setValue(100);
-    limit_val_spin_->setMinimumWidth(60);
-    limit_val_spin_->setMinimumHeight(30);
+    limit_val_spin_->setFixedSize(56, 26);
     limit_val_spin_->setAccessibleName(tr_str("limit_by"));
     limit_val_spin_->setToolTip(is_id ? "Target batas perekaman" : "Acquisition target limit value");
     connect(limit_val_spin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
@@ -692,8 +687,7 @@ void MainWindow::create_toolbars() {
     limit_type_combo_->addItem(tr_str("frames"));
     limit_type_combo_->addItem(tr_str("seconds"));
     limit_type_combo_->addItem(tr_str("unlimited"));
-    limit_type_combo_->setMinimumWidth(84);
-    limit_type_combo_->setMinimumHeight(30);
+    limit_type_combo_->setFixedSize(80, 26);
     limit_type_combo_->setAccessibleName(tr_str("limit_by"));
     limit_type_combo_->setToolTip(is_id ? "Kondisi batas perekaman" : "Acquisition limit mode");
     connect(limit_type_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
@@ -717,8 +711,7 @@ void MainWindow::create_toolbars() {
     zoom_combo_->addItem("2.0x", 2.0);
     zoom_combo_->addItem("3.0x", 3.0);
     zoom_combo_->addItem("4.0x", 4.0);
-    zoom_combo_->setMinimumWidth(66);
-    zoom_combo_->setMinimumHeight(30);
+    zoom_combo_->setFixedSize(62, 26);
     zoom_combo_->setAccessibleName(tr_str("zoom"));
     zoom_combo_->setToolTip(is_id ? "Faktor pembesaran preview live" : "Live preview zoom factor");
     connect(zoom_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
@@ -734,7 +727,7 @@ void MainWindow::create_toolbars() {
     btn_reticle_->setCheckable(true);
     btn_reticle_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     btn_reticle_->setCursor(Qt::PointingHandCursor);
-    btn_reticle_->setMinimumHeight(32);
+    btn_reticle_->setFixedHeight(26);
     connect(btn_reticle_, &QToolButton::toggled, this, [this](bool checked) {
         if (act_crosshair_) act_crosshair_->setChecked(checked);
         video_widget_->set_show_crosshair(checked);
@@ -748,7 +741,7 @@ void MainWindow::create_toolbars() {
     btn_grid_->setCheckable(true);
     btn_grid_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     btn_grid_->setCursor(Qt::PointingHandCursor);
-    btn_grid_->setMinimumHeight(32);
+    btn_grid_->setFixedHeight(26);
     connect(btn_grid_, &QToolButton::toggled, this, [this](bool checked) {
         if (act_grid_) act_grid_->setChecked(checked);
         video_widget_->set_show_grid(checked);
@@ -770,8 +763,8 @@ void MainWindow::create_toolbars() {
         : "Toggle Real-time AI Hilal Detection Pipeline\nSwitch AI model (YOLOv8s / YOLOv8n) in File -> Settings -> Hardware & AI");
     btn_ai_toggle_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     btn_ai_toggle_->setCursor(Qt::PointingHandCursor);
-    btn_ai_toggle_->setMinimumHeight(32);
-    btn_ai_toggle_->setMinimumWidth(116);
+    btn_ai_toggle_->setFixedHeight(26);
+    btn_ai_toggle_->setMinimumWidth(112);
     update_ai_toolbar_button(AiButtonState::Off);
     connect(btn_ai_toggle_, &QToolButton::clicked, this, [this]() {
         if (current_ai_state_ == AiButtonState::Off) {
@@ -795,8 +788,7 @@ void MainWindow::create_toolbars() {
     ai_conf_spin_->setSingleStep(0.05);
     ai_conf_spin_->setDecimals(2);
     ai_conf_spin_->setValue(0.30);
-    ai_conf_spin_->setMinimumWidth(62);
-    ai_conf_spin_->setMinimumHeight(30);
+    ai_conf_spin_->setFixedSize(56, 26);
     ai_conf_spin_->setAccessibleName(tr_str("ai_conf"));
     ai_conf_spin_->setToolTip(is_id ? "Ambang Batas Kepercayaan AI (0.05 - 0.95)" : "AI Detection Confidence Threshold (0.05 - 0.95)");
     connect(ai_conf_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double val) {
@@ -836,8 +828,8 @@ void MainWindow::setup_central_layout() {
     // Right Sidebar Wrapper (Pinned Header + Scrollable Cards)
     auto right_sidebar = new QWidget(this);
     right_sidebar->setObjectName("RightContainer");
-    right_sidebar->setMinimumWidth(360);
-    right_sidebar->setMaximumWidth(480);
+    right_sidebar->setMinimumWidth(385);
+    right_sidebar->setMaximumWidth(500);
     auto sidebar_vbox = new QVBoxLayout(right_sidebar);
     sidebar_vbox->setContentsMargins(0, 0, 0, 0);
     sidebar_vbox->setSpacing(0);
@@ -869,8 +861,8 @@ void MainWindow::setup_central_layout() {
     auto right_container = new QWidget(scroll_area);
     right_container->setObjectName("RightContainer");
     auto right_layout = new QVBoxLayout(right_container);
-    right_layout->setContentsMargins(8, 4, 8, 8);
-    right_layout->setSpacing(8);
+    right_layout->setContentsMargins(6, 2, 6, 6);
+    right_layout->setSpacing(5);
 
     // 1. Astronomy and Ephemeris (Card 1)
     eph_sec_ = new CollapsibleSection(tr_str("astronomy_ephemeris"), right_container);

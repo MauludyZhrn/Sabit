@@ -397,11 +397,11 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         QFrame#SectionCard, QFrame#FluentCard {
             background-color: @SURFACE@;
             border: 1px solid @BORDER@;
-            border-radius: 10px;
+            border-radius: 6px;
         }
         QLabel#CardHeaderTitle {
             color: @TEXT@;
-            font-size: 13px;
+            font-size: 12px;
             font-weight: 600;
         }
         QPushButton#SectionHeader {
@@ -409,19 +409,19 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             color: @TEXT@;
             border: none;
             border-bottom: 1px solid @BORDER@;
-            border-top-left-radius: 10px;
-            border-top-right-radius: 10px;
+            border-top-left-radius: 6px;
+            border-top-right-radius: 6px;
             border-bottom-left-radius: 0px;
             border-bottom-right-radius: 0px;
             text-align: left;
-            padding: 6px 10px;
-            min-height: 20px;
-            font-size: 13px;
+            padding: 4px 8px;
+            min-height: 18px;
+            font-size: 12px;
             font-weight: 600;
         }
         QPushButton#SectionHeader[collapsed="true"] {
             border-bottom: none;
-            border-radius: 10px;
+            border-radius: 6px;
         }
         QPushButton#SectionHeader:hover {
             background-color: @HOVER@;
@@ -575,28 +575,35 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             background-color: @SURFACE2@;
             color: @TEXT@;
             border: 1px solid @BORDER_CONTROL@;
-            border-radius: 8px;
-            padding: 3px 8px;
-            font-size: 12px;
-            min-height: 24px;
+            border-radius: 5px;
+            padding: 1px 6px;
+            font-size: 11px;
+            min-height: 18px;
         }
         QComboBox {
             background-color: @SURFACE2@;
             color: @TEXT@;
             border: 1px solid @BORDER_CONTROL@;
-            border-radius: 8px;
-            padding: 3px 20px 3px 8px;
-            font-size: 12px;
-            min-height: 24px;
+            border-radius: 5px;
+            padding: 1px 18px 1px 6px;
+            font-size: 11px;
+            min-height: 18px;
         }
         QSpinBox, QDoubleSpinBox {
             background-color: @SURFACE2@;
             color: @TEXT@;
             border: 1px solid @BORDER_CONTROL@;
-            border-radius: 8px;
-            padding: 3px 18px 3px 8px;
-            font-size: 12px;
-            min-height: 24px;
+            border-radius: 5px;
+            padding: 1px 16px 1px 6px;
+            font-size: 11px;
+            min-height: 18px;
+        }
+        QToolBar QComboBox, QToolBar QSpinBox, QToolBar QDoubleSpinBox {
+            min-height: 18px;
+            max-height: 26px;
+            padding: 1px 16px 1px 6px;
+            font-size: 11px;
+            border-radius: 4px;
         }
         QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover, QComboBox:hover {
             border-color: @TEXT@;
