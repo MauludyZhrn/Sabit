@@ -31,13 +31,15 @@ AppController::AppController() {
     pipeline_running_.store(true);
     processing_thread_ = std::thread(&AppController::processing_worker, this);
     writer_thread_ = std::thread(&AppController::writer_worker, this);
+    ai_capture_thread_ = std::thread(&AppController::ai_capture_worker, this);
 
     check_disk_space();
 }
 
 AppController::~AppController() {
-    // 1. Clear UI callback first so no worker thread can invoke a destroyed listener
+    // 1. Clear UI callbacks first so no worker thread can invoke a destroyed listener
     set_status_message_callback(nullptr);
+    set_ai_annotated_image_writer(nullptr);
 
     // 2. Stop AI detector worker before tearing down session/loggers
     ai_enabled_.store(false);
@@ -52,11 +54,13 @@ AppController::~AppController() {
     // 4. Shut down pipeline threads cleanly
     pipeline_running_.store(false);
     frame_cv_.notify_all();
+    ai_capture_cv_.notify_all();
     record_ring_buffer_.shutdown();
     writer_close_cv_.notify_all();
 
     if (processing_thread_.joinable()) processing_thread_.join();
     if (writer_thread_.joinable()) writer_thread_.join();
+    if (ai_capture_thread_.joinable()) ai_capture_thread_.join();
 
     end_session();
     update_power_management(false);
@@ -879,6 +883,328 @@ void AppController::handle_ai_detection(const core::Frame& f, const detect::Dete
         SABIT_LOG_INFO(log_line);
         if (session_.is_active()) {
             session_.log_event(log_line);
+        }
+    }
+
+    // 4. Trigger non-blocking AI Auto-Capture if enabled (with cooldown + confidence-jump bypass)
+    {
+        std::lock_guard<std::mutex> clk(ai_capture_mutex_);
+        if (ai_auto_capture_cfg_.enabled && pipeline_running_.load() && f.is_valid()) {
+            float best_conf = 0.0f;
+            for (const auto& det : enriched) {
+                best_conf = std::max(best_conf, det.confidence);
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const bool first_capture = (last_ai_capture_steady_.time_since_epoch().count() == 0);
+            const auto elapsed_ms = first_capture
+                ? std::numeric_limits<int64_t>::max()
+                : std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ai_capture_steady_).count();
+            const int64_t cooldown_ms = static_cast<int64_t>(std::clamp(ai_auto_capture_cfg_.cooldown_sec, 1, 60)) * 1000LL;
+            const bool conf_jump = (!first_capture && best_conf >= last_ai_capture_conf_ + ai_auto_capture_cfg_.conf_bypass_delta);
+
+            if (first_capture || elapsed_ms >= cooldown_ms || conf_jump) {
+                last_ai_capture_steady_ = now;
+                last_ai_capture_conf_ = best_conf;
+                if (ai_capture_queue_.size() >= 4) {
+                    ai_capture_queue_.pop_front(); // Bounded drop-oldest to protect RAM
+                }
+                ai_capture_queue_.push_back(AiCaptureJob{f, enriched, ai_auto_capture_cfg_});
+                ai_capture_cv_.notify_one();
+            }
+        }
+    }
+}
+
+void AppController::set_ai_auto_capture_config(const AiAutoCaptureConfig& cfg) {
+    std::lock_guard<std::mutex> lk(ai_capture_mutex_);
+    ai_auto_capture_cfg_ = cfg;
+    ai_auto_capture_cfg_.cooldown_sec = std::clamp(ai_auto_capture_cfg_.cooldown_sec, 1, 60);
+    std::string fmt = ai_auto_capture_cfg_.format;
+    std::transform(fmt.begin(), fmt.end(), fmt.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (fmt != "png" && fmt != "jpg" && fmt != "fits" && fmt != "tiff" && fmt != "dual") {
+        fmt = "png";
+    }
+    ai_auto_capture_cfg_.format = fmt;
+}
+
+AiAutoCaptureConfig AppController::ai_auto_capture_config() const {
+    std::lock_guard<std::mutex> lk(ai_capture_mutex_);
+    return ai_auto_capture_cfg_;
+}
+
+void AppController::set_ai_auto_capture_enabled(bool enable) {
+    std::lock_guard<std::mutex> lk(ai_capture_mutex_);
+    ai_auto_capture_cfg_.enabled = enable;
+    if (enable) {
+        // Reset cooldown timer when re-enabled so the next detection captures immediately
+        last_ai_capture_steady_ = {};
+        last_ai_capture_conf_ = 0.0f;
+    }
+}
+
+bool AppController::is_ai_auto_capture_enabled() const {
+    std::lock_guard<std::mutex> lk(ai_capture_mutex_);
+    return ai_auto_capture_cfg_.enabled;
+}
+
+void AppController::set_ai_annotated_image_writer(AiAnnotatedImageWriter writer) {
+    std::lock_guard<std::mutex> lk(ai_capture_mutex_);
+    ai_annotated_writer_ = std::move(writer);
+}
+
+void AppController::ai_capture_worker() {
+    while (true) {
+        AiCaptureJob job;
+        AiAnnotatedImageWriter writer_cb;
+        {
+            std::unique_lock<std::mutex> lk(ai_capture_mutex_);
+            ai_capture_cv_.wait(lk, [this]() {
+                return !pipeline_running_.load() || !ai_capture_queue_.empty();
+            });
+            if (!pipeline_running_.load() && ai_capture_queue_.empty()) {
+                break;
+            }
+            if (ai_capture_queue_.empty()) {
+                continue;
+            }
+            job = std::move(ai_capture_queue_.front());
+            ai_capture_queue_.pop_front();
+            writer_cb = ai_annotated_writer_;
+        }
+
+        try {
+            if (!job.frame.is_valid() || job.detections.empty()) continue;
+
+            // 1. Prepare working frame (deep copy + dark/flat + debayer)
+            core::Frame proc = core::Frame::create_allocated(
+                job.frame.width, job.frame.height, job.frame.channels, job.frame.bit_depth);
+            if (!proc.is_valid()) continue;
+            proc.seq = job.frame.seq;
+            proc.exposure_us = job.frame.exposure_us;
+            proc.gain = job.frame.gain;
+            proc.sensor_temp_c = job.frame.sensor_temp_c;
+            proc.timestamp_utc = job.frame.timestamp_utc;
+            proc.bayer = job.frame.bayer;
+            proc.binning = job.frame.binning;
+            proc.source_width = job.frame.effective_source_width();
+            proc.source_height = job.frame.effective_source_height();
+            proc.source_fps = job.frame.source_fps;
+            std::memcpy(proc.pixels.get(), job.frame.pixels.get(), job.frame.byte_size());
+
+            const int pre_ch = proc.channels;
+            calibration_.apply(proc);
+            if (imaging::needs_debayer(proc)) {
+                proc = imaging::debayer_bilinear(proc);
+                if (proc.channels != pre_ch) {
+                    calibration_.apply(proc);
+                }
+            }
+            if (!proc.is_valid()) continue;
+
+            // 2. Output folder: dedicated AIDetections/ subfolder
+            std::filesystem::path out_dir;
+            if (session_.is_active()) {
+                out_dir = std::filesystem::path(session_.info().folder_path) / "AIDetections";
+            } else {
+                out_dir = std::filesystem::path(captures_dir()) / "AIDetections";
+            }
+            std::error_code ec;
+            std::filesystem::create_directories(out_dir, ec);
+            if (ec) {
+                SABIT_LOG_ERROR("[AI Auto-Capture] Failed to create directory: ", out_dir.string());
+                continue;
+            }
+
+            // Pick best detection for naming & FITS metadata
+            const detect::Detection* best_det = &job.detections[0];
+            for (const auto& d : job.detections) {
+                if (d.confidence > best_det->confidence) best_det = &d;
+            }
+
+            std::string safe_label;
+            for (unsigned char c : best_det->label) {
+                if (std::isalnum(c) || c == '-' || c == '_') safe_label.push_back(static_cast<char>(c));
+                else if (c == ' ') safe_label.push_back('_');
+            }
+            if (safe_label.empty()) safe_label = "Hilal";
+
+            const auto tp = (proc.timestamp_utc.time_since_epoch().count() != 0)
+                ? proc.timestamp_utc : core::Clock::now_utc();
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()).count() % 1000;
+            const std::time_t tt = std::chrono::system_clock::to_time_t(tp);
+            std::tm utc_tm{};
+#if defined(_WIN32)
+            gmtime_s(&utc_tm, &tt);
+#else
+            gmtime_r(&tt, &utc_tm);
+#endif
+            char ts_buf[32];
+            std::strftime(ts_buf, sizeof(ts_buf), "%Y%m%d_%H%M%S", &utc_tm);
+            const int conf_pct = static_cast<int>(std::lround(best_det->confidence * 100.0f));
+            char base_buf[160];
+            std::snprintf(base_buf, sizeof(base_buf), "AI_%s_%dpct_%s_%03lld",
+                safe_label.c_str(), conf_pct, ts_buf, static_cast<long long>(ms < 0 ? 0 : ms));
+            const std::string base_name(base_buf);
+
+            imaging::StretchConfig scfg{};
+            {
+                std::lock_guard<std::mutex> slk(stretcher_mutex_);
+                scfg = stretcher_.config();
+            }
+
+            const std::string& fmt = job.cfg.format;
+            const bool want_visual = (fmt == "png" || fmt == "jpg" || fmt == "dual");
+            const bool want_sci = (fmt == "fits" || fmt == "tiff" || fmt == "dual");
+            const std::string vis_ext = (fmt == "jpg") ? "jpg" : "png";
+            const std::string sci_ext = (fmt == "tiff") ? "tif" : "fits";
+
+            std::vector<std::string> saved_files;
+
+            // 3. Visual 8-bit stretched output (PNG / JPG) with optional 2-color BBox overlay
+            if (want_visual) {
+                imaging::ImageStretcher local_stretcher(scfg);
+                std::vector<uint8_t> stretched8 = local_stretcher.convert_to_preview_8bit(proc, nullptr, nullptr);
+
+                // Always convert to 3-channel RGB8 so 2-color BBox badges render in color even on Mono CCD
+                std::vector<uint8_t> rgb8;
+                if (proc.channels >= 3) {
+                    rgb8 = std::move(stretched8);
+                } else {
+                    rgb8.resize(stretched8.size() * 3);
+                    for (size_t i = 0; i < stretched8.size(); ++i) {
+                        uint8_t v = stretched8[i];
+                        rgb8[i * 3 + 0] = v;
+                        rgb8[i * 3 + 1] = v;
+                        rgb8[i * 3 + 2] = v;
+                    }
+                }
+
+                // Mirror detection boxes if preview flip_mode is active so BBox stays aligned
+                std::vector<detect::Detection> vis_dets = job.detections;
+                const bool flip_h = (scfg.flip_mode == 1 || scfg.flip_mode == 3);
+                const bool flip_v = (scfg.flip_mode == 2 || scfg.flip_mode == 3);
+                if (flip_h || flip_v) {
+                    for (auto& d : vis_dets) {
+                        if (flip_h) d.x = static_cast<float>(proc.width) - d.x - d.width;
+                        if (flip_v) d.y = static_cast<float>(proc.height) - d.y - d.height;
+                    }
+                }
+
+                const std::string vis_path = (out_dir / (base_name + "." + vis_ext)).string();
+                bool ok = false;
+                if (job.cfg.annotate_bbox && writer_cb) {
+                    ok = writer_cb(vis_path, vis_ext, rgb8, proc.width, proc.height, vis_dets);
+                }
+                if (!ok) {
+                    // Headless fallback or annotate_bbox == false: write clean 8-bit PNG/JPG
+                    core::Frame vis_frame = core::Frame::create_allocated(proc.width, proc.height, 3, 16);
+                    if (vis_frame.is_valid()) {
+                        uint16_t* dst = vis_frame.pixels.get();
+                        const size_t n = std::min(vis_frame.pixel_count(), rgb8.size());
+                        for (size_t i = 0; i < n; ++i) {
+                            uint16_t v = rgb8[i];
+                            dst[i] = static_cast<uint16_t>((v << 8) | v);
+                        }
+                        auto wres = (vis_ext == "jpg")
+                            ? imaging::io::ImageWriter::write_jpg(vis_path, vis_frame, 95)
+                            : imaging::io::ImageWriter::write_png(vis_path, vis_frame);
+                        ok = wres.is_ok();
+                    }
+                }
+                if (ok) {
+                    saved_files.push_back(base_name + "." + vis_ext);
+                } else {
+                    SABIT_LOG_ERROR("[AI Auto-Capture] Failed to write visual image: ", vis_path);
+                }
+            }
+
+            // 4. Scientific 16-bit output (FITS / TIFF) — strictly linear, zero pixel overlay
+            if (want_sci) {
+                core::Frame sci_frame = proc;
+                if (scfg.flip_mode > 0) {
+                    imaging::ImageStretcher::apply_flip_16bit(sci_frame, scfg.flip_mode);
+                }
+                const std::string sci_path = (out_dir / (base_name + "." + sci_ext)).string();
+                core::Result<void> sres = core::Result<void>::ok();
+
+                if (sci_ext == "tif") {
+                    sres = imaging::io::ImageWriter::write_tiff_16bit(sci_path, sci_frame);
+                } else {
+                    auto fmt_num = [](double v, int prec = 4, bool show_sign = false) {
+                        char b[32];
+                        std::snprintf(b, sizeof(b), show_sign ? "%+.*f" : "%.*f", prec, v);
+                        return std::string(b);
+                    };
+                    const auto site_snap = observer_site();
+                    const auto optics_snap = optics_config();
+                    const auto phen = calculate_ephemeris(tp);
+                    const auto caps_snap = camera_caps();
+                    const auto sinfo = session_.info();
+
+                    imaging::io::FitsMetadata meta;
+                    meta.object = sinfo.target.empty() ? active_target() : sinfo.target;
+                    meta.observer = sinfo.observer.empty() ? "Sabit Observer" : sinfo.observer;
+                    meta.instrument = caps_snap.model.empty() ? sinfo.camera_model : caps_snap.model;
+                    meta.site_latitude = site_snap.latitude;
+                    meta.site_longitude = site_snap.longitude;
+                    meta.site_elevation_m = site_snap.elevation_m;
+                    meta.extra_cards["MOONALT"]  = fmt_num(phen.moon.altitude_deg, 4, true);
+                    meta.extra_cards["MOONAZ"]   = fmt_num(phen.moon.azimuth_deg, 4);
+                    meta.extra_cards["SUNALT"]   = fmt_num(phen.sun.altitude_deg, 4, true);
+                    meta.extra_cards["SUNAZ"]    = fmt_num(phen.sun.azimuth_deg, 4);
+                    meta.extra_cards["ELONGAT"]  = fmt_num(phen.elongation_deg, 3);
+                    meta.extra_cards["FOCALLEN"] = fmt_num(optics_snap.focal_length_mm, 1);
+                    meta.extra_cards["XPIXSZ"]   = fmt_num(optics_snap.pixel_size_um, 2);
+                    meta.extra_cards["AIMODEL"]  = best_det->ai_model.substr(0, 18);
+                    meta.extra_cards["AICONF"]   = fmt_num(static_cast<double>(best_det->confidence), 4);
+                    char bbox_buf[32];
+                    std::snprintf(bbox_buf, sizeof(bbox_buf), "%d,%d,%d,%d",
+                        static_cast<int>(std::lround(best_det->x)),
+                        static_cast<int>(std::lround(best_det->y)),
+                        static_cast<int>(std::lround(best_det->width)),
+                        static_cast<int>(std::lround(best_det->height)));
+                    meta.extra_cards["AIBBOX"] = std::string(bbox_buf).substr(0, 18);
+                    std::string fits_src = (best_det->coord_source == "Measured-PlateSolve")
+                        ? "Meas-PlateSolve"
+                        : best_det->coord_source.substr(0, 18);
+                    meta.extra_cards["AICRSRC"] = fits_src;
+                    if (best_det->has_measured_coords) {
+                        meta.extra_cards["AIMEASAL"] = fmt_num(best_det->measured_alt_deg, 4, true);
+                        meta.extra_cards["AIMEASAZ"] = fmt_num(best_det->measured_az_deg, 4);
+                        meta.extra_cards["AIRESID"]  = fmt_num(best_det->ephem_residual_arcmin, 2);
+                    }
+                    sres = imaging::io::FitsWriter::write_fits_16bit(sci_path, sci_frame, meta);
+                }
+
+                if (sres.is_ok()) {
+                    saved_files.push_back(base_name + "." + sci_ext);
+                } else {
+                    SABIT_LOG_ERROR("[AI Auto-Capture] Failed to write scientific file: ", sres.error().message);
+                }
+            }
+
+            if (!saved_files.empty()) {
+                ++ai_auto_captured_;
+                std::string joined;
+                for (size_t i = 0; i < saved_files.size(); ++i) {
+                    if (i > 0) joined += " + ";
+                    joined += saved_files[i];
+                }
+                char msg_buf[320];
+                std::snprintf(msg_buf, sizeof(msg_buf),
+                    "[AI Auto-Capture] Saved: %s (conf: %.1f%%)",
+                    joined.c_str(), best_det->confidence * 100.0f);
+                std::string msg(msg_buf);
+                SABIT_LOG_INFO(msg);
+                if (session_.is_active()) {
+                    session_.log_event(msg);
+                }
+                emit_status_message("AI Auto-Capture: " + joined);
+            }
+        } catch (const std::exception& e) {
+            SABIT_LOG_ERROR("[AI Auto-Capture] Exception: ", e.what());
+        } catch (...) {
+            SABIT_LOG_ERROR("[AI Auto-Capture] Unknown exception.");
         }
     }
 }

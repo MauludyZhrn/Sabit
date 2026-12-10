@@ -12,6 +12,7 @@
 #include <QTabWidget>
 #include "src/astro/site.h"
 #include "src/astro/ephemeris.h"
+#include "src/app/app_controller.h"
 #include "src/ui/i18n/translator.h"
 #include "src/ui/theme/theme_manager.h"
 
@@ -27,6 +28,7 @@ public:
         const QString& current_capture_dir = "Captures",
         const QString& current_ai_model = "yolov8s",
         const astro::OpticsConfig& current_optics = astro::OpticsConfig{},
+        const app::AiAutoCaptureConfig& current_ai_auto_cap = app::AiAutoCaptureConfig{},
         QWidget* parent = nullptr);
     ~SettingsDialog() override = default;
 
@@ -36,6 +38,7 @@ public:
     [[nodiscard]] astro::OpticsConfig selected_optics_config() const;
     [[nodiscard]] QString selected_ai_model() const;
     [[nodiscard]] double selected_ai_conf() const;
+    [[nodiscard]] app::AiAutoCaptureConfig selected_ai_auto_capture_config() const;
     [[nodiscard]] bool selected_align_enabled() const;
     [[nodiscard]] QString selected_default_format() const;
     [[nodiscard]] QString selected_capture_dir() const;
@@ -97,6 +100,10 @@ private:
     QComboBox* ai_model_combo_{nullptr};
     QLabel* ai_model_info_lbl_{nullptr};
     QDoubleSpinBox* ai_conf_spin_{nullptr};
+    QCheckBox* ai_auto_cap_check_{nullptr};
+    QComboBox* ai_auto_cap_fmt_combo_{nullptr};
+    QSpinBox* ai_auto_cap_cooldown_spin_{nullptr};
+    QCheckBox* ai_auto_cap_bbox_check_{nullptr};
     QCheckBox* auto_align_check_{nullptr};
 
     // Tab 6: Saving Filenames

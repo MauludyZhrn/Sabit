@@ -11,6 +11,7 @@
 #include <QLocale>
 #include <QMessageBox>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <thread>
 
 namespace sabit::ui {
@@ -22,6 +23,7 @@ SettingsDialog::SettingsDialog(
     const QString& current_capture_dir,
     const QString& current_ai_model,
     const astro::OpticsConfig& current_optics,
+    const app::AiAutoCaptureConfig& current_ai_auto_cap,
     QWidget* parent)
     : QDialog(parent) {
     const bool is_id = (Translator::instance().language() == Language::Indonesian);
@@ -423,9 +425,44 @@ SettingsDialog::SettingsDialog(
     hw_form->addRow(is_id ? "Rotasi Kamera (Position Angle):" : "Camera Rotation (Position Angle):", camera_pa_spin_);
     hw_form->addRow(is_id ? "Model Deteksi AI Hilal:" : "AI Hilal Detection Model:", ai_model_combo_);
     hw_form->addRow(is_id ? "Ambang Kepercayaan Deteksi AI:" : "AI Detection Confidence Threshold:", ai_conf_spin_);
+
+    ai_auto_cap_check_ = new QCheckBox(
+        is_id ? "Auto-Capture otomatis saat Bounding Box AI mendeteksi objek"
+              : "Auto-Capture frame automatically when AI Bounding Box triggers",
+        hw_tab);
+    ai_auto_cap_check_->setChecked(current_ai_auto_cap.enabled);
+
+    ai_auto_cap_fmt_combo_ = new QComboBox(hw_tab);
+    ai_auto_cap_fmt_combo_->setFixedWidth(280);
+    ai_auto_cap_fmt_combo_->addItem(is_id ? "PNG (8-bit Visual + BBox 2 Warna)" : "PNG (8-bit Visual + 2-Color BBox)", "png");
+    ai_auto_cap_fmt_combo_->addItem(is_id ? "JPG (8-bit Ringan + BBox 2 Warna)" : "JPG (8-bit Compact + 2-Color BBox)", "jpg");
+    ai_auto_cap_fmt_combo_->addItem(is_id ? "FITS (16-bit Ilmiah + Header AI)" : "FITS (16-bit Scientific + AI Header)", "fits");
+    ai_auto_cap_fmt_combo_->addItem(is_id ? "TIFF (16-bit Linear)" : "TIFF (16-bit Linear)", "tiff");
+    ai_auto_cap_fmt_combo_->addItem(is_id ? "Dual Save (PNG BBox + FITS 16-bit)" : "Dual Save (PNG BBox + FITS 16-bit)", "dual");
+    {
+        int fidx = ai_auto_cap_fmt_combo_->findData(QString::fromStdString(current_ai_auto_cap.format));
+        if (fidx >= 0) ai_auto_cap_fmt_combo_->setCurrentIndex(fidx);
+    }
+
+    ai_auto_cap_cooldown_spin_ = new QSpinBox(hw_tab);
+    ai_auto_cap_cooldown_spin_->setRange(1, 60);
+    ai_auto_cap_cooldown_spin_->setValue(std::clamp(current_ai_auto_cap.cooldown_sec, 1, 60));
+    ai_auto_cap_cooldown_spin_->setSuffix(is_id ? " dtk" : " sec");
+    ai_auto_cap_cooldown_spin_->setFixedWidth(120);
+
+    ai_auto_cap_bbox_check_ = new QCheckBox(
+        is_id ? "Tampilkan kotak BBox & badge Alt/Az 2 warna pada file PNG/JPG"
+              : "Render 2-color BBox & Alt/Az badge overlay on PNG/JPG output",
+        hw_tab);
+    ai_auto_cap_bbox_check_->setChecked(current_ai_auto_cap.annotate_bbox);
+
+    hw_form->addRow(is_id ? "Format Auto-Capture AI:" : "AI Auto-Capture Format:", ai_auto_cap_fmt_combo_);
+    hw_form->addRow(is_id ? "Jeda Cooldown Auto-Capture:" : "AI Auto-Capture Cooldown:", ai_auto_cap_cooldown_spin_);
     hw_layout->addLayout(hw_form);
     hw_layout->addWidget(pixel_scale_lbl_);
     hw_layout->addWidget(ai_model_info_lbl_);
+    hw_layout->addWidget(ai_auto_cap_check_);
+    hw_layout->addWidget(ai_auto_cap_bbox_check_);
 
     auto_align_check_ = new QCheckBox(
         is_id ? "Selaraskan pergeseran citra otomatis selama Live Stacking (Phase Correlation)"
@@ -617,6 +654,10 @@ void SettingsDialog::on_reset_defaults() {
     if (camera_pa_spin_) camera_pa_spin_->setValue(0.0);
     if (ai_model_combo_) ai_model_combo_->setCurrentIndex(0);
     ai_conf_spin_->setValue(0.30);
+    if (ai_auto_cap_check_) ai_auto_cap_check_->setChecked(false);
+    if (ai_auto_cap_fmt_combo_) ai_auto_cap_fmt_combo_->setCurrentIndex(0);
+    if (ai_auto_cap_cooldown_spin_) ai_auto_cap_cooldown_spin_->setValue(3);
+    if (ai_auto_cap_bbox_check_) ai_auto_cap_bbox_check_->setChecked(true);
     auto_align_check_->setChecked(true);
     default_fmt_combo_->setCurrentIndex(0);
     capture_dir_edit_->setText("sessions");
@@ -645,6 +686,11 @@ void SettingsDialog::on_export_settings() {
     obj["camera_gain"] = default_gain_spin_->value();
     obj["ai_model"] = selected_ai_model();
     obj["ai_confidence"] = ai_conf_spin_->value();
+    auto ac_cfg = selected_ai_auto_capture_config();
+    obj["ai_auto_capture"] = ac_cfg.enabled;
+    obj["ai_auto_capture_format"] = QString::fromStdString(ac_cfg.format);
+    obj["ai_auto_capture_cooldown_sec"] = ac_cfg.cooldown_sec;
+    obj["ai_auto_capture_annotate_bbox"] = ac_cfg.annotate_bbox;
     auto opt_cfg = selected_optics_config();
     obj["optics_focal_length_mm"] = opt_cfg.focal_length_mm;
     obj["optics_pixel_size_um"] = opt_cfg.pixel_size_um;
@@ -692,6 +738,19 @@ void SettingsDialog::on_import_settings() {
         if (m_idx >= 0) ai_model_combo_->setCurrentIndex(m_idx);
     }
     if (obj.contains("ai_confidence")) ai_conf_spin_->setValue(obj["ai_confidence"].toDouble(0.30));
+    if (obj.contains("ai_auto_capture") && ai_auto_cap_check_) {
+        ai_auto_cap_check_->setChecked(obj["ai_auto_capture"].toBool(false));
+    }
+    if (obj.contains("ai_auto_capture_format") && ai_auto_cap_fmt_combo_) {
+        int idx = ai_auto_cap_fmt_combo_->findData(obj["ai_auto_capture_format"].toString("png").toLower());
+        if (idx >= 0) ai_auto_cap_fmt_combo_->setCurrentIndex(idx);
+    }
+    if (obj.contains("ai_auto_capture_cooldown_sec") && ai_auto_cap_cooldown_spin_) {
+        ai_auto_cap_cooldown_spin_->setValue(std::clamp(obj["ai_auto_capture_cooldown_sec"].toInt(3), 1, 60));
+    }
+    if (obj.contains("ai_auto_capture_annotate_bbox") && ai_auto_cap_bbox_check_) {
+        ai_auto_cap_bbox_check_->setChecked(obj["ai_auto_capture_annotate_bbox"].toBool(true));
+    }
     if (obj.contains("optics_focal_length_mm") && focal_length_spin_) {
         focal_length_spin_->setValue(obj["optics_focal_length_mm"].toDouble(400.0));
     }
@@ -752,6 +811,15 @@ QString SettingsDialog::selected_ai_model() const {
 
 double SettingsDialog::selected_ai_conf() const {
     return ai_conf_spin_->value();
+}
+
+app::AiAutoCaptureConfig SettingsDialog::selected_ai_auto_capture_config() const {
+    app::AiAutoCaptureConfig cfg{};
+    if (ai_auto_cap_check_) cfg.enabled = ai_auto_cap_check_->isChecked();
+    if (ai_auto_cap_fmt_combo_) cfg.format = ai_auto_cap_fmt_combo_->currentData().toString().toStdString();
+    if (ai_auto_cap_cooldown_spin_) cfg.cooldown_sec = ai_auto_cap_cooldown_spin_->value();
+    if (ai_auto_cap_bbox_check_) cfg.annotate_bbox = ai_auto_cap_bbox_check_->isChecked();
+    return cfg;
 }
 
 bool SettingsDialog::selected_align_enabled() const {

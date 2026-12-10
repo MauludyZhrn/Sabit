@@ -298,7 +298,12 @@ void test_ui_offscreen_lifecycle(int argc, char** argv) {
         QString::fromStdString(controller.captures_dir()),
         QString::fromStdString(controller.active_ai_profile().id),
         controller.optics_config(),
+        controller.ai_auto_capture_config(),
         &win);
+    TEST_CHECK(!settings_dlg.selected_ai_auto_capture_config().enabled, "Default AI Auto-Capture must be disabled");
+    TEST_CHECK(settings_dlg.selected_ai_auto_capture_config().format == "png", "Default AI Auto-Capture format must be png");
+    TEST_CHECK(settings_dlg.selected_ai_auto_capture_config().cooldown_sec == 3, "Default AI Auto-Capture cooldown must be 3s");
+    TEST_CHECK(settings_dlg.selected_ai_auto_capture_config().annotate_bbox, "Default AI Auto-Capture BBox annotation must be enabled");
     TEST_CHECK(settings_dlg.ai_model_combo() != nullptr, "SettingsDialog ai_model_combo must exist");
     TEST_CHECK(settings_dlg.focal_length_spin() != nullptr && settings_dlg.pixel_size_spin() != nullptr && settings_dlg.camera_pa_spin() != nullptr,
                "SettingsDialog optics spinboxes must exist");

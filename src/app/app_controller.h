@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <atomic>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <condition_variable>
@@ -69,6 +70,23 @@ struct PreviewData {
     std::array<float, 3> hist_peak_pct{0.0f, 0.0f, 0.0f};
     std::array<float, 3> hist_clip_pct{0.0f, 0.0f, 0.0f};
 };
+
+struct AiAutoCaptureConfig {
+    bool enabled{false};
+    std::string format{"png"};     // "png", "jpg", "fits", "tiff", "dual" (PNG + FITS)
+    int cooldown_sec{3};           // Minimum seconds between captures (1..60)
+    bool annotate_bbox{true};      // Draw 2-color BBox & Alt/Az badge on PNG/JPG
+    float conf_bypass_delta{0.10f}; // Bypass cooldown if confidence jumps >= +10%
+};
+
+using AiAnnotatedImageWriter = std::function<bool(
+    const std::string& filepath,
+    const std::string& format,
+    const std::vector<uint8_t>& rgb8,
+    int width,
+    int height,
+    const std::vector<detect::Detection>& detections
+)>;
 
 struct SystemStatus {
     bool camera_connected{false};
@@ -178,6 +196,12 @@ public:
     void set_ai_nms_threshold(float nms);
     [[nodiscard]] float ai_nms_threshold() const;
     std::vector<detect::Detection> get_latest_overlay(int64_t max_age_ms = 500) const;
+    void set_ai_auto_capture_config(const AiAutoCaptureConfig& cfg);
+    [[nodiscard]] AiAutoCaptureConfig ai_auto_capture_config() const;
+    void set_ai_auto_capture_enabled(bool enable);
+    [[nodiscard]] bool is_ai_auto_capture_enabled() const;
+    [[nodiscard]] uint64_t ai_auto_capture_count() const { return ai_auto_captured_.load(); }
+    void set_ai_annotated_image_writer(AiAnnotatedImageWriter writer);
 
     // Perekaman Berkas & Folder Tangkapan
     void set_captures_dir(const std::string& dir);
@@ -248,6 +272,7 @@ private:
     void on_camera_frame(const core::Frame& frame);
     void processing_worker();
     void writer_worker();
+    void ai_capture_worker();
     void handle_ai_detection(const core::Frame& f, const detect::DetectionResult& r);
     void append_capture_metadata_csv(
         const std::string& csv_path,
@@ -321,6 +346,22 @@ private:
     mutable std::mutex overlay_mutex_;
     std::vector<detect::Detection> latest_enriched_overlay_;
     std::chrono::steady_clock::time_point latest_overlay_steady_{};
+
+    // AI Auto-Capture async worker
+    struct AiCaptureJob {
+        core::Frame frame;
+        std::vector<detect::Detection> detections;
+        AiAutoCaptureConfig cfg;
+    };
+    std::thread ai_capture_thread_;
+    mutable std::mutex ai_capture_mutex_;
+    std::condition_variable ai_capture_cv_;
+    std::deque<AiCaptureJob> ai_capture_queue_;
+    AiAutoCaptureConfig ai_auto_capture_cfg_{};
+    std::chrono::steady_clock::time_point last_ai_capture_steady_{};
+    float last_ai_capture_conf_{0.0f};
+    std::atomic<uint64_t> ai_auto_captured_{0};
+    AiAnnotatedImageWriter ai_annotated_writer_;
 
     // Recording
     std::atomic<bool> is_recording_{false};

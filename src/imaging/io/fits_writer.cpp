@@ -151,7 +151,7 @@ core::Result<void> FitsWriter::write_fits_16bit(
     cards.push_back(format_card_float("SITELONG", meta.site_longitude, 5, "observer site longitude (deg)"));
     cards.push_back(format_card_float("SITEELEV", meta.site_elevation_m, 1, "observer site elevation (m)"));
 
-    cards.push_back(format_card_string("SWCREATE", "Sabit 1.2.7", "software application name"));
+    cards.push_back(format_card_string("SWCREATE", "Sabit 1.2.8", "software application name"));
 
     for (const auto& [k, v] : meta.extra_cards) {
         cards.push_back(format_card_string(k, v, ""));

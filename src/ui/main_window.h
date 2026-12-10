@@ -160,6 +160,7 @@ private:
     QToolButton* btn_grid_{nullptr};
     QDoubleSpinBox* ai_conf_spin_{nullptr};
     QToolButton* btn_ai_toggle_{nullptr};
+    QToolButton* btn_ai_auto_cap_{nullptr};
 
     // Actions
     QAction* act_connect_cam_{nullptr};

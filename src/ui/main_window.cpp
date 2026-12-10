@@ -40,7 +40,12 @@
 #include <QApplication>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
+#include <QFontMetrics>
+#include <QImage>
 #include <QMetaObject>
+#include <QPainter>
+#include <QPen>
 #include <QPointer>
 #include <QStandardPaths>
 #include <algorithm>
@@ -97,6 +102,105 @@ MainWindow::MainWindow(app::AppController& controller, QWidget* parent)
                 }
             }, Qt::QueuedConnection);
         });
+
+        // Register 2-color BBox & Alt/Az annotated image writer for AI Auto-Capture (runs on worker thread on QImage)
+        controller_.set_ai_annotated_image_writer(
+            [](const std::string& filepath,
+               const std::string& format,
+               const std::vector<uint8_t>& rgb8,
+               int width,
+               int height,
+               const std::vector<detect::Detection>& detections) -> bool {
+                if (width <= 0 || height <= 0 ||
+                    rgb8.size() < static_cast<size_t>(width) * static_cast<size_t>(height) * 3u) {
+                    return false;
+                }
+                QImage view(rgb8.data(), width, height, width * 3, QImage::Format_RGB888);
+                QImage canvas = view.copy();
+                if (canvas.isNull()) return false;
+
+                QPainter painter(&canvas);
+                painter.setRenderHint(QPainter::Antialiasing, true);
+                painter.setRenderHint(QPainter::TextAntialiasing, true);
+
+                const double scale = std::clamp(static_cast<double>(std::min(width, height)) / 720.0, 1.0, 2.5);
+                const QColor box_color("#F5F5F5");
+                const QColor dark_bg(10, 10, 12, 224);
+                const QColor meas_color("#4ADE80");  // Green: Measured (Plate Solve / Mount)
+                const QColor ephem_color("#60A5FA"); // Blue: Ephemeris
+
+                QFont f1("Consolas");
+                f1.setPixelSize(static_cast<int>(std::lround(12.0 * scale)));
+                f1.setBold(true);
+                QFont f2("Consolas");
+                f2.setPixelSize(static_cast<int>(std::lround(11.0 * scale)));
+                f2.setBold(true);
+
+                QFontMetrics fm1(f1);
+                QFontMetrics fm2(f2);
+                const int pad_x = static_cast<int>(std::lround(6.0 * scale));
+                const int h1 = fm1.height() + static_cast<int>(std::lround(4.0 * scale));
+                const int h2 = fm2.height() + static_cast<int>(std::lround(4.0 * scale));
+
+                for (const auto& det : detections) {
+                    QRectF box(det.x, det.y, det.width, det.height);
+                    painter.setPen(QPen(box_color, 2.0 * scale));
+                    painter.setBrush(Qt::NoBrush);
+                    painter.drawRect(box);
+
+                    char lbl_buf[128];
+                    std::snprintf(lbl_buf, sizeof(lbl_buf), "%s %.1f%%",
+                        det.label.empty() ? "Hilal" : det.label.c_str(),
+                        det.confidence * 100.0f);
+                    QString line1 = QString::fromUtf8(lbl_buf);
+
+                    QString line2;
+                    if (det.has_measured_coords) {
+                        char coord_buf[160];
+                        std::snprintf(coord_buf, sizeof(coord_buf),
+                            "Meas Alt %+.2f\xc2\xb0 Az %.2f\xc2\xb0 (err %.1f')",
+                            det.measured_alt_deg, det.measured_az_deg, det.ephem_residual_arcmin);
+                        line2 = QString::fromUtf8(coord_buf);
+                    } else if (det.has_ephemeris) {
+                        char coord_buf[160];
+                        std::snprintf(coord_buf, sizeof(coord_buf),
+                            "Ephem Alt %+.2f\xc2\xb0 Az %.2f\xc2\xb0",
+                            det.ephem_moon_alt_deg, det.ephem_moon_az_deg);
+                        line2 = QString::fromUtf8(coord_buf);
+                    }
+
+                    const int w1 = fm1.horizontalAdvance(line1) + pad_x * 2;
+                    const int w2 = line2.isEmpty() ? 0 : (fm2.horizontalAdvance(line2) + pad_x * 2);
+                    const int badge_w = std::max(w1, w2);
+                    const int total_h = h1 + (line2.isEmpty() ? 0 : h2);
+
+                    int bx = std::clamp(static_cast<int>(std::lround(det.x)), 2, std::max(2, width - badge_w - 2));
+                    int by = static_cast<int>(std::lround(det.y)) - total_h - 3;
+                    if (by < 2) {
+                        by = std::clamp(static_cast<int>(std::lround(det.y)) + 2, 2, std::max(2, height - total_h - 2));
+                    }
+
+                    QRect header_rect(bx, by, badge_w, h1);
+                    painter.fillRect(header_rect, box_color);
+                    painter.setFont(f1);
+                    painter.setPen(QColor("#0A0A0C"));
+                    painter.drawText(header_rect.adjusted(pad_x, 0, -pad_x, 0), Qt::AlignVCenter | Qt::AlignLeft, line1);
+
+                    if (!line2.isEmpty()) {
+                        QRect meta_rect(bx, by + h1, badge_w, h2);
+                        painter.fillRect(meta_rect, dark_bg);
+                        painter.setPen(QPen(box_color, std::max(1.0, scale)));
+                        painter.drawRect(meta_rect);
+                        painter.setFont(f2);
+                        painter.setPen(det.has_measured_coords ? meas_color : ephem_color);
+                        painter.drawText(meta_rect.adjusted(pad_x, 0, -pad_x, 0), Qt::AlignVCenter | Qt::AlignLeft, line2);
+                    }
+                }
+                painter.end();
+
+                const bool is_jpg = (format == "jpg" || format == "jpeg");
+                return canvas.save(QString::fromStdString(filepath), is_jpg ? "JPG" : "PNG", is_jpg ? 95 : -1);
+            });
     }
 
     // 30 FPS update timer (approx 33 ms)
@@ -175,6 +279,7 @@ MainWindow::~MainWindow() {
         update_timer_->stop();
     }
     controller_.set_status_message_callback(nullptr);
+    controller_.set_ai_annotated_image_writer(nullptr);
 }
 
 QIcon MainWindow::get_asset_icon(const QString& filename) const {
@@ -825,6 +930,32 @@ void MainWindow::create_toolbars() {
         controller_.set_ai_conf_threshold(static_cast<float>(val));
     });
     hbox->addWidget(ai_conf_spin_, 0, Qt::AlignVCenter);
+
+    btn_ai_auto_cap_ = new QToolButton(tb_container);
+    btn_ai_auto_cap_->setIcon(themed_icon("camera.svg", colors.text, 14));
+    btn_ai_auto_cap_->setText(is_id ? "Auto-Cap" : "Auto-Cap");
+    btn_ai_auto_cap_->setCheckable(true);
+    btn_ai_auto_cap_->setChecked(false);
+    btn_ai_auto_cap_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    btn_ai_auto_cap_->setCursor(Qt::PointingHandCursor);
+    btn_ai_auto_cap_->setFixedHeight(26);
+    btn_ai_auto_cap_->setToolTip(is_id
+        ? "Auto-Capture saat Bounding Box AI mendeteksi objek\nAtur format (PNG/JPG/FITS/Dual) & cooldown di File -> Settings -> Hardware & AI"
+        : "Auto-Capture frame when AI Bounding Box detects an object\nConfigure format (PNG/JPG/FITS/Dual) & cooldown in File -> Settings -> Hardware & AI");
+    connect(btn_ai_auto_cap_, &QToolButton::toggled, this, [this](bool checked) {
+        controller_.set_ai_auto_capture_enabled(checked);
+        save_persisted_settings();
+        if (video_widget_) {
+            bool is_id_ac = (Translator::instance().language() == Language::Indonesian);
+            auto cfg = controller_.ai_auto_capture_config();
+            video_widget_->show_toast(checked
+                ? QString(is_id_ac ? "AI Auto-Capture AKTIF (%1, jeda %2 dtk)" : "AI Auto-Capture ON (%1, %2s cooldown)")
+                      .arg(QString::fromStdString(cfg.format).toUpper())
+                      .arg(cfg.cooldown_sec)
+                : QString(is_id_ac ? "AI Auto-Capture NONAKTIF" : "AI Auto-Capture OFF"));
+        }
+    });
+    hbox->addWidget(btn_ai_auto_cap_, 0, Qt::AlignVCenter);
 
     tb->addWidget(tb_container);
 }
@@ -1689,6 +1820,7 @@ void MainWindow::refresh_theme_icons() {
     if (btn_quick_capture_) btn_quick_capture_->setIcon(themed_icon("camera.svg", colors.text, 14));
     if (btn_reticle_) btn_reticle_->setIcon(themed_icon("reticle.svg", colors.text, 14));
     if (btn_grid_) btn_grid_->setIcon(themed_icon("grid.svg", colors.text, 14));
+    if (btn_ai_auto_cap_) btn_ai_auto_cap_->setIcon(themed_icon("camera.svg", colors.text, 14));
 
     for (auto* sec : {hist_sec_, eph_sec_, cam_exp_sec_, gain_wb_sec_, proc_sec_, mount_sec_, log_sec_}) {
         if (sec) sec->refresh_theme();
@@ -2332,6 +2464,19 @@ void MainWindow::load_persisted_settings() {
             controller_.set_ai_nms_threshold(static_cast<float>(
                 ai_obj["nms_iou"].toDouble(static_cast<double>(controller_.ai_nms_threshold()))));
         }
+        if (ai_obj.contains("auto_capture") || ai_obj.contains("auto_capture_format")) {
+            app::AiAutoCaptureConfig ac_cfg = controller_.ai_auto_capture_config();
+            if (ai_obj.contains("auto_capture")) ac_cfg.enabled = ai_obj["auto_capture"].toBool(false);
+            if (ai_obj.contains("auto_capture_format")) ac_cfg.format = ai_obj["auto_capture_format"].toString("png").toStdString();
+            if (ai_obj.contains("auto_capture_cooldown_sec")) ac_cfg.cooldown_sec = ai_obj["auto_capture_cooldown_sec"].toInt(3);
+            if (ai_obj.contains("auto_capture_annotate_bbox")) ac_cfg.annotate_bbox = ai_obj["auto_capture_annotate_bbox"].toBool(true);
+            controller_.set_ai_auto_capture_config(ac_cfg);
+            if (btn_ai_auto_cap_) {
+                btn_ai_auto_cap_->blockSignals(true);
+                btn_ai_auto_cap_->setChecked(ac_cfg.enabled);
+                btn_ai_auto_cap_->blockSignals(false);
+            }
+        }
     }
 
     // 4. Stacking alignment
@@ -2438,6 +2583,11 @@ void MainWindow::save_persisted_settings() {
     ai["confidence"] = ai_conf_spin_ ? ai_conf_spin_->value() : static_cast<double>(ai_prof.confidence_threshold);
     ai["nms_iou"] = static_cast<double>(controller_.ai_nms_threshold());
     ai["provider"] = QString::fromStdString(controller_.ai_execution_provider());
+    auto ac_cfg = controller_.ai_auto_capture_config();
+    ai["auto_capture"] = ac_cfg.enabled;
+    ai["auto_capture_format"] = QString::fromStdString(ac_cfg.format);
+    ai["auto_capture_cooldown_sec"] = ac_cfg.cooldown_sec;
+    ai["auto_capture_annotate_bbox"] = ac_cfg.annotate_bbox;
     root["ai"] = ai;
 
     // Optics calibration
@@ -2544,12 +2694,19 @@ void MainWindow::on_open_settings_clicked() {
     bool align_en = processing_panel_ ? processing_panel_->is_align_enabled() : true;
     QString cur_cap_dir = QString::fromStdString(controller_.captures_dir());
     QString cur_model_id = QString::fromStdString(controller_.active_ai_profile().id);
-    SettingsDialog dlg(controller_.observer_site(), cur_conf, align_en, cur_cap_dir, cur_model_id, controller_.optics_config(), this);
+    SettingsDialog dlg(controller_.observer_site(), cur_conf, align_en, cur_cap_dir, cur_model_id, controller_.optics_config(), controller_.ai_auto_capture_config(), this);
     if (dlg.exec() == QDialog::Accepted) {
         ThemeManager::instance().apply_theme(qApp, dlg.selected_theme());
         Translator::instance().set_language(dlg.selected_language());
         controller_.set_observer_site(dlg.selected_site());
         controller_.set_optics_config(dlg.selected_optics_config());
+        auto ac_cfg = dlg.selected_ai_auto_capture_config();
+        controller_.set_ai_auto_capture_config(ac_cfg);
+        if (btn_ai_auto_cap_) {
+            btn_ai_auto_cap_->blockSignals(true);
+            btn_ai_auto_cap_->setChecked(ac_cfg.enabled);
+            btn_ai_auto_cap_->blockSignals(false);
+        }
 
         const QString sel_model = dlg.selected_ai_model();
         if (!sel_model.isEmpty() && sel_model.toStdString() != controller_.active_ai_profile().id) {
@@ -2604,7 +2761,7 @@ void MainWindow::on_about_clicked() {
     if (is_id) {
         QMessageBox::about(this, "Tentang Sabit",
             "<h3>Sabit \xe2\x80\x94 Presisi Otomatis Pengamatan Hilal</h3>"
-            "<p><b>Versi 1.2.7</b> (Native C++20 / Qt 6.8)</p>"
+            "<p><b>Versi 1.2.8</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Aplikasi observasi dan pembuktian rukyatul hilal terintegrasi dengan pemrosesan citra 16-bit, "
             "<i>plate solving</i> astrometri bintang, kontrol <b>ASCOM Telescope Mount</b>, kalkulasi astronomi toposentrik presisi, "
             "dan deteksi kecerdasan buatan (<i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i>) berkoordinat Alt/Az nyata.</p>"
@@ -2617,7 +2774,7 @@ void MainWindow::on_about_clicked() {
     } else {
         QMessageBox::about(this, "About Sabit",
             "<h3>Sabit \xe2\x80\x94 Automated Precision for Lunar Sighting</h3>"
-            "<p><b>Version 1.2.7</b> (Native C++20 / Qt 6.8)</p>"
+            "<p><b>Version 1.2.8</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Integrated lunar crescent (<i>hilal</i>) sighting application featuring 16-bit astronomical image processing, "
             "astrometric star plate solving, <b>ASCOM Telescope Mount</b> integration, precision topocentric ephemeris calculations, "
             "and <i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i> AI detection with auditable Alt/Az telemetry.</p>"
