@@ -1,6 +1,7 @@
 #include "src/ui/widgets/histogram_widget.h"
 #include "src/ui/theme/theme_manager.h"
 
+#include <QFontMetricsF>
 #include <QLinearGradient>
 #include <QMouseEvent>
 #include <QPainter>
@@ -28,17 +29,33 @@ void HistogramWidget::update_histogram(const std::vector<uint32_t>& bins_256) {
     bins_r_ = bins_256;
     bins_g_ = bins_256;
     bins_b_ = bins_256;
+    is_color_ = false;
     update();
 }
 
 void HistogramWidget::update_histogram_rgb(const std::vector<uint32_t>& bins_r,
                                            const std::vector<uint32_t>& bins_g,
                                            const std::vector<uint32_t>& bins_b,
-                                           const std::vector<uint32_t>& bins_lum) {
+                                           const std::vector<uint32_t>& bins_lum,
+                                           bool is_color) {
     bins_r_ = bins_r;
     bins_g_ = bins_g;
     bins_b_ = bins_b;
     bins_ = bins_lum.empty() ? bins_g : bins_lum;
+    is_color_ = is_color && !bins_r_.empty() && !bins_g_.empty() && !bins_b_.empty();
+    update();
+}
+
+void HistogramWidget::set_rgb_telemetry(const std::array<float, 3>& peak_pct,
+                                        const std::array<float, 3>& clip_pct,
+                                        bool unlinked_active,
+                                        const std::array<float, 3>& black_rgb,
+                                        const std::array<float, 3>& white_rgb) {
+    peak_pct_ = peak_pct;
+    clip_pct_ = clip_pct;
+    unlinked_active_ = unlinked_active;
+    black_rgb_ = black_rgb;
+    white_rgb_ = white_rgb;
     update();
 }
 
@@ -73,35 +90,64 @@ void HistogramWidget::toggle_peak_zoom() {
         reset_zoom();
         return;
     }
-    const auto& src = !bins_.empty() ? bins_ : bins_g_;
-    if (src.size() < 8) {
-        reset_zoom();
-        return;
-    }
-    // Locate the sky background peak (skip bin 0 & 255 saturated rails)
-    size_t peak_i = 1;
-    uint32_t peak_v = 0;
-    for (size_t i = 1; i + 1 < src.size(); ++i) {
-        if (src[i] > peak_v) {
-            peak_v = src[i];
-            peak_i = i;
+    auto find_channel_peak = [](const std::vector<uint32_t>& vec, double& out_norm) -> bool {
+        if (vec.size() < 8) return false;
+        size_t peak_i = 1;
+        uint32_t peak_v = 0;
+        for (size_t i = 1; i + 1 < vec.size(); ++i) {
+            if (vec[i] > peak_v) {
+                peak_v = vec[i];
+                peak_i = i;
+            }
+        }
+        if (peak_v == 0) return false;
+        out_norm = static_cast<double>(peak_i) / static_cast<double>(vec.size() - 1);
+        return true;
+    };
+
+    double min_peak = 1.0;
+    double max_peak = 0.0;
+    bool found_any = false;
+
+    if (is_color_ && !bins_r_.empty() && !bins_g_.empty() && !bins_b_.empty()) {
+        double p = 0.0;
+        for (const auto* ch_vec : {&bins_r_, &bins_g_, &bins_b_}) {
+            if (find_channel_peak(*ch_vec, p)) {
+                min_peak = std::min(min_peak, p);
+                max_peak = std::max(max_peak, p);
+                found_any = true;
+            }
         }
     }
-    if (peak_v == 0) {
-        reset_zoom();
-        return;
+    if (!found_any) {
+        const auto& src = !bins_.empty() ? bins_ : bins_g_;
+        double p = 0.0;
+        if (!find_channel_peak(src, p)) {
+            reset_zoom();
+            return;
+        }
+        min_peak = p;
+        max_peak = p;
     }
-    // Find half-window around peak & current stretch markers for fine <1% Hilal adjustment
-    const double peak_norm = static_cast<double>(peak_i) / static_cast<double>(src.size() - 1);
-    double lo = std::min(peak_norm - 0.06, black_pt_ - 0.01);
-    double hi = std::max(peak_norm + 0.10, (white_pt_ < 0.98) ? (white_pt_ + 0.01) : (peak_norm + 0.10));
+
+    // Frame all active R/G/B sky peaks + current stretch bounds so separated twilight channels stay visible
+    double ref_bp = black_pt_;
+    double ref_wp = white_pt_;
+    if (unlinked_active_ && is_color_) {
+        ref_bp = std::min({static_cast<double>(black_rgb_[0]), static_cast<double>(black_rgb_[1]), static_cast<double>(black_rgb_[2])});
+        ref_wp = std::max({static_cast<double>(white_rgb_[0]), static_cast<double>(white_rgb_[1]), static_cast<double>(white_rgb_[2])});
+    }
+
+    double lo = std::min(min_peak - 0.05, ref_bp - 0.01);
+    double hi = std::max(max_peak + 0.09, (ref_wp < 0.98) ? (ref_wp + 0.01) : (max_peak + 0.09));
     if (hi - lo < 0.04) {
-        lo = peak_norm - 0.02;
-        hi = peak_norm + 0.02;
+        const double mid = 0.5 * (min_peak + max_peak);
+        lo = mid - 0.02;
+        hi = mid + 0.02;
     }
-    if (hi - lo > 0.60) {
-        lo = peak_norm - 0.08;
-        hi = peak_norm + 0.12;
+    if (hi - lo > 0.72) {
+        lo = min_peak - 0.06;
+        hi = max_peak + 0.10;
     }
     view_min_ = std::clamp(lo, 0.0, 0.96);
     view_max_ = std::clamp(hi, view_min_ + 0.04, 1.0);
@@ -132,6 +178,12 @@ void HistogramWidget::clear() {
     bins_r_.clear();
     bins_g_.clear();
     bins_b_.clear();
+    is_color_ = false;
+    unlinked_active_ = false;
+    peak_pct_ = {0.0f, 0.0f, 0.0f};
+    clip_pct_ = {0.0f, 0.0f, 0.0f};
+    black_rgb_ = {0.0f, 0.0f, 0.0f};
+    white_rgb_ = {1.0f, 1.0f, 1.0f};
     update();
 }
 
@@ -273,10 +325,27 @@ void HistogramWidget::mouseMoveEvent(QMouseEvent* event) {
         else if (btn == 3) setToolTip("Toggle Logarithmic / Linear Histogram Scale");
         else if (btn == 4) setToolTip("Reset Display Stretch & Zoom to Default");
         else if (btn == 5) setToolTip("Quick Capture / Save Stretched Snapshot");
-        else setToolTip(QString("Drag yellow lines (B: %1% | G: %2 | W: %3%) - Double-click plot to toggle Peak Zoom")
-                            .arg(black_pt_ * 100.0, 0, 'f', 1)
-                            .arg(gamma_, 0, 'f', 2)
-                            .arg(white_pt_ * 100.0, 0, 'f', 1));
+        else if (is_color_) {
+            setToolTip(QString("RGB Peak: R %1% | G %2% | B %3% (Clip: R %4% G %5% B %6%)\n"
+                               "Stretch: B %7% | G %8 | W %9%%10 - Double-click plot for Peak Zoom")
+                           .arg(peak_pct_[0], 0, 'f', 0)
+                           .arg(peak_pct_[1], 0, 'f', 0)
+                           .arg(peak_pct_[2], 0, 'f', 0)
+                           .arg(clip_pct_[0], 0, 'f', 1)
+                           .arg(clip_pct_[1], 0, 'f', 1)
+                           .arg(clip_pct_[2], 0, 'f', 1)
+                           .arg(black_pt_ * 100.0, 0, 'f', 1)
+                           .arg(gamma_, 0, 'f', 2)
+                           .arg(white_pt_ * 100.0, 0, 'f', 1)
+                           .arg(unlinked_active_ ? " [Unlinked RGB]" : ""));
+        } else {
+            setToolTip(QString("Peak: L %1% (Clip: %2%) | Stretch: B %3% | G %4 | W %5% - Double-click plot for Peak Zoom")
+                           .arg(peak_pct_[0], 0, 'f', 0)
+                           .arg(clip_pct_[0], 0, 'f', 1)
+                           .arg(black_pt_ * 100.0, 0, 'f', 1)
+                           .arg(gamma_, 0, 'f', 2)
+                           .arg(white_pt_ * 100.0, 0, 'f', 1));
+        }
         update();
     }
 
@@ -313,31 +382,35 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::Antialiasing, true);
 
     const auto& colors = ThemeManager::instance().current_colors();
-    const bool is_night_red = (ThemeManager::instance().current_theme() == ThemeType::NightRed);
+    const ThemeType theme = ThemeManager::instance().current_theme();
+    const bool is_night_red = (theme == ThemeType::NightRed);
+    const bool is_light = (theme == ThemeType::Light);
     const QRectF frameRect = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
     const QRectF pr = plot_rect();
 
-    // Outer frame background
+    // Theme-aware outer frame & plot background
     QPainterPath clipPath;
     clipPath.addRoundedRect(frameRect, 4.0, 4.0);
     p.setClipPath(clipPath);
-    p.fillRect(frameRect, QColor("#04060A"));
+    p.fillRect(frameRect, QColor(colors.surface));
 
-    // Plot box border
-    p.fillRect(pr, QColor("#000000"));
+    const QColor plotBg = is_night_red ? QColor("#040000")
+                        : (is_light ? QColor("#F5F5F5") : QColor("#09090B"));
+    p.fillRect(pr, plotBg);
 
     // Quarter grid lines inside plot
     QColor gridCol(colors.border);
-    gridCol.setAlpha(85);
+    gridCol.setAlpha(is_light ? 140 : 85);
     p.setPen(QPen(gridCol, 1.0, Qt::DotLine));
     for (int i = 1; i <= 3; ++i) {
         const qreal gx = pr.left() + (pr.width() * i) / 4.0;
         p.drawLine(QPointF(gx, pr.top()), QPointF(gx, pr.bottom()));
     }
 
-    // Draw RGB histogram curves inside plot_rect
-    const bool has_rgb = !bins_r_.empty() && !bins_g_.empty() && !bins_b_.empty();
-    if (has_rgb || !bins_.empty()) {
+    // Draw RGB or Mono histogram curves inside plot_rect
+    const bool has_rgb = is_color_ && !bins_r_.empty() && !bins_g_.empty() && !bins_b_.empty();
+    const bool has_data = has_rgb || !bins_.empty();
+    if (has_data) {
         const auto& r_vec = has_rgb ? bins_r_ : bins_;
         const auto& g_vec = has_rgb ? bins_g_ : bins_;
         const auto& b_vec = has_rgb ? bins_b_ : bins_;
@@ -348,19 +421,25 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
                 if (vec[i] > max_bin) max_bin = vec[i];
             }
         };
-        scan_max(r_vec);
-        scan_max(g_vec);
-        scan_max(b_vec);
+        if (has_rgb) {
+            scan_max(r_vec);
+            scan_max(g_vec);
+            scan_max(b_vec);
+        } else {
+            scan_max(bins_);
+        }
         if (max_bin <= 1) {
-            for (size_t i = 0; i < r_vec.size(); ++i) max_bin = std::max(max_bin, r_vec[i]);
-            for (size_t i = 0; i < g_vec.size(); ++i) max_bin = std::max(max_bin, g_vec[i]);
-            for (size_t i = 0; i < b_vec.size(); ++i) max_bin = std::max(max_bin, b_vec[i]);
+            for (uint32_t v : r_vec) max_bin = std::max(max_bin, v);
+            if (has_rgb) {
+                for (uint32_t v : g_vec) max_bin = std::max(max_bin, v);
+                for (uint32_t v : b_vec) max_bin = std::max(max_bin, v);
+            }
         }
 
         const qreal h = pr.height();
         const double log_max = std::log1p(static_cast<double>(max_bin));
 
-        auto draw_channel_curve = [&](const std::vector<uint32_t>& vec, const QColor& line_col) {
+        auto draw_channel_curve = [&](const std::vector<uint32_t>& vec, const QColor& line_col, int fill_alpha, int stroke_alpha) {
             if (vec.size() < 2) return;
             QPainterPath linePath;
             QPainterPath fillPath;
@@ -377,7 +456,7 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
                 } else {
                     norm = static_cast<qreal>(vec[i]) / static_cast<qreal>(max_bin);
                 }
-                const qreal bar_h = std::clamp(norm * (h - 6.0), 0.0, h - 6.0);
+                const qreal bar_h = std::clamp(norm * (h - 14.0), 0.0, h - 14.0);
                 const qreal y = pr.bottom() - 1.0 - bar_h;
                 if (!started) {
                     first_x = x;
@@ -398,32 +477,44 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
 
             QLinearGradient grad(0, pr.top(), 0, pr.bottom());
             QColor topFill = line_col;
-            topFill.setAlpha(48);
+            topFill.setAlpha(fill_alpha);
             QColor botFill = line_col;
             botFill.setAlpha(6);
             grad.setColorAt(0.0, topFill);
             grad.setColorAt(1.0, botFill);
 
             p.fillPath(fillPath, grad);
-            p.setPen(QPen(line_col, 1.35, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            QColor strokeCol = line_col;
+            strokeCol.setAlpha(stroke_alpha);
+            p.setPen(QPen(strokeCol, 1.35, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             p.drawPath(linePath);
         };
 
         p.save();
         p.setClipRect(pr);
-        if (is_night_red) {
-            draw_channel_curve(r_vec, QColor("#FF2A2A"));
-            draw_channel_curve(g_vec, QColor("#CC1818"));
-            draw_channel_curve(b_vec, QColor("#991010"));
+        if (!has_rgb) {
+            // Mono camera: crisp neutral luminance curve (never falsely red)
+            const QColor monoCol = is_night_red ? QColor("#FF2A2A")
+                                 : (is_light ? QColor("#374151") : QColor("#E5E5E5"));
+            draw_channel_curve(bins_, monoCol, is_light ? 56 : 52, 235);
+        } else if (is_night_red) {
+            // Night Red: 3 distinct pure-red shades (zero green/blue light emission)
+            draw_channel_curve(b_vec, QColor("#8F1010"), 34, 195);
+            draw_channel_curve(g_vec, QColor("#CC1B1B"), 36, 210);
+            draw_channel_curve(r_vec, QColor("#FF3333"), 40, 230);
         } else {
-            draw_channel_curve(b_vec, QColor("#3B82F6"));
-            draw_channel_curve(g_vec, QColor("#22C55E"));
-            draw_channel_curve(r_vec, QColor("#EF4444"));
+            // Color RGB: balanced translucency so overlapping channels stay distinguishable
+            const QColor colB = is_light ? QColor("#2563EB") : QColor("#3B82F6");
+            const QColor colG = is_light ? QColor("#16A34A") : QColor("#22C55E");
+            const QColor colR = is_light ? QColor("#DC2626") : QColor("#EF4444");
+            draw_channel_curve(b_vec, colB, 36, 215);
+            draw_channel_curve(g_vec, colG, 36, 215);
+            draw_channel_curve(r_vec, colR, 36, 215);
         }
         p.restore();
     }
 
-    // Draw SharpCap-style Yellow Transfer Curve & 3 Draggable Vertical Dashed Lines
+    // Draw Transfer Curve, Unlinked RGB Per-Channel Ticks, & Draggable Vertical Dashed Lines
     {
         p.save();
         p.setClipRect(pr);
@@ -436,18 +527,39 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
         const double mid_val = black_pt_ + mid_ratio * (white_pt_ - black_pt_);
         const qreal mx = value_to_plot_x(mid_val, pr);
 
-        const QColor yellowLineCol = is_night_red ? QColor("#FF4444") : QColor("#FACC15");
-        const QColor yellowDashCol = is_night_red ? QColor("#CC2222") : QColor("#CA8A04");
+        const QColor curveLineCol = is_night_red ? QColor("#FF4444")
+                                  : (is_light ? QColor("#D97706") : QColor("#FACC15"));
+        const QColor curveDashCol = is_night_red ? QColor("#C01818")
+                                  : (is_light ? QColor("#B45309") : QColor("#CA8A04"));
+
+        // Per-channel Black/White tick markers when Unlinked RGB Auto-Stretch is active
+        if (unlinked_active_ && has_rgb && stretch_enabled_) {
+            const std::array<QColor, 3> chCols = is_night_red
+                ? std::array<QColor, 3>{QColor("#FF3333"), QColor("#CC1B1B"), QColor("#8F1010")}
+                : (is_light
+                    ? std::array<QColor, 3>{QColor("#DC2626"), QColor("#16A34A"), QColor("#2563EB")}
+                    : std::array<QColor, 3>{QColor("#EF4444"), QColor("#22C55E"), QColor("#3B82F6")});
+            for (int c = 0; c < 3; ++c) {
+                QColor tickCol = chCols[c];
+                tickCol.setAlpha(210);
+                p.setPen(QPen(tickCol, 1.5, Qt::SolidLine));
+                const qreal cbx = value_to_plot_x(std::clamp(static_cast<double>(black_rgb_[c]), 0.0, 1.0), pr);
+                const qreal cwx = value_to_plot_x(std::clamp(static_cast<double>(white_rgb_[c]), 0.0, 1.0), pr);
+                const qreal tick_h = 8.0 + c * 2.5;
+                p.drawLine(QPointF(cbx, pr.bottom() - tick_h), QPointF(cbx, pr.bottom()));
+                p.drawLine(QPointF(cwx, pr.top()), QPointF(cwx, pr.top() + tick_h));
+            }
+        }
 
         // 1. Vertical dashed lines: Black Point, Mid-tone (Gamma), White Point
-        QPen dashPen(yellowDashCol, 1.4, Qt::DashLine);
+        QPen dashPen(curveDashCol, 1.35, Qt::DashLine);
         dashPen.setDashPattern({4.0, 3.0});
         p.setPen(dashPen);
         p.drawLine(QPointF(bx, pr.top()), QPointF(bx, pr.bottom()));
         p.drawLine(QPointF(mx, pr.top()), QPointF(mx, pr.bottom()));
         p.drawLine(QPointF(wx, pr.top()), QPointF(wx, pr.bottom()));
 
-        // 2. Smooth Yellow Transfer Curve
+        // 2. Smooth Transfer Curve
         QPainterPath curvePath;
         const int steps = 96;
         for (int i = 0; i <= steps; ++i) {
@@ -475,31 +587,104 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
                 curvePath.lineTo(x, y);
             }
         }
-        p.setPen(QPen(yellowLineCol, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setPen(QPen(curveLineCol, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.drawPath(curvePath);
 
+        // 3. Compact Top HUD inside plot: RGB/Mono peak readout + Unlinked / Zoom / Clip badges
+        QFont hudFont = p.font();
+        hudFont.setPointSize(7);
+        hudFont.setBold(true);
+        p.setFont(hudFont);
+
+        QColor badgeBg = is_night_red ? QColor(28, 3, 3, 215)
+                       : (is_light ? QColor(255, 255, 255, 220) : QColor(18, 18, 22, 205));
+        qreal leftCursor = pr.left() + 3.0;
         if (peak_zoom_) {
-            QFont zf = p.font();
-            zf.setPointSize(7);
-            zf.setBold(true);
-            p.setFont(zf);
-            QString zlabel = QString("ZOOM %1%-%2%")
+            QString zlabel = QString("Z %1-%2%")
                                  .arg(view_min_ * 100.0, 0, 'f', 0)
                                  .arg(view_max_ * 100.0, 0, 'f', 0);
-            QRectF zrect(pr.left() + 4.0, pr.top() + 3.0, 88.0, 14.0);
-            p.fillRect(zrect, QColor(15, 23, 42, 200));
-            p.setPen(QColor("#38BDF8"));
+            const qreal zw = std::max<qreal>(54.0, QFontMetricsF(hudFont).horizontalAdvance(zlabel) + 8.0);
+            QRectF zrect(leftCursor, pr.top() + 2.0, zw, 13.0);
+            p.fillRect(zrect, badgeBg);
+            p.setPen(QColor(colors.info));
             p.drawText(zrect, Qt::AlignCenter, zlabel);
+            leftCursor = zrect.right() + 3.0;
+        }
+
+        if (has_data) {
+            if (has_rgb) {
+                const QString rTxt = QString("R%1").arg(peak_pct_[0], 0, 'f', 0);
+                const QString gTxt = QString("G%1").arg(peak_pct_[1], 0, 'f', 0);
+                const QString bTxt = QString("B%1").arg(peak_pct_[2], 0, 'f', 0);
+                QFontMetricsF fm(hudFont);
+                const qreal rw = fm.horizontalAdvance(rTxt);
+                const qreal gw = fm.horizontalAdvance(gTxt);
+                const qreal bw = fm.horizontalAdvance(bTxt);
+                const qreal totalW = rw + gw + bw + 14.0;
+                QRectF pillRect(leftCursor, pr.top() + 2.0, totalW, 13.0);
+                p.fillRect(pillRect, badgeBg);
+                qreal tx = pillRect.left() + 3.0;
+                p.setPen(is_night_red ? QColor("#FF3333") : (is_light ? QColor("#DC2626") : QColor("#F87171")));
+                p.drawText(QRectF(tx, pillRect.top(), rw + 1.0, pillRect.height()), Qt::AlignVCenter | Qt::AlignLeft, rTxt);
+                tx += rw + 4.0;
+                p.setPen(is_night_red ? QColor("#CC1B1B") : (is_light ? QColor("#15803D") : QColor("#4ADE80")));
+                p.drawText(QRectF(tx, pillRect.top(), gw + 1.0, pillRect.height()), Qt::AlignVCenter | Qt::AlignLeft, gTxt);
+                tx += gw + 4.0;
+                p.setPen(is_night_red ? QColor("#991212") : (is_light ? QColor("#1D4ED8") : QColor("#60A5FA")));
+                p.drawText(QRectF(tx, pillRect.top(), bw + 1.0, pillRect.height()), Qt::AlignVCenter | Qt::AlignLeft, bTxt);
+                leftCursor = pillRect.right() + 3.0;
+            } else {
+                const QString lTxt = QString("L%1%").arg(peak_pct_[0], 0, 'f', 0);
+                const qreal lw = QFontMetricsF(hudFont).horizontalAdvance(lTxt) + 8.0;
+                QRectF pillRect(leftCursor, pr.top() + 2.0, lw, 13.0);
+                p.fillRect(pillRect, badgeBg);
+                p.setPen(QColor(colors.text));
+                p.drawText(pillRect, Qt::AlignCenter, lTxt);
+                leftCursor = pillRect.right() + 3.0;
+            }
+        }
+
+        // Right-aligned status badges inside plot: CLIP warning and/or UNL (Unlinked RGB)
+        qreal rightCursor = pr.right() - 3.0;
+        const float max_clip = has_rgb
+            ? std::max({clip_pct_[0], clip_pct_[1], clip_pct_[2]})
+            : clip_pct_[0];
+        if (has_data && max_clip >= 0.5f) {
+            const QString cTxt = "CLIP";
+            const qreal cw = QFontMetricsF(hudFont).horizontalAdvance(cTxt) + 8.0;
+            QRectF crect(rightCursor - cw, pr.top() + 2.0, cw, 13.0);
+            p.fillRect(crect, QColor(colors.danger_bg));
+            p.setPen(QColor(colors.danger));
+            p.drawText(crect, Qt::AlignCenter, cTxt);
+            rightCursor = crect.left() - 3.0;
+        }
+        if (unlinked_active_ && has_rgb && stretch_enabled_ && (rightCursor - leftCursor) > 36.0) {
+            const QString uTxt = "UNL";
+            const qreal uw = QFontMetricsF(hudFont).horizontalAdvance(uTxt) + 8.0;
+            QRectF urect(rightCursor - uw, pr.top() + 2.0, uw, 13.0);
+            p.fillRect(urect, badgeBg);
+            p.setPen(QColor(colors.warn));
+            p.drawText(urect, Qt::AlignCenter, uTxt);
         }
         p.restore();
     }
 
-    // Plot border
-    p.setPen(QPen(QColor("#334155"), 1.0));
+    // Plot border (theme-aware)
+    p.setPen(QPen(QColor(colors.border), 1.0));
     p.setBrush(Qt::NoBrush);
     p.drawRect(pr);
 
-    // Draw Right-Side 2-Column Action Button Bar (SharpCap Reference Image 3)
+    // Draw Right-Side 2-Column Action Button Bar (Theme-aware: Dark / Light / Night Red)
+    const QColor btnBaseBg(colors.surface2);
+    const QColor btnHoverBg(colors.hover);
+    const QColor btnIdleBorder(colors.border);
+    const QColor btnActiveBorder(colors.accent);
+    const QColor iconIdle(colors.text);
+    const QColor iconMuted(colors.muted);
+    const QColor iconSuccess(colors.success);
+    const QColor iconWarn(colors.warn);
+    const QColor iconInfo(colors.info);
+
     for (int i = 0; i < 6; ++i) {
         const QRectF br = button_rect(i);
         const bool is_hovered = (hovered_btn_ == i);
@@ -509,26 +694,26 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
         else if (i == 2) is_active = auto_stretch_;
         else if (i == 3) is_active = log_scale_;
 
-        QColor bg = is_hovered ? QColor("#334155") : QColor("#1E293B");
-        QColor border = is_active ? QColor("#38BDF8") : QColor("#475569");
+        QColor bg = is_hovered ? btnHoverBg : btnBaseBg;
+        QColor border = is_active ? btnActiveBorder : btnIdleBorder;
         if (i == 0 && stretch_enabled_) {
-            border = QColor("#22C55E");
+            border = iconSuccess;
         }
         p.fillRect(br, bg);
-        p.setPen(QPen(border, is_active ? 1.4 : 1.0));
+        p.setPen(QPen(border, is_active ? 1.3 : 1.0));
         p.drawRect(br);
 
         const QPointF c = br.center();
         if (i == 0) {
             // Power / Stretch Enable icon: Circle with vertical bar
-            const QColor pCol = stretch_enabled_ ? QColor("#22C55E") : QColor("#94A3B8");
+            const QColor pCol = stretch_enabled_ ? iconSuccess : iconMuted;
             p.setPen(QPen(pCol, 1.8));
             p.setBrush(Qt::NoBrush);
             p.drawEllipse(c, 5.5, 5.5);
             p.drawLine(QPointF(c.x(), c.y() - 3.5), QPointF(c.x(), c.y() + 3.5));
         } else if (i == 1) {
             // Invert icon: Half-filled circle
-            const QColor iCol = invert_enabled_ ? QColor("#FACC15") : QColor("#E2E8F0");
+            const QColor iCol = invert_enabled_ ? iconWarn : iconIdle;
             p.setPen(QPen(iCol, 1.4));
             p.setBrush(Qt::NoBrush);
             p.drawEllipse(c, 5.5, 5.5);
@@ -539,7 +724,7 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
             p.fillPath(halfPath, iCol);
         } else if (i == 2) {
             // Auto-Stretch Lightning icon
-            const QColor aCol = auto_stretch_ ? QColor("#FACC15") : QColor("#E2E8F0");
+            const QColor aCol = auto_stretch_ ? iconWarn : iconIdle;
             QPainterPath bolt;
             bolt.moveTo(c.x() + 1.0, c.y() - 6.0);
             bolt.lineTo(c.x() - 4.0, c.y() + 0.5);
@@ -553,7 +738,7 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
             p.drawPath(bolt);
         } else if (i == 3) {
             // Log Scale / Padlock icon
-            const QColor lCol = log_scale_ ? QColor("#38BDF8") : QColor("#94A3B8");
+            const QColor lCol = log_scale_ ? iconInfo : iconMuted;
             p.setPen(QPen(lCol, 1.4));
             p.setBrush(Qt::NoBrush);
             QRectF body(c.x() - 4.5, c.y() - 0.5, 9.0, 6.5);
@@ -562,7 +747,7 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
             p.drawPoint(QPointF(c.x(), c.y() + 2.5));
         } else if (i == 4) {
             // Reset circular arrow icon
-            p.setPen(QPen(QColor("#E2E8F0"), 1.6));
+            p.setPen(QPen(iconIdle, 1.6));
             p.setBrush(Qt::NoBrush);
             p.drawArc(QRectF(c.x() - 5.0, c.y() - 5.0, 10.0, 10.0), 45 * 16, 270 * 16);
             QPainterPath arrow;
@@ -570,10 +755,10 @@ void HistogramWidget::paintEvent(QPaintEvent*) {
             arrow.lineTo(c.x() - 6.0, c.y() - 1.0);
             arrow.lineTo(c.x() - 1.5, c.y() - 1.0);
             arrow.closeSubpath();
-            p.fillPath(arrow, QColor("#E2E8F0"));
+            p.fillPath(arrow, iconIdle);
         } else if (i == 5) {
             // Save / Quick Capture floppy disk icon
-            const QColor sCol("#3B82F6");
+            const QColor sCol = iconInfo;
             p.setPen(QPen(sCol, 1.3));
             p.setBrush(Qt::NoBrush);
             QRectF disk(c.x() - 5.0, c.y() - 5.0, 10.0, 10.0);

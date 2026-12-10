@@ -145,9 +145,11 @@ Histogram ImageStretcher::compute_histogram(const uint16_t* px, int width, int h
     uint16_t min_v = 65535;
     uint16_t max_v = 0;
     double sum = 0.0;
+    uint64_t sat_counts[3] = {0, 0, 0};
 
     if (channels >= 3) {
         const int ch = channels;
+        h.is_color = true;
         h.total_pixels = num_px;
         for (size_t p = 0; p < num_px; ++p) {
             const size_t base = p * ch;
@@ -157,6 +159,9 @@ Histogram ImageStretcher::compute_histogram(const uint16_t* px, int width, int h
             ++h.bins256_r[r >> 8];
             ++h.bins256_g[g >> 8];
             ++h.bins256_b[b >> 8];
+            if (r >= 65280u) ++sat_counts[0];
+            if (g >= 65280u) ++sat_counts[1];
+            if (b >= 65280u) ++sat_counts[2];
 
             // Compute Rec.601 16-bit luminance so RGB channels don't distort combined stats
             const uint16_t lum = static_cast<uint16_t>(
@@ -170,17 +175,56 @@ Histogram ImageStretcher::compute_histogram(const uint16_t* px, int width, int h
             ++h.bins256[lum >> 8];
         }
     } else {
+        h.is_color = false;
         for (size_t i = 0; i < count; ++i) {
             const uint16_t val = px[i];
             min_v = std::min(min_v, val);
             max_v = std::max(max_v, val);
             sum += val;
+            if (val >= 65280u) ++sat_counts[0];
             ++h.bins65k[val];
             ++h.bins256[val >> 8];
         }
         h.bins256_r = h.bins256;
         h.bins256_g = h.bins256;
         h.bins256_b = h.bins256;
+        sat_counts[1] = sat_counts[0];
+        sat_counts[2] = sat_counts[0];
+    }
+
+    auto find_peak_pct = [](const std::array<uint32_t, 256>& bins) -> float {
+        size_t best_i = 0;
+        uint32_t best_v = 0;
+        for (size_t i = 1; i < 255; ++i) {
+            if (bins[i] > best_v) {
+                best_v = bins[i];
+                best_i = i;
+            }
+        }
+        if (best_v == 0) {
+            for (size_t i = 0; i < 256; ++i) {
+                if (bins[i] >= best_v) {
+                    best_v = bins[i];
+                    best_i = i;
+                }
+            }
+        }
+        return static_cast<float>(best_i) * (100.0f / 255.0f);
+    };
+
+    const double inv_total_pct = 100.0 / static_cast<double>(std::max<uint64_t>(1, h.total_pixels));
+    if (h.is_color) {
+        h.channel_peak_pct[0] = find_peak_pct(h.bins256_r);
+        h.channel_peak_pct[1] = find_peak_pct(h.bins256_g);
+        h.channel_peak_pct[2] = find_peak_pct(h.bins256_b);
+        for (int c = 0; c < 3; ++c) {
+            h.channel_clip_pct[c] = static_cast<float>(static_cast<double>(sat_counts[c]) * inv_total_pct);
+        }
+    } else {
+        const float lp = find_peak_pct(h.bins256);
+        const float lc = static_cast<float>(static_cast<double>(sat_counts[0]) * inv_total_pct);
+        h.channel_peak_pct = {lp, lp, lp};
+        h.channel_clip_pct = {lc, lc, lc};
     }
 
     h.min_val = min_v;
@@ -630,34 +674,38 @@ std::vector<uint8_t> ImageStretcher::convert_to_preview_8bit(
             }
         }
 
-        // 3. Horizontal CMOS Banding Suppression (0..100)
+        // 3. Horizontal CMOS/CCD Banding Suppression (0..100) - computed independently per channel to prevent RGB color cast
         if (config_.banding_suppression > 0 && h >= 8) {
             const float strength = std::clamp(config_.banding_suppression / 100.0f, 0.0f, 1.0f);
-            std::vector<float> row_means(h, 0.0f);
+            std::vector<float> row_means(static_cast<size_t>(h) * static_cast<size_t>(ch), 0.0f);
             for (int y = 0; y < h; ++y) {
-                double sum = 0.0;
-                const size_t row_start = static_cast<size_t>(y) * w * ch;
-                const size_t row_elems = static_cast<size_t>(w) * ch;
-                for (size_t i = 0; i < row_elems; ++i) {
-                    sum += work16[row_start + i];
+                const size_t row_px_start = static_cast<size_t>(y) * static_cast<size_t>(w) * static_cast<size_t>(ch);
+                for (int c_idx = 0; c_idx < ch; ++c_idx) {
+                    double sum = 0.0;
+                    for (int x = 0; x < w; ++x) {
+                        sum += work16[row_px_start + static_cast<size_t>(x) * static_cast<size_t>(ch) + c_idx];
+                    }
+                    row_means[static_cast<size_t>(y) * static_cast<size_t>(ch) + c_idx] =
+                        static_cast<float>(sum / static_cast<double>(std::max(1, w)));
                 }
-                row_means[y] = static_cast<float>(sum / std::max<size_t>(1, row_elems));
             }
             for (int y = 0; y < h; ++y) {
-                float local_sum = 0.0f;
-                int local_cnt = 0;
-                for (int dy = -6; dy <= 6; ++dy) {
-                    const int ny = std::clamp(y + dy, 0, h - 1);
-                    local_sum += row_means[ny];
-                    ++local_cnt;
-                }
-                const float local_avg = local_sum / local_cnt;
-                const float delta = (row_means[y] - local_avg) * strength;
-                const size_t row_start = static_cast<size_t>(y) * w * ch;
-                const size_t row_elems = static_cast<size_t>(w) * ch;
-                for (size_t i = 0; i < row_elems; ++i) {
-                    const float v = static_cast<float>(work16[row_start + i]) - delta;
-                    work16[row_start + i] = static_cast<uint16_t>(std::clamp(v, 0.0f, 65535.0f));
+                const size_t row_px_start = static_cast<size_t>(y) * static_cast<size_t>(w) * static_cast<size_t>(ch);
+                for (int c_idx = 0; c_idx < ch; ++c_idx) {
+                    float local_sum = 0.0f;
+                    int local_cnt = 0;
+                    for (int dy = -6; dy <= 6; ++dy) {
+                        const int ny = std::clamp(y + dy, 0, h - 1);
+                        local_sum += row_means[static_cast<size_t>(ny) * static_cast<size_t>(ch) + c_idx];
+                        ++local_cnt;
+                    }
+                    const float local_avg = local_sum / static_cast<float>(local_cnt);
+                    const float delta = (row_means[static_cast<size_t>(y) * static_cast<size_t>(ch) + c_idx] - local_avg) * strength;
+                    for (int x = 0; x < w; ++x) {
+                        const size_t idx = row_px_start + static_cast<size_t>(x) * static_cast<size_t>(ch) + c_idx;
+                        const float v = static_cast<float>(work16[idx]) - delta;
+                        work16[idx] = static_cast<uint16_t>(std::clamp(v, 0.0f, 65535.0f));
+                    }
                 }
             }
         }
@@ -792,6 +840,7 @@ std::vector<uint8_t> ImageStretcher::convert_to_preview_8bit(
             active_ch[c] = ChannelStretch{0.0f, 65535.0f, 0.5f, false};
         }
     }
+    last_unlinked_active_ = use_unlinked;
 
     const bool need_manual_gamma = !config_.auto_stretch && config_.stretch_enabled && (std::abs(manual_gamma - 1.0f) > 0.01f);
     const float inv_gamma = 1.0f / std::max(0.05f, manual_gamma);

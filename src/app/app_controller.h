@@ -62,6 +62,12 @@ struct PreviewData {
     float stretch_gamma{1.0f};
     bool stretch_enabled{true};
     bool timestamp_frames{false};
+    bool is_color_histogram{false};
+    bool stretch_unlinked_active{false};
+    std::array<float, 3> stretch_black_rgb{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> stretch_white_rgb{1.0f, 1.0f, 1.0f};
+    std::array<float, 3> hist_peak_pct{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> hist_clip_pct{0.0f, 0.0f, 0.0f};
 };
 
 struct SystemStatus {

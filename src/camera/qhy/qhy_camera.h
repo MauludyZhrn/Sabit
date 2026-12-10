@@ -100,6 +100,14 @@ private:
     uint32_t roi_w_{1920};
     uint32_t roi_h_{1080};
 
+    // White balance hardware ranges queried via GetQHYCCDParamMinMaxStep
+    double wb_r_min_{0.0};
+    double wb_r_max_{100.0};
+    double wb_b_min_{0.0};
+    double wb_b_max_{100.0};
+    bool has_wb_r_range_{false};
+    bool has_wb_b_range_{false};
+
     // State & settings
     CameraCaps caps_{};
     CameraSettings active_settings_{};

@@ -398,9 +398,9 @@ uint16_t scale_to_u16(int32_t value, int32_t max_adu) {
     if (value <= 0) {
         return 0;
     }
-    if (max_adu > 0 && max_adu <= 255) {
-        int32_t clamped = std::min(value, max_adu);
-        return static_cast<uint16_t>((static_cast<int64_t>(clamped) * 65535) / max_adu);
+    if (max_adu > 0 && max_adu < 65535) {
+        const int32_t clamped = std::min(value, max_adu);
+        return static_cast<uint16_t>((static_cast<int64_t>(clamped) * 65535 + (max_adu / 2)) / max_adu);
     }
     return static_cast<uint16_t>(std::clamp<int32_t>(value, 0, 65535));
 }

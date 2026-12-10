@@ -13,7 +13,7 @@
 #include <mutex>
 #include <thread>
 
-#define SABIT_CURRENT_VERSION "1.2.6"
+#define SABIT_CURRENT_VERSION "1.2.7"
 
 namespace sabit::ui {
 

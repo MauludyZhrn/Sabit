@@ -75,12 +75,20 @@ private:
     double actual_fps_{0.0};
     double sensor_temp_c_{std::numeric_limits<double>::quiet_NaN()};
 
+    // Hardware WB bounds queried from ASIGetControlCaps (ZWO default 1..99)
+    long wb_r_min_{1};
+    long wb_r_max_{99};
+    long wb_b_min_{1};
+    long wb_b_max_{99};
+
     // ZWO Function Pointers
     typedef int (ASICAM_API *Fn_ASIGetNumOfConnectedCameras)();
     typedef ASI_ERROR_CODE (ASICAM_API *Fn_ASIGetCameraProperty)(ASI_CAMERA_INFO*, int);
     typedef ASI_ERROR_CODE (ASICAM_API *Fn_ASIOpenCamera)(int);
     typedef ASI_ERROR_CODE (ASICAM_API *Fn_ASIInitCamera)(int);
     typedef ASI_ERROR_CODE (ASICAM_API *Fn_ASICloseCamera)(int);
+    typedef ASI_ERROR_CODE (ASICAM_API *Fn_ASIGetNumOfControls)(int, int*);
+    typedef ASI_ERROR_CODE (ASICAM_API *Fn_ASIGetControlCaps)(int, int, ASI_CONTROL_CAPS*);
     typedef ASI_ERROR_CODE (ASICAM_API *Fn_ASIGetControlValue)(int, int, long*, ASI_BOOL*);
     typedef ASI_ERROR_CODE (ASICAM_API *Fn_ASISetControlValue)(int, int, long, ASI_BOOL);
     typedef ASI_ERROR_CODE (ASICAM_API *Fn_ASIGetROIFormat)(int, int*, int*, int*, ASI_IMG_TYPE*);
@@ -96,6 +104,8 @@ private:
     Fn_ASIOpenCamera               p_ASIOpenCamera{nullptr};
     Fn_ASIInitCamera               p_ASIInitCamera{nullptr};
     Fn_ASICloseCamera              p_ASICloseCamera{nullptr};
+    Fn_ASIGetNumOfControls         p_ASIGetNumOfControls{nullptr};
+    Fn_ASIGetControlCaps           p_ASIGetControlCaps{nullptr};
     Fn_ASIGetControlValue          p_ASIGetControlValue{nullptr};
     Fn_ASISetControlValue          p_ASISetControlValue{nullptr};
     Fn_ASIGetROIFormat             p_ASIGetROIFormat{nullptr};

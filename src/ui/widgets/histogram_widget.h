@@ -2,6 +2,7 @@
 #define SABIT_UI_HISTOGRAM_WIDGET_H
 
 #include <QWidget>
+#include <array>
 #include <vector>
 #include <cstdint>
 
@@ -17,7 +18,13 @@ public:
     void update_histogram_rgb(const std::vector<uint32_t>& bins_r,
                               const std::vector<uint32_t>& bins_g,
                               const std::vector<uint32_t>& bins_b,
-                              const std::vector<uint32_t>& bins_lum = {});
+                              const std::vector<uint32_t>& bins_lum = {},
+                              bool is_color = true);
+    void set_rgb_telemetry(const std::array<float, 3>& peak_pct,
+                           const std::array<float, 3>& clip_pct,
+                           bool unlinked_active,
+                           const std::array<float, 3>& black_rgb,
+                           const std::array<float, 3>& white_rgb);
     void set_stretch_points(double black_pt, double white_pt);
     void set_stretch_state(double black_pt, double white_pt, double gamma, bool enabled);
     void set_auto_stretch_active(bool active);
@@ -68,6 +75,12 @@ private:
     bool auto_stretch_{false};
     bool invert_enabled_{false};
     bool log_scale_{true};
+    bool is_color_{false};
+    bool unlinked_active_{false};
+    std::array<float, 3> peak_pct_{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> clip_pct_{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> black_rgb_{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> white_rgb_{1.0f, 1.0f, 1.0f};
 
     DragHandle active_drag_{DragHandle::None};
     int hovered_btn_{-1};

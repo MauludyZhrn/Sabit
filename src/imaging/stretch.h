@@ -28,6 +28,9 @@ struct Histogram {
     uint16_t median_val{0};
     double mad_val{0.0};                 // Median Absolute Deviation (robust sky noise estimator)
     uint64_t total_pixels{0};
+    bool is_color{false};                // True for 3-channel RGB frames, false for Mono
+    std::array<float, 3> channel_peak_pct{0.0f, 0.0f, 0.0f}; // Modal peak position (0..100%) per channel
+    std::array<float, 3> channel_clip_pct{0.0f, 0.0f, 0.0f}; // Saturated (>=65280) pixel percentage per channel
 };
 
 struct StretchConfig {
@@ -91,6 +94,25 @@ public:
     [[nodiscard]] float effective_gamma() const noexcept {
         if (!config_.stretch_enabled) return 1.0f;
         return config_.auto_stretch ? smooth_gamma_ : config_.gamma;
+    }
+    [[nodiscard]] bool is_unlinked_active() const noexcept {
+        return last_unlinked_active_;
+    }
+    [[nodiscard]] std::array<float, 3> effective_black_norm_rgb() const noexcept {
+        if (!config_.stretch_enabled) return {0.0f, 0.0f, 0.0f};
+        if (last_unlinked_active_) {
+            return {smooth_ch_[0].bp / 65535.0f, smooth_ch_[1].bp / 65535.0f, smooth_ch_[2].bp / 65535.0f};
+        }
+        const float b = effective_black_norm();
+        return {b, b, b};
+    }
+    [[nodiscard]] std::array<float, 3> effective_white_norm_rgb() const noexcept {
+        if (!config_.stretch_enabled) return {1.0f, 1.0f, 1.0f};
+        if (last_unlinked_active_) {
+            return {smooth_ch_[0].wp / 65535.0f, smooth_ch_[1].wp / 65535.0f, smooth_ch_[2].wp / 65535.0f};
+        }
+        const float w = effective_white_norm();
+        return {w, w, w};
     }
 
     /**
@@ -158,6 +180,7 @@ private:
     bool smooth_initialized_{false};
     AutoStretchMode last_auto_mode_{AutoStretchMode::StfHilal};
     bool last_unlinked_rgb_{true};
+    bool last_unlinked_active_{false};
     float ref_centroid_x_{-1.0f};
     float ref_centroid_y_{-1.0f};
     int last_stab_w_{0};

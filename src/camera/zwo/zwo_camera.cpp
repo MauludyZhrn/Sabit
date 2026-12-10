@@ -3,7 +3,9 @@
 #include "src/core/logger.h"
 #include <windows.h>
 #include <iostream>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 
@@ -61,6 +63,8 @@ bool ZwoCamera::load_sdk() {
     p_ASIOpenCamera = reinterpret_cast<Fn_ASIOpenCamera>(load_fn("ASIOpenCamera"));
     p_ASIInitCamera = reinterpret_cast<Fn_ASIInitCamera>(load_fn("ASIInitCamera"));
     p_ASICloseCamera = reinterpret_cast<Fn_ASICloseCamera>(load_fn("ASICloseCamera"));
+    p_ASIGetNumOfControls = reinterpret_cast<Fn_ASIGetNumOfControls>(load_fn("ASIGetNumOfControls"));
+    p_ASIGetControlCaps = reinterpret_cast<Fn_ASIGetControlCaps>(load_fn("ASIGetControlCaps"));
     p_ASIGetControlValue = reinterpret_cast<Fn_ASIGetControlValue>(load_fn("ASIGetControlValue"));
     p_ASISetControlValue = reinterpret_cast<Fn_ASISetControlValue>(load_fn("ASISetControlValue"));
     p_ASIGetROIFormat = reinterpret_cast<Fn_ASIGetROIFormat>(load_fn("ASIGetROIFormat"));
@@ -195,6 +199,27 @@ core::Result<CameraCaps> ZwoCamera::open(const CameraId& id) {
     caps_.capabilities.can_auto_gain = true;
     caps_.capabilities.can_crop_dslr_aspect = false;
 
+    // Query exact ASI_WB_R / ASI_WB_B hardware bounds if supported by SDK
+    wb_r_min_ = 1; wb_r_max_ = 99;
+    wb_b_min_ = 1; wb_b_max_ = 99;
+    if (caps_.is_color && p_ASIGetNumOfControls && p_ASIGetControlCaps) {
+        int num_ctrl = 0;
+        if (p_ASIGetNumOfControls(camera_id_, &num_ctrl) == ASI_SUCCESS && num_ctrl > 0) {
+            for (int c = 0; c < num_ctrl; ++c) {
+                ASI_CONTROL_CAPS cc{};
+                if (p_ASIGetControlCaps(camera_id_, c, &cc) == ASI_SUCCESS && cc.MaxValue > cc.MinValue) {
+                    if (cc.ControlType == ASI_WB_R) {
+                        wb_r_min_ = cc.MinValue;
+                        wb_r_max_ = cc.MaxValue;
+                    } else if (cc.ControlType == ASI_WB_B) {
+                        wb_b_min_ = cc.MinValue;
+                        wb_b_max_ = cc.MaxValue;
+                    }
+                }
+            }
+        }
+    }
+
     // Initial default settings
     active_settings_.exposure_us = 100000;
     active_settings_.gain = 100.0;
@@ -298,12 +323,20 @@ core::Result<CameraSettings> ZwoCamera::execute_apply_hardware(const CameraSetti
         p_ASISetControlValue(camera_id_, ASI_GAIN, static_cast<long>(g), gain_auto);
     }
 
-    // 2b. White Balance (Red & Blue)
+    // 2b. White Balance (Red & Blue) - map UI 0..100 safely into hardware bounds (default 1..99)
     if (req.wb_red.has_value()) {
-        p_ASISetControlValue(camera_id_, ASI_WB_R, static_cast<long>(*req.wb_red), ASI_FALSE);
+        const double pct = std::clamp(static_cast<double>(*req.wb_red), 0.0, 100.0) / 100.0;
+        const long hw_r = std::clamp<long>(
+            static_cast<long>(std::lround(static_cast<double>(wb_r_min_) + pct * static_cast<double>(wb_r_max_ - wb_r_min_))),
+            wb_r_min_, wb_r_max_);
+        p_ASISetControlValue(camera_id_, ASI_WB_R, hw_r, ASI_FALSE);
     }
     if (req.wb_blue.has_value()) {
-        p_ASISetControlValue(camera_id_, ASI_WB_B, static_cast<long>(*req.wb_blue), ASI_FALSE);
+        const double pct = std::clamp(static_cast<double>(*req.wb_blue), 0.0, 100.0) / 100.0;
+        const long hw_b = std::clamp<long>(
+            static_cast<long>(std::lround(static_cast<double>(wb_b_min_) + pct * static_cast<double>(wb_b_max_ - wb_b_min_))),
+            wb_b_min_, wb_b_max_);
+        p_ASISetControlValue(camera_id_, ASI_WB_B, hw_b, ASI_FALSE);
     }
 
     // 3. Binning & Bit depth (align width%8==0, height%2==0; pause video mode around SetROIFormat)

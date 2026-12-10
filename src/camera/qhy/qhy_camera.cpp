@@ -280,6 +280,18 @@ core::Result<CameraCaps> QhyCamera::open(const CameraId& id) {
             caps_.min_gain = min_v;
             caps_.max_gain = max_v;
         }
+        if (caps_.is_color) {
+            if (p_GetQHYCCDParamMinMaxStep(cam_handle_, QHY_CONTROL_WBR, &min_v, &max_v, &step_v) == QHYCCD_SUCCESS_CODE && max_v > min_v) {
+                wb_r_min_ = min_v;
+                wb_r_max_ = max_v;
+                has_wb_r_range_ = true;
+            }
+            if (p_GetQHYCCDParamMinMaxStep(cam_handle_, QHY_CONTROL_WBB, &min_v, &max_v, &step_v) == QHYCCD_SUCCESS_CODE && max_v > min_v) {
+                wb_b_min_ = min_v;
+                wb_b_max_ = max_v;
+                has_wb_b_range_ = true;
+            }
+        }
     }
 
     // Configure initial baseline parameters clamped to camera capabilities
@@ -403,13 +415,17 @@ core::Result<CameraSettings> QhyCamera::execute_apply_hardware(const CameraSetti
         active_settings_.gain = g;
     }
 
-    // 3. White Balance (Red & Blue)
+    // 3. White Balance (Red & Blue) - map UI 0..100 proportionally to camera native WB range
     if (req.wb_red.has_value() && p_SetQHYCCDParam) {
-        p_SetQHYCCDParam(cam_handle_, QHY_CONTROL_WBR, static_cast<double>(*req.wb_red));
+        const double pct = std::clamp(static_cast<double>(*req.wb_red), 0.0, 100.0) / 100.0;
+        const double hw_val = has_wb_r_range_ ? (wb_r_min_ + pct * (wb_r_max_ - wb_r_min_)) : static_cast<double>(*req.wb_red);
+        p_SetQHYCCDParam(cam_handle_, QHY_CONTROL_WBR, hw_val);
         active_settings_.wb_red = req.wb_red;
     }
     if (req.wb_blue.has_value() && p_SetQHYCCDParam) {
-        p_SetQHYCCDParam(cam_handle_, QHY_CONTROL_WBB, static_cast<double>(*req.wb_blue));
+        const double pct = std::clamp(static_cast<double>(*req.wb_blue), 0.0, 100.0) / 100.0;
+        const double hw_val = has_wb_b_range_ ? (wb_b_min_ + pct * (wb_b_max_ - wb_b_min_)) : static_cast<double>(*req.wb_blue);
+        p_SetQHYCCDParam(cam_handle_, QHY_CONTROL_WBB, hw_val);
         active_settings_.wb_blue = req.wb_blue;
     }
 

@@ -1308,12 +1308,18 @@ void AppController::processing_worker() {
             proc_frame.source_fps = frame.source_fps;
             std::memcpy(proc_frame.pixels.get(), frame.pixels.get(), frame.byte_size());
 
+            const int pre_debayer_channels = proc_frame.channels;
             calibration_.apply(proc_frame);
 
             // 3b. Demosaic one-shot-colour (Bayer) sensors so colour CCD/CMOS cameras
             // are previewed, stacked and recorded as RGB instead of a grey mosaic.
             if (imaging::needs_debayer(proc_frame)) {
                 proc_frame = imaging::debayer_bilinear(proc_frame);
+                // If user loaded a 3-channel RGB Master Dark/Flat FITS (e.g. recorded by Sabit),
+                // pre-debayer apply() skipped it due to channel mismatch (3 != 1); apply it now.
+                if (proc_frame.channels != pre_debayer_channels) {
+                    calibration_.apply(proc_frame);
+                }
             }
 
             // 4. Stacking pipeline
@@ -1352,6 +1358,12 @@ void AppController::processing_worker() {
                 preview.stretch_gamma = stretcher_.effective_gamma();
                 preview.stretch_enabled = scfg.stretch_enabled;
                 preview.timestamp_frames = scfg.timestamp_frames;
+                preview.is_color_histogram = hist.is_color;
+                preview.stretch_unlinked_active = stretcher_.is_unlinked_active();
+                preview.stretch_black_rgb = stretcher_.effective_black_norm_rgb();
+                preview.stretch_white_rgb = stretcher_.effective_white_norm_rgb();
+                preview.hist_peak_pct = hist.channel_peak_pct;
+                preview.hist_clip_pct = hist.channel_clip_pct;
             }
 
             // Cache latest raw and processed frames for calibration & non-destructive snapshot
