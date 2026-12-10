@@ -105,12 +105,15 @@ MainWindow::MainWindow(app::AppController& controller, QWidget* parent)
 
         // Register 2-color BBox & Alt/Az annotated image writer for AI Auto-Capture (runs on worker thread on QImage)
         controller_.set_ai_annotated_image_writer(
-            [](const std::string& filepath,
+            [alive](const std::string& filepath,
                const std::string& format,
                const std::vector<uint8_t>& rgb8,
                int width,
                int height,
                const std::vector<detect::Detection>& detections) -> bool {
+                if (!alive || !alive->load() || QCoreApplication::instance() == nullptr) {
+                    return false;
+                }
                 if (width <= 0 || height <= 0 ||
                     rgb8.size() < static_cast<size_t>(width) * static_cast<size_t>(height) * 3u) {
                     return false;
@@ -797,7 +800,7 @@ void MainWindow::create_toolbars() {
     limit_val_spin_ = new QSpinBox(tb_container);
     limit_val_spin_->setRange(1, 100000);
     limit_val_spin_->setValue(100);
-    limit_val_spin_->setFixedSize(56, 26);
+    limit_val_spin_->setFixedSize(64, 26);
     limit_val_spin_->setAccessibleName(tr_str("limit_by"));
     limit_val_spin_->setToolTip(is_id ? "Target batas perekaman" : "Acquisition target limit value");
     connect(limit_val_spin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
@@ -923,39 +926,13 @@ void MainWindow::create_toolbars() {
     ai_conf_spin_->setSingleStep(0.05);
     ai_conf_spin_->setDecimals(2);
     ai_conf_spin_->setValue(0.30);
-    ai_conf_spin_->setFixedSize(56, 26);
+    ai_conf_spin_->setFixedSize(64, 26);
     ai_conf_spin_->setAccessibleName(tr_str("ai_conf"));
     ai_conf_spin_->setToolTip(is_id ? "Ambang Batas Kepercayaan AI (0.05 - 0.95)" : "AI Detection Confidence Threshold (0.05 - 0.95)");
     connect(ai_conf_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double val) {
         controller_.set_ai_conf_threshold(static_cast<float>(val));
     });
     hbox->addWidget(ai_conf_spin_, 0, Qt::AlignVCenter);
-
-    btn_ai_auto_cap_ = new QToolButton(tb_container);
-    btn_ai_auto_cap_->setIcon(themed_icon("camera.svg", colors.text, 14));
-    btn_ai_auto_cap_->setText(is_id ? "Auto-Cap" : "Auto-Cap");
-    btn_ai_auto_cap_->setCheckable(true);
-    btn_ai_auto_cap_->setChecked(false);
-    btn_ai_auto_cap_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    btn_ai_auto_cap_->setCursor(Qt::PointingHandCursor);
-    btn_ai_auto_cap_->setFixedHeight(26);
-    btn_ai_auto_cap_->setToolTip(is_id
-        ? "Auto-Capture saat Bounding Box AI mendeteksi objek\nAtur format (PNG/JPG/FITS/Dual) & cooldown di File -> Settings -> Hardware & AI"
-        : "Auto-Capture frame when AI Bounding Box detects an object\nConfigure format (PNG/JPG/FITS/Dual) & cooldown in File -> Settings -> Hardware & AI");
-    connect(btn_ai_auto_cap_, &QToolButton::toggled, this, [this](bool checked) {
-        controller_.set_ai_auto_capture_enabled(checked);
-        save_persisted_settings();
-        if (video_widget_) {
-            bool is_id_ac = (Translator::instance().language() == Language::Indonesian);
-            auto cfg = controller_.ai_auto_capture_config();
-            video_widget_->show_toast(checked
-                ? QString(is_id_ac ? "AI Auto-Capture AKTIF (%1, jeda %2 dtk)" : "AI Auto-Capture ON (%1, %2s cooldown)")
-                      .arg(QString::fromStdString(cfg.format).toUpper())
-                      .arg(cfg.cooldown_sec)
-                : QString(is_id_ac ? "AI Auto-Capture NONAKTIF" : "AI Auto-Capture OFF"));
-        }
-    });
-    hbox->addWidget(btn_ai_auto_cap_, 0, Qt::AlignVCenter);
 
     tb->addWidget(tb_container);
 }
@@ -1820,7 +1797,6 @@ void MainWindow::refresh_theme_icons() {
     if (btn_quick_capture_) btn_quick_capture_->setIcon(themed_icon("camera.svg", colors.text, 14));
     if (btn_reticle_) btn_reticle_->setIcon(themed_icon("reticle.svg", colors.text, 14));
     if (btn_grid_) btn_grid_->setIcon(themed_icon("grid.svg", colors.text, 14));
-    if (btn_ai_auto_cap_) btn_ai_auto_cap_->setIcon(themed_icon("camera.svg", colors.text, 14));
 
     for (auto* sec : {hist_sec_, eph_sec_, cam_exp_sec_, gain_wb_sec_, proc_sec_, mount_sec_, log_sec_}) {
         if (sec) sec->refresh_theme();
@@ -2471,11 +2447,6 @@ void MainWindow::load_persisted_settings() {
             if (ai_obj.contains("auto_capture_cooldown_sec")) ac_cfg.cooldown_sec = ai_obj["auto_capture_cooldown_sec"].toInt(3);
             if (ai_obj.contains("auto_capture_annotate_bbox")) ac_cfg.annotate_bbox = ai_obj["auto_capture_annotate_bbox"].toBool(true);
             controller_.set_ai_auto_capture_config(ac_cfg);
-            if (btn_ai_auto_cap_) {
-                btn_ai_auto_cap_->blockSignals(true);
-                btn_ai_auto_cap_->setChecked(ac_cfg.enabled);
-                btn_ai_auto_cap_->blockSignals(false);
-            }
         }
     }
 
@@ -2700,13 +2671,7 @@ void MainWindow::on_open_settings_clicked() {
         Translator::instance().set_language(dlg.selected_language());
         controller_.set_observer_site(dlg.selected_site());
         controller_.set_optics_config(dlg.selected_optics_config());
-        auto ac_cfg = dlg.selected_ai_auto_capture_config();
-        controller_.set_ai_auto_capture_config(ac_cfg);
-        if (btn_ai_auto_cap_) {
-            btn_ai_auto_cap_->blockSignals(true);
-            btn_ai_auto_cap_->setChecked(ac_cfg.enabled);
-            btn_ai_auto_cap_->blockSignals(false);
-        }
+        controller_.set_ai_auto_capture_config(dlg.selected_ai_auto_capture_config());
 
         const QString sel_model = dlg.selected_ai_model();
         if (!sel_model.isEmpty() && sel_model.toStdString() != controller_.active_ai_profile().id) {
@@ -2761,7 +2726,7 @@ void MainWindow::on_about_clicked() {
     if (is_id) {
         QMessageBox::about(this, "Tentang Sabit",
             "<h3>Sabit \xe2\x80\x94 Presisi Otomatis Pengamatan Hilal</h3>"
-            "<p><b>Versi 1.2.8</b> (Native C++20 / Qt 6.8)</p>"
+            "<p><b>Versi 1.2.9</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Aplikasi observasi dan pembuktian rukyatul hilal terintegrasi dengan pemrosesan citra 16-bit, "
             "<i>plate solving</i> astrometri bintang, kontrol <b>ASCOM Telescope Mount</b>, kalkulasi astronomi toposentrik presisi, "
             "dan deteksi kecerdasan buatan (<i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i>) berkoordinat Alt/Az nyata.</p>"
@@ -2774,7 +2739,7 @@ void MainWindow::on_about_clicked() {
     } else {
         QMessageBox::about(this, "About Sabit",
             "<h3>Sabit \xe2\x80\x94 Automated Precision for Lunar Sighting</h3>"
-            "<p><b>Version 1.2.8</b> (Native C++20 / Qt 6.8)</p>"
+            "<p><b>Version 1.2.9</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Integrated lunar crescent (<i>hilal</i>) sighting application featuring 16-bit astronomical image processing, "
             "astrometric star plate solving, <b>ASCOM Telescope Mount</b> integration, precision topocentric ephemeris calculations, "
             "and <i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i> AI detection with auditable Alt/Az telemetry.</p>"

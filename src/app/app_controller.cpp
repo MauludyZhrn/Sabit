@@ -1158,9 +1158,17 @@ void AppController::ai_capture_worker() {
                     meta.extra_cards["AIMODEL"]  = best_det->ai_model.substr(0, 18);
                     meta.extra_cards["AICONF"]   = fmt_num(static_cast<double>(best_det->confidence), 4);
                     char bbox_buf[32];
+                    float fits_bx = best_det->x;
+                    float fits_by = best_det->y;
+                    if (scfg.flip_mode == 1 || scfg.flip_mode == 3) {
+                        fits_bx = static_cast<float>(sci_frame.width) - fits_bx - best_det->width;
+                    }
+                    if (scfg.flip_mode == 2 || scfg.flip_mode == 3) {
+                        fits_by = static_cast<float>(sci_frame.height) - fits_by - best_det->height;
+                    }
                     std::snprintf(bbox_buf, sizeof(bbox_buf), "%d,%d,%d,%d",
-                        static_cast<int>(std::lround(best_det->x)),
-                        static_cast<int>(std::lround(best_det->y)),
+                        static_cast<int>(std::lround(fits_bx)),
+                        static_cast<int>(std::lround(fits_by)),
                         static_cast<int>(std::lround(best_det->width)),
                         static_cast<int>(std::lround(best_det->height)));
                     meta.extra_cards["AIBBOX"] = std::string(bbox_buf).substr(0, 18);

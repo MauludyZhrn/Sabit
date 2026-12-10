@@ -10,6 +10,7 @@
 #include <QLabel>
 #include <QLocale>
 #include <QMessageBox>
+#include <QScrollArea>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <thread>
@@ -298,16 +299,19 @@ SettingsDialog::SettingsDialog(
     tabs_->addTab(astro_tab, is_id ? "Kriteria Astro" : "Astro Criteria");
 
     // =========================================================================
-    // TAB 5: Hardware & AI
+    // TAB 5: Hardware & AI (scrollable to prevent vertical clipping)
     // =========================================================================
-    auto* hw_tab = new QWidget(this);
+    auto* hw_scroll = new QScrollArea(this);
+    hw_scroll->setWidgetResizable(true);
+    hw_scroll->setFrameShape(QFrame::NoFrame);
+    auto* hw_tab = new QWidget(hw_scroll);
     auto* hw_layout = new QVBoxLayout(hw_tab);
-    hw_layout->setContentsMargins(18, 18, 18, 18);
-    hw_layout->setSpacing(12);
+    hw_layout->setContentsMargins(18, 14, 18, 14);
+    hw_layout->setSpacing(10);
 
     auto* hw_form = new QFormLayout();
     hw_form->setHorizontalSpacing(18);
-    hw_form->setVerticalSpacing(10);
+    hw_form->setVerticalSpacing(8);
 
     align_mode_combo_ = new QComboBox(hw_tab);
     align_mode_combo_->setFixedWidth(280);
@@ -464,6 +468,18 @@ SettingsDialog::SettingsDialog(
     hw_layout->addWidget(ai_auto_cap_check_);
     hw_layout->addWidget(ai_auto_cap_bbox_check_);
 
+    auto sync_auto_cap_ui = [this]() {
+        const bool en = ai_auto_cap_check_ && ai_auto_cap_check_->isChecked();
+        if (ai_auto_cap_fmt_combo_) ai_auto_cap_fmt_combo_->setEnabled(en);
+        if (ai_auto_cap_cooldown_spin_) ai_auto_cap_cooldown_spin_->setEnabled(en);
+        const QString fmt = ai_auto_cap_fmt_combo_ ? ai_auto_cap_fmt_combo_->currentData().toString() : QString("png");
+        const bool has_visual = (fmt == "png" || fmt == "jpg" || fmt == "dual");
+        if (ai_auto_cap_bbox_check_) ai_auto_cap_bbox_check_->setEnabled(en && has_visual);
+    };
+    sync_auto_cap_ui();
+    connect(ai_auto_cap_check_, &QCheckBox::toggled, this, [sync_auto_cap_ui](bool) { sync_auto_cap_ui(); });
+    connect(ai_auto_cap_fmt_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [sync_auto_cap_ui](int) { sync_auto_cap_ui(); });
+
     auto_align_check_ = new QCheckBox(
         is_id ? "Selaraskan pergeseran citra otomatis selama Live Stacking (Phase Correlation)"
               : "Automatically align drifting frames during Live Stacking (Phase Correlation)",
@@ -472,7 +488,8 @@ SettingsDialog::SettingsDialog(
     hw_layout->addWidget(auto_align_check_);
     hw_layout->addStretch(1);
 
-    tabs_->addTab(hw_tab, "Hardware & AI");
+    hw_scroll->setWidget(hw_tab);
+    tabs_->addTab(hw_scroll, "Hardware & AI");
 
     // =========================================================================
     // TAB 6: Saving Filenames

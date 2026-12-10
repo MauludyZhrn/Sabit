@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(Sabit
-    VERSION 1.2.8
+    VERSION 1.2.9
     DESCRIPTION "High-performance native Hilal live-view, processing, and detection application"
     LANGUAGES C CXX
 )
