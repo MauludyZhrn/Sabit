@@ -46,15 +46,37 @@ void VideoWidget::update_frame(const std::vector<uint8_t>& rgb_data, int width, 
     ).copy();
 
     pixmap_item_->setPixmap(QPixmap::fromImage(current_image_));
-    scene_->setSceneRect(0, 0, width, height);
 
-    if (was_null || size_changed || zoom_factor_ <= 0.0) {
-        apply_fit();
+    if (was_null || size_changed) {
+        scene_->setSceneRect(0, 0, width, height);
+        if (zoom_factor_ <= 0.0) {
+            apply_fit();
+        }
     }
     viewport()->update();
 }
 
 void VideoWidget::update_detections(const std::vector<detect::Detection>& detections) {
+    if (detections_.empty() && detections.empty()) {
+        return;
+    }
+    if (detections_.size() == detections.size()) {
+        bool same = true;
+        for (size_t i = 0; i < detections_.size(); ++i) {
+            const auto& a = detections_[i];
+            const auto& b = detections[i];
+            if (std::abs(a.x - b.x) > 0.25f || std::abs(a.y - b.y) > 0.25f ||
+                std::abs(a.width - b.width) > 0.25f || std::abs(a.height - b.height) > 0.25f ||
+                std::abs(a.confidence - b.confidence) > 0.001f ||
+                a.label != b.label || a.coord_source != b.coord_source) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            return;
+        }
+    }
     detections_ = detections;
     viewport()->update();
 }

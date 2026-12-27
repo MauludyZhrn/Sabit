@@ -220,6 +220,7 @@ public:
 
     // Preview UI & Status
     [[nodiscard]] uint64_t preview_version() const { return preview_slot_.version(); }
+    std::shared_ptr<const PreviewData> get_latest_preview_shared();
     std::optional<PreviewData> get_latest_preview();
     [[nodiscard]] std::optional<core::Frame> latest_raw_frame() const;
     SystemStatus get_system_status();
@@ -306,18 +307,15 @@ private:
     std::chrono::steady_clock::time_point last_frame_accept_time_{};
 
     // Threading & Pipeline Slots
-    core::LatestSlot<PreviewData> preview_slot_;
-    core::RingBuffer<core::Frame> record_ring_buffer_{64}; // Bounded drop-oldest buffer (prevents OOM on high-res sensors)
+    core::LatestSlot<std::shared_ptr<const PreviewData>> preview_slot_;
+    core::RingBuffer<core::Frame> record_ring_buffer_{64, 512ULL * 1024ULL * 1024ULL}; // Bounded 64-frame / 512 MB drop-oldest buffer
 
     // Snapshot cache for non-destructive single-frame capture during active recording
     mutable std::mutex snapshot_mutex_;
     core::Frame last_raw_frame_;
     core::Frame last_proc_frame_;
     int last_proc_flip_mode_{0};
-    std::vector<uint8_t> last_vis_pixels_;
-    int last_vis_width_{0};
-    int last_vis_height_{0};
-    int last_vis_channels_{0};
+    std::shared_ptr<const PreviewData> last_preview_snap_;
 
     // Threads
     std::thread processing_thread_;
@@ -380,6 +378,9 @@ private:
     std::condition_variable writer_close_cv_;
     bool writer_close_requested_{false};
     std::mutex capture_meta_mutex_;
+    std::ofstream capture_meta_stream_;
+    std::string capture_meta_path_;
+    uint32_t capture_meta_unflushed_{0};
 
     // Astronomi & Kalibrasi Optik
     mutable std::mutex astro_mutex_;

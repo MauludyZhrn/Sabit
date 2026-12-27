@@ -60,7 +60,16 @@ private:
         std::shared_ptr<std::promise<core::Result<CameraSettings>>> promise;
     };
 
-    void camera_worker_loop(std::shared_ptr<std::promise<core::Result<CameraCaps>>> open_promise);
+    struct OpenCancelGate {
+        std::mutex mtx;
+        bool cancelled{false};
+        bool attached{false};
+    };
+
+    void camera_worker_loop(
+        std::shared_ptr<std::promise<core::Result<CameraCaps>>> open_promise,
+        std::shared_ptr<OpenCancelGate> cancel_gate,
+        std::string pid_copy);
     core::Result<CameraSettings> execute_apply_com(void* disp_ptr, const CameraSettings& req);
 
     std::string prog_id_;
@@ -68,7 +77,7 @@ private:
 
     CameraCaps caps_{};
     CameraSettings active_settings_{};
-    bool is_open_{false};
+    std::atomic<bool> is_open_{false};
     bool can_abort_exposure_{false};
     bool uses_gain_index_{false};
     bool is_dslr_raw_mode_{false};

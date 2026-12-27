@@ -330,6 +330,8 @@ core::Result<void> AscomMount::show_driver_setup(const std::string& prog_id) {
 core::Result<MountCapabilities> AscomMount::connect(const MountId& id, const astro::Site& site) {
     disconnect();
 
+    std::string pid_copy;
+    std::string disp_name_copy;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         prog_id_ = id.id;
@@ -342,14 +344,18 @@ core::Result<MountCapabilities> AscomMount::connect(const MountId& id, const ast
         telemetry_ = MountTelemetry{};
         telemetry_.driver_id = prog_id_;
         telemetry_.mount_name = display_name_;
+        pid_copy = prog_id_;
+        disp_name_copy = display_name_;
     }
 
     auto open_promise = std::make_shared<std::promise<core::Result<MountCapabilities>>>();
     auto open_future = open_promise->get_future();
+    auto cancel_gate = std::make_shared<OpenCancelGate>();
 
     worker_running_.store(true);
     connected_.store(false);
-    worker_thread_ = std::thread(&AscomMount::mount_worker_loop, this, open_promise);
+    worker_thread_ = std::thread(
+        &AscomMount::mount_worker_loop, this, open_promise, cancel_gate, pid_copy, disp_name_copy, site);
 
     auto start_wait = std::chrono::steady_clock::now();
     while (open_future.wait_for(std::chrono::milliseconds(15)) != std::future_status::ready) {
@@ -357,13 +363,24 @@ core::Result<MountCapabilities> AscomMount::connect(const MountId& id, const ast
         auto elapsed_s = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - start_wait).count();
         if (elapsed_s >= 15) {
+            bool was_attached = false;
+            {
+                std::lock_guard<std::mutex> glk(cancel_gate->mtx);
+                cancel_gate->cancelled = true;
+                was_attached = cancel_gate->attached;
+            }
             worker_running_.store(false);
             if (worker_thread_.joinable()) {
-                worker_thread_.detach();
+                if (was_attached) {
+                    worker_thread_.join();
+                } else {
+                    // Worker has not yet attached to `this` and will exit cleanly without touching `this`
+                    worker_thread_.detach();
+                }
             }
             return core::Result<MountCapabilities>::err(
                 core::ErrorCode::Timeout,
-                "ASCOM Telescope connection timed out: " + prog_id_
+                "ASCOM Telescope connection timed out: " + pid_copy
             );
         }
     }
@@ -385,7 +402,8 @@ void AscomMount::disconnect() {
     if (worker_thread_.joinable()) {
         worker_thread_.join();
     }
-    if (connected_.exchange(false)) {
+    connected_.store(false);
+    if (counted_in_global_.exchange(false)) {
         g_connected_ascom_mounts.fetch_sub(1);
     }
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -509,27 +527,31 @@ core::Result<void> AscomMount::set_park(bool park) {
     return enqueue_command(std::move(cmd), 8000);
 }
 
-void AscomMount::mount_worker_loop(std::shared_ptr<std::promise<core::Result<MountCapabilities>>> open_promise) {
+void AscomMount::mount_worker_loop(
+    std::shared_ptr<std::promise<core::Result<MountCapabilities>>> open_promise,
+    std::shared_ptr<OpenCancelGate> cancel_gate,
+    std::string pid,
+    std::string disp_name,
+    astro::Site cur_site) {
+    // NOTE: Do NOT touch `this` until `cancel_gate->attached` is acquired, so a 15s connect() timeout can safely detach.
     HRESULT hr_init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     const bool should_uninit = SUCCEEDED(hr_init);
 
-    std::string pid;
-    std::string disp_name;
-    astro::Site cur_site;
-    {
-        std::lock_guard<std::mutex> lk(state_mutex_);
-        pid = prog_id_;
-        disp_name = display_name_;
-        cur_site = site_;
-    }
+    auto is_cancelled = [&]() -> bool {
+        if (!cancel_gate) return false;
+        std::lock_guard<std::mutex> glk(cancel_gate->mtx);
+        return cancel_gate->cancelled;
+    };
 
     CLSID clsid{};
     std::wstring w_prog_id = utf8_to_wide(pid);
     if (FAILED(CLSIDFromProgID(w_prog_id.c_str(), &clsid))) {
-        open_promise->set_value(core::Result<MountCapabilities>::err(
-            core::ErrorCode::DriverMissing,
-            "ASCOM Telescope driver not registered: " + pid
-        ));
+        if (!is_cancelled() && open_promise) {
+            open_promise->set_value(core::Result<MountCapabilities>::err(
+                core::ErrorCode::DriverMissing,
+                "ASCOM Telescope driver not registered: " + pid
+            ));
+        }
         if (should_uninit) CoUninitialize();
         return;
     }
@@ -540,11 +562,13 @@ void AscomMount::mount_worker_loop(std::shared_ptr<std::promise<core::Result<Mou
         IID_IDispatch, reinterpret_cast<void**>(&disp));
     pump_sta_messages();
     if (FAILED(hr) || !disp) {
-        open_promise->set_value(core::Result<MountCapabilities>::err(
-            core::ErrorCode::HardwareError,
-            "Failed to instantiate ASCOM Telescope COM driver: " + pid +
-            " (ensure driver matches 64-bit or runs via ASCOM LocalServer / Device Hub)"
-        ));
+        if (!is_cancelled() && open_promise) {
+            open_promise->set_value(core::Result<MountCapabilities>::err(
+                core::ErrorCode::HardwareError,
+                "Failed to instantiate ASCOM Telescope COM driver: " + pid +
+                " (ensure driver matches 64-bit or runs via ASCOM LocalServer / Device Hub)"
+            ));
+        }
         if (should_uninit) CoUninitialize();
         return;
     }
@@ -553,12 +577,27 @@ void AscomMount::mount_worker_loop(std::shared_ptr<std::promise<core::Result<Mou
     pump_sta_messages();
     if (FAILED(hr) || !com_get_bool(disp, L"Connected", false)) {
         disp->Release();
-        open_promise->set_value(core::Result<MountCapabilities>::err(
-            core::ErrorCode::HardwareError,
-            "ASCOM Telescope failed to connect (check COM port / mount power / ASCOM SetupDialog): " + pid
-        ));
+        if (!is_cancelled() && open_promise) {
+            open_promise->set_value(core::Result<MountCapabilities>::err(
+                core::ErrorCode::HardwareError,
+                "ASCOM Telescope failed to connect (check COM port / mount power / ASCOM SetupDialog): " + pid
+            ));
+        }
         if (should_uninit) CoUninitialize();
         return;
+    }
+
+    // Atomically attach to `this` — if connect() timed out, tear down COM locally without touching `this`!
+    if (cancel_gate) {
+        std::lock_guard<std::mutex> glk(cancel_gate->mtx);
+        if (cancel_gate->cancelled) {
+            com_put_bool(disp, L"Connected", false);
+            pump_sta_messages();
+            disp->Release();
+            if (should_uninit) CoUninitialize();
+            return;
+        }
+        cancel_gate->attached = true;
     }
 
     // Best-effort site synchronization (ignore if mount hand-controller manages site read-only)
@@ -608,6 +647,9 @@ void AscomMount::mount_worker_loop(std::shared_ptr<std::promise<core::Result<Mou
         const bool is_hw_connected = com_get_bool(disp, L"Connected", false);
         if (!is_hw_connected) {
             connected_.store(false);
+            if (counted_in_global_.exchange(false)) {
+                g_connected_ascom_mounts.fetch_sub(1);
+            }
             MountTelemetry t{};
             t.connected = false;
             t.driver_id = pid;
@@ -684,7 +726,9 @@ void AscomMount::mount_worker_loop(std::shared_ptr<std::promise<core::Result<Mou
     poll_once();
 
     connected_.store(true);
-    g_connected_ascom_mounts.fetch_add(1);
+    if (!counted_in_global_.exchange(true)) {
+        g_connected_ascom_mounts.fetch_add(1);
+    }
 
     if (caps.is_st4_or_guider_only) {
         SABIT_LOG_WARN("[Mount] Connected ASCOM driver appears ST4/Guider-only (no pointing coordinates): ", caps.driver_name);

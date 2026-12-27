@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <sstream>
 #include <cstring>
+#include "src/core/utf8_path.h"
 
 namespace sabit::detect {
 
@@ -74,7 +75,7 @@ public:
     }
 
     static std::string file_sha256(const std::string& filepath) {
-        std::ifstream file(filepath, std::ios::binary);
+        std::ifstream file(core::utf8_to_path(filepath), std::ios::binary);
         if (!file.is_open()) return "";
 
         Sha256 ctx;

@@ -1,4 +1,5 @@
 #include "src/app/app_controller.h"
+#include "src/core/utf8_path.h"
 #include "src/core/logger.h"
 #include "src/imaging/io/fits_writer.h"
 #include "src/imaging/io/image_writer.h"
@@ -98,7 +99,7 @@ void AppController::update_power_management(bool recording) {
 
 void AppController::check_disk_space() {
     try {
-        std::string cap_dir = captures_dir();
+        const std::filesystem::path cap_dir = core::utf8_to_path(captures_dir());
         std::error_code ec;
         if (!std::filesystem::exists(cap_dir, ec)) {
             std::filesystem::create_directories(cap_dir, ec);
@@ -428,10 +429,7 @@ void AppController::disconnect_camera_locked() {
         std::lock_guard<std::mutex> lock(snapshot_mutex_);
         last_raw_frame_ = core::Frame{};
         last_proc_frame_ = core::Frame{};
-        last_vis_pixels_.clear();
-        last_vis_width_ = 0;
-        last_vis_height_ = 0;
-        last_vis_channels_ = 0;
+        last_preview_snap_.reset();
     }
     preview_slot_.clear();
 }
@@ -815,9 +813,9 @@ void AppController::handle_ai_detection(const core::Frame& f, const detect::Dete
         if (!detection_logger_) {
             std::string csv_path = session_.is_active()
                 ? session_.get_detections_csv_filepath()
-                : (std::filesystem::path(captures_dir()) / "logs" / "detections.csv").string();
+                : core::path_to_utf8(core::utf8_to_path(captures_dir()) / "logs" / "detections.csv");
             std::error_code ec;
-            std::filesystem::create_directories(std::filesystem::path(csv_path).parent_path(), ec);
+            std::filesystem::create_directories(core::utf8_to_path(csv_path).parent_path(), ec);
             detection_logger_ = std::make_unique<detect::DetectionLogger>(csv_path);
         }
         if (detection_logger_) {
@@ -1004,14 +1002,14 @@ void AppController::ai_capture_worker() {
             // 2. Output folder: dedicated AIDetections/ subfolder
             std::filesystem::path out_dir;
             if (session_.is_active()) {
-                out_dir = std::filesystem::path(session_.info().folder_path) / "AIDetections";
+                out_dir = core::utf8_to_path(session_.info().folder_path) / "AIDetections";
             } else {
-                out_dir = std::filesystem::path(captures_dir()) / "AIDetections";
+                out_dir = core::utf8_to_path(captures_dir()) / "AIDetections";
             }
             std::error_code ec;
             std::filesystem::create_directories(out_dir, ec);
             if (ec) {
-                SABIT_LOG_ERROR("[AI Auto-Capture] Failed to create directory: ", out_dir.string());
+                SABIT_LOG_ERROR("[AI Auto-Capture] Failed to create directory: ", core::path_to_utf8(out_dir));
                 continue;
             }
 
@@ -1090,7 +1088,7 @@ void AppController::ai_capture_worker() {
                     }
                 }
 
-                const std::string vis_path = (out_dir / (base_name + "." + vis_ext)).string();
+                const std::string vis_path = core::path_to_utf8(out_dir / core::utf8_to_path(base_name + "." + vis_ext));
                 bool ok = false;
                 if (job.cfg.annotate_bbox && writer_cb) {
                     ok = writer_cb(vis_path, vis_ext, rgb8, proc.width, proc.height, vis_dets);
@@ -1124,7 +1122,7 @@ void AppController::ai_capture_worker() {
                 if (scfg.flip_mode > 0) {
                     imaging::ImageStretcher::apply_flip_16bit(sci_frame, scfg.flip_mode);
                 }
-                const std::string sci_path = (out_dir / (base_name + "." + sci_ext)).string();
+                const std::string sci_path = core::path_to_utf8(out_dir / core::utf8_to_path(base_name + "." + sci_ext));
                 core::Result<void> sres = core::Result<void>::ok();
 
                 if (sci_ext == "tif") {
@@ -1370,6 +1368,15 @@ void AppController::close_writers_on_writer_thread() {
         mp4_writer_.reset();
     }
     {
+        std::lock_guard<std::mutex> clk(capture_meta_mutex_);
+        if (capture_meta_stream_.is_open()) {
+            capture_meta_stream_.flush();
+            capture_meta_stream_.close();
+        }
+        capture_meta_path_.clear();
+        capture_meta_unflushed_ = 0;
+    }
+    {
         std::lock_guard<std::mutex> lk(writer_close_mutex_);
         writer_close_requested_ = false;
     }
@@ -1414,18 +1421,12 @@ bool AppController::is_recording() const {
 bool AppController::capture_single_snapshot(const std::string& format, const std::string& target_override) {
     core::Frame proc_snap;
     int flip_snap = 0;
-    std::vector<uint8_t> vis_snap;
-    int vis_w = 0;
-    int vis_h = 0;
-    int vis_ch = 0;
+    std::shared_ptr<const PreviewData> vis_snap_ptr;
     {
         std::lock_guard<std::mutex> lk(snapshot_mutex_);
         proc_snap = last_proc_frame_;
         flip_snap = last_proc_flip_mode_;
-        vis_snap = last_vis_pixels_;
-        vis_w = last_vis_width_;
-        vis_h = last_vis_height_;
-        vis_ch = last_vis_channels_;
+        vis_snap_ptr = last_preview_snap_;
     }
 
     if (!proc_snap.is_valid()) {
@@ -1446,7 +1447,7 @@ bool AppController::capture_single_snapshot(const std::string& format, const std
 
     std::filesystem::path snap_dir;
     if (session_.is_active()) {
-        snap_dir = std::filesystem::path(session_.info().folder_path) / "Snapshots";
+        snap_dir = core::utf8_to_path(session_.info().folder_path) / "Snapshots";
     } else {
         std::string target = target_override.empty() ? active_target() : target_override;
         std::string safe_target;
@@ -1456,13 +1457,13 @@ bool AppController::capture_single_snapshot(const std::string& format, const std
             else if (c == ' ') safe_target.push_back('_');
         }
         if (safe_target.empty()) safe_target = "Hilal";
-        snap_dir = std::filesystem::path(captures_dir()) / (safe_target + "_Snapshots");
+        snap_dir = core::utf8_to_path(captures_dir()) / core::utf8_to_path(safe_target + "_Snapshots");
     }
 
     std::error_code ec;
     std::filesystem::create_directories(snap_dir, ec);
     if (ec) {
-        SABIT_LOG_ERROR("Snapshot failed: cannot create directory ", snap_dir.string());
+        SABIT_LOG_ERROR("Snapshot failed: cannot create directory ", core::path_to_utf8(snap_dir));
         emit_status_message("Snapshot failed: could not create output folder.");
         return false;
     }
@@ -1484,29 +1485,19 @@ bool AppController::capture_single_snapshot(const std::string& format, const std
         static_cast<long long>(now_ms < 0 ? 0 : now_ms),
         static_cast<unsigned long long>(proc_snap.seq),
         ext.c_str());
-    const std::string filepath = (snap_dir / fname_buf).string();
+    const std::string filepath = core::path_to_utf8(snap_dir / fname_buf);
 
     core::Result<void> res = core::Result<void>::ok();
     if (fmt == "png" || fmt == "jpg" || fmt == "jpeg") {
-        if (vis_w <= 0 || vis_h <= 0 || vis_ch <= 0 || vis_snap.empty()) {
+        if (!vis_snap_ptr || vis_snap_ptr->width <= 0 || vis_snap_ptr->height <= 0 || vis_snap_ptr->rgb_pixels.empty()) {
             return false;
         }
-        core::Frame vis_frame = core::Frame::create_allocated(vis_w, vis_h, vis_ch, 16);
-        if (!vis_frame.is_valid()) return false;
-        vis_frame.seq = proc_snap.seq;
-        vis_frame.exposure_us = proc_snap.exposure_us;
-        vis_frame.gain = proc_snap.gain;
-        vis_frame.sensor_temp_c = proc_snap.sensor_temp_c;
-        vis_frame.timestamp_utc = proc_snap.timestamp_utc;
-        uint16_t* dst = vis_frame.pixels.get();
-        const size_t n = std::min(vis_frame.pixel_count(), vis_snap.size());
-        for (size_t i = 0; i < n; ++i) {
-            uint16_t v = vis_snap[i];
-            dst[i] = static_cast<uint16_t>((v << 8) | v);
-        }
+        const int vis_w = vis_snap_ptr->width;
+        const int vis_h = vis_snap_ptr->height;
+        const auto& vis_rgb = vis_snap_ptr->rgb_pixels;
         res = (fmt == "png")
-            ? imaging::io::ImageWriter::write_png(filepath, vis_frame)
-            : imaging::io::ImageWriter::write_jpg(filepath, vis_frame, 95);
+            ? imaging::io::ImageWriter::write_png_8bit(filepath, vis_w, vis_h, 3, vis_rgb.data())
+            : imaging::io::ImageWriter::write_jpg_8bit(filepath, vis_w, vis_h, 3, vis_rgb.data(), 95);
     } else {
         core::Frame sci_frame = proc_snap;
         if (flip_snap > 0) {
@@ -1663,8 +1654,9 @@ void AppController::processing_worker() {
 
             if (!proc_frame.is_valid()) continue;
 
-            // 5. Stretch to 8-bit preview using ImageStretcher
-            PreviewData preview{};
+            // 5. Stretch to 8-bit preview using lock-free ImageStretcher snapshot (PERF-002)
+            auto preview_ptr = std::make_shared<PreviewData>();
+            PreviewData& preview = *preview_ptr;
             preview.width = proc_frame.width;
             preview.height = proc_frame.height;
             preview.source_width = proc_frame.effective_source_width();
@@ -1679,37 +1671,39 @@ void AppController::processing_worker() {
                 frame.timestamp_utc.time_since_epoch()).count();
 
             imaging::Histogram hist{};
-            std::vector<uint8_t> stretched8;
             imaging::StretchConfig scfg{};
+            imaging::ImageStretcher::TemporalState temporal_in{};
+            uint64_t stretch_gen = 0;
             {
                 std::lock_guard<std::mutex> lock(stretcher_mutex_);
-                // Keep proc_frame strictly linear & non-destructive for scientific 16-bit FITS/TIFF recording!
-                // Preview stretch, auto-STF, gamma, CLAHE, sharpen, and invert apply ONLY to stretched8.
-                stretched8 = stretcher_.convert_to_preview_8bit(proc_frame, &hist, nullptr);
                 scfg = stretcher_.config();
-                preview.stretch_black_pt = stretcher_.effective_black_norm();
-                preview.stretch_white_pt = stretcher_.effective_white_norm();
-                preview.stretch_gamma = stretcher_.effective_gamma();
-                preview.stretch_enabled = scfg.stretch_enabled;
-                preview.timestamp_frames = scfg.timestamp_frames;
-                preview.is_color_histogram = hist.is_color;
-                preview.stretch_unlinked_active = stretcher_.is_unlinked_active();
-                preview.stretch_black_rgb = stretcher_.effective_black_norm_rgb();
-                preview.stretch_white_rgb = stretcher_.effective_white_norm_rgb();
-                preview.hist_peak_pct = hist.channel_peak_pct;
-                preview.hist_clip_pct = hist.channel_clip_pct;
+                temporal_in = stretcher_.get_temporal_state();
+                stretch_gen = stretcher_.generation();
             }
 
-            // Cache latest raw and processed frames for calibration & non-destructive snapshot
+            // Keep proc_frame strictly linear & non-destructive for scientific 16-bit FITS/TIFF recording!
+            // Run full-frame stretch, auto-STF, gamma, CLAHE, sharpen, and invert OUTSIDE stretcher_mutex_.
+            imaging::ImageStretcher local_stretcher(scfg);
+            local_stretcher.set_temporal_state(temporal_in);
+            std::vector<uint8_t> stretched8 = local_stretcher.convert_to_preview_8bit(proc_frame, &hist, nullptr);
+
+            preview.stretch_black_pt = local_stretcher.effective_black_norm();
+            preview.stretch_white_pt = local_stretcher.effective_white_norm();
+            preview.stretch_gamma = local_stretcher.effective_gamma();
+            preview.stretch_enabled = scfg.stretch_enabled;
+            preview.timestamp_frames = scfg.timestamp_frames;
+            preview.is_color_histogram = hist.is_color;
+            preview.stretch_unlinked_active = local_stretcher.is_unlinked_active();
+            preview.stretch_black_rgb = local_stretcher.effective_black_norm_rgb();
+            preview.stretch_white_rgb = local_stretcher.effective_white_norm_rgb();
+            preview.hist_peak_pct = hist.channel_peak_pct;
+            preview.hist_clip_pct = hist.channel_clip_pct;
+
             {
-                std::lock_guard<std::mutex> slk(snapshot_mutex_);
-                last_raw_frame_ = frame;
-                last_proc_frame_ = proc_frame;
-                last_proc_flip_mode_ = scfg.flip_mode;
-                last_vis_pixels_ = stretched8;
-                last_vis_width_ = proc_frame.width;
-                last_vis_height_ = proc_frame.height;
-                last_vis_channels_ = proc_frame.channels;
+                std::lock_guard<std::mutex> lock(stretcher_mutex_);
+                if (stretcher_.generation() == stretch_gen) {
+                    stretcher_.set_temporal_state(local_stretcher.get_temporal_state());
+                }
             }
 
             if (is_recording_.load()) {
@@ -1738,7 +1732,8 @@ void AppController::processing_worker() {
                             uint16_t v = stretched8[i];
                             vdst[i] = static_cast<uint16_t>((v << 8) | v);
                         }
-                        record_ring_buffer_.push(std::move(vis_frame));
+                        const size_t bytes = vis_frame.byte_size();
+                        record_ring_buffer_.push_sized(std::move(vis_frame), bytes);
                     }
                 } else {
                     // Scientific 16-bit FITS / TIFF: linear calibrated/stacked data, only geometric flip applied
@@ -1758,10 +1753,12 @@ void AppController::processing_worker() {
                             sci_frame.source_fps = proc_frame.source_fps;
                             std::memcpy(sci_frame.pixels.get(), proc_frame.pixels.get(), proc_frame.byte_size());
                             imaging::ImageStretcher::apply_flip_16bit(sci_frame, scfg.flip_mode);
-                            record_ring_buffer_.push(std::move(sci_frame));
+                            const size_t bytes = sci_frame.byte_size();
+                            record_ring_buffer_.push_sized(std::move(sci_frame), bytes);
                         }
                     } else {
-                        record_ring_buffer_.push(proc_frame);
+                        const size_t bytes = proc_frame.byte_size();
+                        record_ring_buffer_.push_sized(proc_frame, bytes);
                     }
                 }
             }
@@ -1820,7 +1817,18 @@ void AppController::processing_worker() {
                 preview.source_pixel_format = cam_st.source_pixel_format;
             }
 
-            preview_slot_.put(std::move(preview));
+            std::shared_ptr<const PreviewData> immutable_preview = std::move(preview_ptr);
+
+            // Cache latest raw, processed, and immutable visual preview (zero extra RGB copy!)
+            {
+                std::lock_guard<std::mutex> slk(snapshot_mutex_);
+                last_raw_frame_ = frame;
+                last_proc_frame_ = proc_frame;
+                last_proc_flip_mode_ = scfg.flip_mode;
+                last_preview_snap_ = immutable_preview;
+            }
+
+            preview_slot_.put(std::move(immutable_preview));
         } catch (const std::exception& e) {
             SABIT_LOG_ERROR("processing_worker caught exception: ", e.what());
         } catch (...) {
@@ -2038,7 +2046,9 @@ void AppController::writer_worker() {
             if (res.is_ok()) {
                 consecutive_write_errors = 0;
                 ++frames_recorded_;
-                bytes_written_period += frame.byte_size();
+                const uint64_t est_bytes = frame.byte_size();
+                bytes_written_period += est_bytes;
+                session_.add_recorded_bytes(est_bytes);
 
                 append_capture_metadata_csv(
                     session_.get_capture_metadata_csv_filepath(),
@@ -2111,11 +2121,23 @@ void AppController::writer_worker() {
     close_writers_on_writer_thread();
 }
 
-std::optional<PreviewData> AppController::get_latest_preview() {
+std::shared_ptr<const PreviewData> AppController::get_latest_preview_shared() {
     if (!camera_connected_.load()) {
+        return nullptr;
+    }
+    auto opt = preview_slot_.get_latest();
+    if (!opt.has_value()) {
+        return nullptr;
+    }
+    return *opt;
+}
+
+std::optional<PreviewData> AppController::get_latest_preview() {
+    auto ptr = get_latest_preview_shared();
+    if (!ptr) {
         return std::nullopt;
     }
-    return preview_slot_.get_latest();
+    return *ptr;
 }
 
 std::optional<core::Frame> AppController::latest_raw_frame() const {
@@ -2132,17 +2154,23 @@ std::optional<core::Frame> AppController::latest_raw_frame() const {
 SystemStatus AppController::get_system_status() {
     SystemStatus st{};
     bool conn = camera_connected_.load();
-    auto cam = camera_snapshot();
+    std::shared_ptr<camera::ICamera> cam;
+    std::string cached_model;
+    std::string cached_driver;
+    {
+        std::lock_guard<std::mutex> lk(camera_mutex_);
+        cam = camera_;
+        cached_model = camera_caps_.model;
+        cached_driver = camera_caps_.driver;
+    }
     if (cam) {
         auto cam_st = cam->status();
         if (cam_st.is_connected || cam_st.is_streaming) conn = true;
         st.actual_fps = (cam_st.actual_fps > 0.1) ? cam_st.actual_fps : measured_fps_.load();
         st.frames_dropped = cam_st.frames_dropped_hw + record_ring_buffer_.dropped_count();
-        const auto caps_snap = cam->caps();
-        st.camera_name = caps_snap.model;
-        if (st.camera_name.empty()) {
-            st.camera_name = (caps_snap.driver == "sim") ? "SIMULATOR" : "KAMERA";
-        }
+        st.camera_name = !cached_model.empty()
+            ? std::move(cached_model)
+            : (cached_driver == "sim" ? "SIMULATOR" : "KAMERA");
     } else {
         st.actual_fps = 0.0;
         st.camera_name = "";
@@ -2183,30 +2211,41 @@ void AppController::append_capture_metadata_csv(
     if (csv_path.empty()) return;
     std::lock_guard<std::mutex> lk(capture_meta_mutex_);
 
-    std::error_code ec;
-    const std::filesystem::path p(csv_path);
-    if (p.has_parent_path()) {
-        std::filesystem::create_directories(p.parent_path(), ec);
-    }
+    if (!capture_meta_stream_.is_open() || capture_meta_path_ != csv_path) {
+        if (capture_meta_stream_.is_open()) {
+            capture_meta_stream_.flush();
+            capture_meta_stream_.close();
+        }
+        capture_meta_path_.clear();
+        capture_meta_unflushed_ = 0;
 
-    const bool write_header = !std::filesystem::exists(p, ec) || (std::filesystem::file_size(p, ec) == 0);
-    std::ofstream out(p, std::ios::app);
-    if (!out.is_open()) return;
+        std::error_code ec;
+        const std::filesystem::path p = core::utf8_to_path(csv_path);
+        if (p.has_parent_path()) {
+            std::filesystem::create_directories(p.parent_path(), ec);
+        }
 
-    if (write_header) {
-        out << "timestamp_utc,frame_id,filename,format,width,height,source_width,source_height,source_fps,exposure_us,gain,sensor_temp_c,"
-            << "site_lat_deg,site_lon_deg,site_elev_m,"
-            << "ephem_moon_alt_deg,ephem_moon_az_deg,ephem_sun_alt_deg,ephem_sun_az_deg,"
-            << "elongation_deg,arcv_deg,daz_deg,"
-            << "focal_length_mm,pixel_size_um,pixel_scale_arcsec,"
-            << "ai_detected,ai_model,ai_confidence,bbox_x,bbox_y,bbox_w,bbox_h,"
-            << "coord_source,bbox_measured_alt_deg,bbox_measured_az_deg,ephem_residual_arcmin\n";
+        const bool write_header = !std::filesystem::exists(p, ec) || (std::filesystem::file_size(p, ec) == 0);
+        capture_meta_stream_.open(p, std::ios::app);
+        if (!capture_meta_stream_.is_open()) return;
+        capture_meta_path_ = csv_path;
+
+        if (write_header) {
+            capture_meta_stream_ << "timestamp_utc,frame_id,filename,format,width,height,source_width,source_height,source_fps,exposure_us,gain,sensor_temp_c,"
+                << "site_lat_deg,site_lon_deg,site_elev_m,"
+                << "ephem_moon_alt_deg,ephem_moon_az_deg,ephem_sun_alt_deg,ephem_sun_az_deg,"
+                << "elongation_deg,arcv_deg,daz_deg,"
+                << "focal_length_mm,pixel_size_um,pixel_scale_arcsec,"
+                << "ai_detected,ai_model,ai_confidence,bbox_x,bbox_y,bbox_w,bbox_h,"
+                << "coord_source,bbox_measured_alt_deg,bbox_measured_az_deg,ephem_residual_arcmin\n";
+        }
     }
+    std::ofstream& out = capture_meta_stream_;
 
     const std::string ts = core::Clock::to_iso8601(
         frame.timestamp_utc.time_since_epoch().count() != 0 ? frame.timestamp_utc : core::Clock::now_utc()
     );
-    const std::string fname = std::filesystem::path(media_filepath).filename().string();
+    const std::string fname = core::path_to_utf8(core::utf8_to_path(media_filepath).filename());
     const double eff_scale = (best_det && best_det->pixel_scale_arcsec > 0.0)
         ? best_det->pixel_scale_arcsec
         : optics.pixel_scale_arcsec(std::max(1, frame.binning));
@@ -2260,7 +2299,10 @@ void AppController::append_capture_metadata_csv(
         out << "0,,,,,,,Ephem-Sync,,,";
     }
     out << "\n";
-    out.flush();
+    if (!is_recording_.load() || (++capture_meta_unflushed_ >= 16)) {
+        out.flush();
+        capture_meta_unflushed_ = 0;
+    }
 }
 
 void AppController::set_observer_site(const astro::Site& site) {

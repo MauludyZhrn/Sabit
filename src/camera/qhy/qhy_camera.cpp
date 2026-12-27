@@ -1,6 +1,7 @@
 #include "src/camera/qhy/qhy_camera.h"
 #include "src/core/clock.h"
 #include "src/core/logger.h"
+#include "src/core/utf8_path.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -27,37 +28,37 @@ QhyCamera::~QhyCamera() {
 bool QhyCamera::load_sdk() {
     if (dll_handle_) return true;
 
-    char exe_buf[MAX_PATH] = {0};
-    GetModuleFileNameA(NULL, exe_buf, MAX_PATH);
+    wchar_t exe_buf[MAX_PATH] = {0};
+    GetModuleFileNameW(NULL, exe_buf, MAX_PATH);
     std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
 
+    // Always prioritize application directory (exe_dir) before any fallback to prevent CWD DLL preloading (HIGH-002)
     const std::vector<std::filesystem::path> candidates = {
-        dll_path_,
-        "qhyccd.dll",
-        "vendor/qhy/qhyccd.dll",
-        ".onyx_ref/Onyx_Test/qhyccd.dll",
         exe_dir / "qhyccd.dll",
         exe_dir / "vendor" / "qhy" / "qhyccd.dll",
         exe_dir.parent_path() / "vendor" / "qhy" / "qhyccd.dll",
-        exe_dir.parent_path() / ".onyx_ref" / "Onyx_Test" / "qhyccd.dll"
+        core::utf8_to_path(dll_path_)
     };
 
-    // Keep a single process-wide HMODULE loaded via LOAD_WITH_ALTERED_SEARCH_PATH (no SetDllDirectoryA race,
+    // Keep a single process-wide HMODULE loaded via safe search flags (no CWD preloading,
     // and avoids FreeLibrary resetting global QHY/libusb state while g_qhy_resource_initialized is true).
     HMODULE mod = g_qhy_module;
     if (!mod) {
         for (const auto& cand : candidates) {
+            if (cand.empty()) continue;
             std::error_code ec;
             if (std::filesystem::exists(cand, ec) && !ec) {
                 auto abs_path = std::filesystem::absolute(cand, ec);
                 if (!ec) {
-                    mod = LoadLibraryExA(abs_path.string().c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+                    mod = LoadLibraryExW(abs_path.wstring().c_str(), NULL,
+                                         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
                     if (mod) break;
                 }
             }
         }
         if (!mod) {
-            mod = LoadLibraryA("qhyccd.dll");
+            mod = LoadLibraryExW(L"qhyccd.dll", NULL,
+                                 LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         }
         if (mod) {
             g_qhy_module = mod;
@@ -543,7 +544,11 @@ bool QhyCamera::try_reconnect() {
             if (cam_handle_) {
                 if (p_SetQHYCCDStreamMode) p_SetQHYCCDStreamMode(cam_handle_, 1);
                 if (p_InitQHYCCD(cam_handle_) == QHYCCD_SUCCESS_CODE) {
-                    execute_apply_hardware(active_settings_);
+                    {
+                        std::lock_guard<std::mutex> clk(cmd_mutex_);
+                        CameraSettings saved = active_settings_;
+                        execute_apply_hardware(saved);
+                    }
                     if (p_BeginQHYCCDLive) p_BeginQHYCCDLive(cam_handle_);
                     is_disconnected_.store(false);
                     SABIT_LOG_INFO("[QHYCCD Reconnect] Reconnected to ", id_buf);
@@ -622,8 +627,13 @@ void QhyCamera::camera_worker_loop() {
                 16
             );
             if (!frame.is_valid()) continue;
+            CameraSettings cur_settings{};
+            {
+                std::lock_guard<std::mutex> clk(cmd_mutex_);
+                cur_settings = active_settings_;
+            }
             frame.seq = ++seq;
-            const int bin_val = active_settings_.binning.value_or(1);
+            const int bin_val = cur_settings.binning.value_or(1);
             frame.binning = bin_val;
             frame.bayer = (bin_val > 1 || out_ch == 3) ? core::BayerPattern::None : caps_.bayer;
 
@@ -655,9 +665,9 @@ void QhyCamera::camera_worker_loop() {
             }
 
             frame.sensor_temp_c = sensor_temp_c_;
-            frame.exposure_us = active_settings_.exposure_us.value_or(100000);
-            frame.gain = active_settings_.gain.value_or(100.0);
-            frame.binning = active_settings_.binning.value_or(1);
+            frame.exposure_us = cur_settings.exposure_us.value_or(100000);
+            frame.gain = cur_settings.gain.value_or(100.0);
+            frame.binning = cur_settings.binning.value_or(1);
             frame.timestamp_utc = core::Clock::now_utc();
             frame.clock_sync = core::Clock::get_sync();
 

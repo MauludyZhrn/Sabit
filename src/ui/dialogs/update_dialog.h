@@ -13,7 +13,7 @@
 #include <mutex>
 #include <thread>
 
-#define SABIT_CURRENT_VERSION "1.2.9"
+#define SABIT_CURRENT_VERSION "1.3.0"
 
 namespace sabit::ui {
 
@@ -24,6 +24,7 @@ struct UpdateInfo {
     QString latest_version{SABIT_CURRENT_VERSION};
     QString release_date;
     QString download_url;
+    QString expected_sha256;
     QString release_page_url{"https://github.com/MauludyZhrn/Sabit/releases"};
     QString release_notes_id;
     QString release_notes_en;

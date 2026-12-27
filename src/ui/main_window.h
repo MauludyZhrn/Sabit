@@ -2,6 +2,7 @@
 #define SABIT_UI_MAIN_WINDOW_H
 
 #include <QMainWindow>
+#include <QCloseEvent>
 #include <QTimer>
 #include <QAction>
 #include <QComboBox>
@@ -11,7 +12,11 @@
 #include <QPushButton>
 #include <QLabel>
 #include <atomic>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #include "src/app/app_controller.h"
 #include "src/ui/widgets/video_widget.h"
@@ -41,6 +46,10 @@ public:
     [[nodiscard]] CameraPanel* camera_panel() const { return camera_panel_; }
     [[nodiscard]] CollapsibleSection* histogram_section() const { return hist_sec_; }
     [[nodiscard]] CollapsibleSection* log_section() const { return log_sec_; }
+
+protected:
+    void closeEvent(QCloseEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
 
 public slots:
     void on_ai_model_changed(const QString& model_id);
@@ -89,6 +98,8 @@ private:
     void handle_camera_connected(const camera::CameraId& cam, const core::Result<camera::CameraCaps>& res);
     void connect_mount_async(const mount::MountId& m);
     void disconnect_mount_async();
+    void launch_controller_task(std::function<void()> task);
+    void join_controller_tasks();
     void refresh_theme_icons();
     void update_ai_toolbar_button(AiButtonState state);
     void load_persisted_settings();
@@ -209,6 +220,12 @@ private:
 
     // Refresh timer (30 FPS)
     QTimer* update_timer_{nullptr};
+    int eph_tick_counter_{0};
+    int status_tick_counter_{0};
+    int log_tick_counter_{0};
+    bool last_cam_connected_{false};
+    bool last_recording_state_{false};
+    bool had_ai_overlay_{false};
 
     AiButtonState current_ai_state_{AiButtonState::Off};
 
@@ -216,6 +233,13 @@ private:
     bool update_check_in_progress_{false};
     QString custom_update_manifest_url_;
     std::shared_ptr<std::atomic<bool>> alive_flag_{std::make_shared<std::atomic<bool>>(true)};
+
+    struct TrackedTask {
+        std::thread worker;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::mutex tasks_mutex_;
+    std::vector<TrackedTask> controller_tasks_;
 };
 
 } // namespace sabit::ui

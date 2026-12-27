@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "src/core/frame.h"
+#include "src/core/utf8_path.h"
 #include "src/imaging/calibration.h"
 #include "src/imaging/debayer.h"
 #include "src/imaging/stacker.h"
@@ -931,6 +932,68 @@ void test_v126_audit_regressions() {
     }
 }
 
+// 20. Wave 1 (HIGH-001): UTF-8 Unicode Path Round-Trip & FITS/PNG/TIFF/AVI I/O
+void test_utf8_unicode_path_io() {
+    // Non-ASCII UTF-8 directory containing Latin macron (hilal) and Arabic script
+    const std::string utf8_dir = "tmp_utf8_hil\xC4\x81l_\xD9\x87\xD9\x84\xD8\xA7\xD9\x84_1448H";
+    const std::filesystem::path native_dir = sabit::core::utf8_to_path(utf8_dir);
+    TEST_ASSERT(sabit::core::path_to_utf8(native_dir) == utf8_dir,
+                "utf8_to_path -> path_to_utf8 roundtrip must preserve multi-byte UTF-8");
+
+    std::error_code ec;
+    std::filesystem::remove_all(native_dir, ec);
+
+    Frame f = Frame::create_allocated(32, 24, 1, 16);
+    f.seq = 77;
+    f.exposure_us = 25000;
+    f.gain = 50.0;
+    f.timestamp_utc = Clock::now_utc();
+    for (size_t i = 0; i < f.pixel_count(); ++i) {
+        f.pixels[i] = static_cast<uint16_t>((i * 257) & 0xFFFF);
+    }
+
+    // 1. FITS 16-bit write & read in Unicode UTF-8 path
+    const std::string fits_path = utf8_dir + "/rukyat_hil\xC4\x81l.fits";
+    FitsMetadata meta;
+    meta.object = "Hilal";
+    meta.observer = "Observer";
+    auto w_fits = FitsWriter::write_fits_16bit(fits_path, f, meta);
+    TEST_ASSERT(w_fits.is_ok(), "FitsWriter must write to non-ASCII UTF-8 path");
+    TEST_ASSERT(std::filesystem::exists(sabit::core::utf8_to_path(fits_path), ec),
+                "FITS file must exist at native UTF-16 path on Windows");
+
+    auto r_fits = FitsWriter::read_fits_16bit(fits_path);
+    TEST_ASSERT(r_fits.is_ok(), "FitsWriter must read back from non-ASCII UTF-8 path");
+    TEST_ASSERT(r_fits.value().width == 32 && r_fits.value().height == 24, "Unicode FITS dimensions must match");
+    TEST_ASSERT(r_fits.value().pixels[10] == f.pixels[10], "Unicode FITS pixel data must be lossless");
+
+    // 2. PNG 8-bit write in Unicode UTF-8 path
+    const std::string png_path = utf8_dir + "/hil\xC4\x81l_preview.png";
+    auto w_png = ImageWriter::write_png(png_path, f);
+    TEST_ASSERT(w_png.is_ok(), "ImageWriter::write_png must write to non-ASCII UTF-8 path");
+    TEST_ASSERT(std::filesystem::exists(sabit::core::utf8_to_path(png_path), ec),
+                "PNG file must exist at native UTF-16 path");
+
+    // 3. TIFF 16-bit write & read in Unicode UTF-8 path
+    const std::string tif_path = utf8_dir + "/hil\xC4\x81l_raw.tif";
+    auto w_tif = ImageWriter::write_tiff_16bit(tif_path, f);
+    TEST_ASSERT(w_tif.is_ok(), "ImageWriter::write_tiff_16bit must write to non-ASCII UTF-8 path");
+    auto r_tif = ImageWriter::read_tiff_16bit(tif_path);
+    TEST_ASSERT(r_tif.is_ok() && r_tif.value().pixels[10] == f.pixels[10],
+                "ImageWriter::read_tiff_16bit must read back losslessly from UTF-8 path");
+
+    // 4. AVI write in Unicode UTF-8 path
+    const std::string avi_path = utf8_dir + "/hil\xC4\x81l_clip.avi";
+    AviWriter avi;
+    TEST_ASSERT(avi.open(avi_path, 32, 24, 15.0).is_ok(), "AviWriter must open non-ASCII UTF-8 path");
+    TEST_ASSERT(avi.write_frame(f).is_ok(), "AviWriter must write frame to UTF-8 path");
+    avi.close();
+    TEST_ASSERT(std::filesystem::exists(sabit::core::utf8_to_path(avi_path), ec),
+                "AVI file must exist at native UTF-16 path");
+
+    std::filesystem::remove_all(native_dir, ec);
+}
+
 int main() {
     std::cout << "========================================================\n";
     std::cout << " Sabit Batch 2: Imaging & Astro Unit Test Suite\n";
@@ -955,6 +1018,7 @@ int main() {
     RUN_TEST(test_optics_and_bbox_alt_az_projection);
     RUN_TEST(test_hilal_stf_unlinked_gradient_and_enhancements);
     RUN_TEST(test_v126_audit_regressions);
+    RUN_TEST(test_utf8_unicode_path_io);
 
     std::cout << "========================================================\n";
     std::cout << " Summary: " << g_tests_passed << " passed, " << g_tests_failed << " failed.\n";

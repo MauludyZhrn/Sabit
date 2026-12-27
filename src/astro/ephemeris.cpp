@@ -1,6 +1,7 @@
 #include "src/astro/ephemeris.h"
 #include <cmath>
 #include <algorithm>
+#include <mutex>
 #include <iomanip>
 #include <sstream>
 
@@ -289,6 +290,19 @@ MoonPhenomena EphemerisCalculator::compute_phenomena(const Site& site, core::Clo
 
 core::Clock::TimePoint EphemerisCalculator::find_preceding_ijtima(core::Clock::TimePoint tp) {
     double jd_now = to_julian_day(tp);
+
+    // Cache the last computed synodic window [ijtima_jd, ijtima_jd + 28.5 days) so per-frame
+    // compute_phenomena() skips 12 Newton-Raphson iterations in O(1) (PERF-005).
+    static std::mutex g_ijtima_cache_mutex;
+    static bool g_ijtima_cached = false;
+    static double g_cached_ijtima_jd = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(g_ijtima_cache_mutex);
+        if (g_ijtima_cached && jd_now >= g_cached_ijtima_jd && (jd_now - g_cached_ijtima_jd) < 28.5) {
+            return from_julian_day(g_cached_ijtima_jd);
+        }
+    }
+
     double T0 = julian_centuries_tt(jd_now);
 
     double s_ra0, s_dec0, s_dist0, s_lon0;
@@ -327,6 +341,12 @@ core::Clock::TimePoint EphemerisCalculator::find_preceding_ijtima(core::Clock::T
     if (jd > jd_now) {
         jd -= 29.53058886;
         refine_conjunction(jd);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_ijtima_cache_mutex);
+        g_cached_ijtima_jd = jd;
+        g_ijtima_cached = true;
     }
 
     return from_julian_day(jd);

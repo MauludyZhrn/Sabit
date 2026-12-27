@@ -591,12 +591,14 @@ core::Result<CameraCaps> AscomCamera::open(const CameraId& id) {
 
     auto open_promise = std::make_shared<std::promise<core::Result<CameraCaps>>>();
     auto open_future = open_promise->get_future();
+    auto cancel_gate = std::make_shared<OpenCancelGate>();
+    const std::string pid_copy = prog_id_;
 
     worker_running_.store(true);
     is_streaming_.store(false);
     is_disconnected_.store(false);
 
-    worker_thread_ = std::thread(&AscomCamera::camera_worker_loop, this, open_promise);
+    worker_thread_ = std::thread(&AscomCamera::camera_worker_loop, this, open_promise, cancel_gate, pid_copy);
     lock.unlock();
 
     // Wait for the dedicated STA worker thread to connect once (pumping Windows messages so UI never shows "Not Responding")
@@ -605,13 +607,24 @@ core::Result<CameraCaps> AscomCamera::open(const CameraId& id) {
         pump_sta_messages();
         auto elapsed_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start_wait).count();
         if (elapsed_s >= 15) {
+            bool was_attached = false;
+            {
+                std::lock_guard<std::mutex> glk(cancel_gate->mtx);
+                cancel_gate->cancelled = true;
+                was_attached = cancel_gate->attached;
+            }
             worker_running_.store(false);
             if (worker_thread_.joinable()) {
-                worker_thread_.detach();
+                if (was_attached) {
+                    worker_thread_.join();
+                } else {
+                    // Worker has not yet attached to `this` and will exit cleanly without touching `this`
+                    worker_thread_.detach();
+                }
             }
             return core::Result<CameraCaps>::err(
                 core::ErrorCode::Timeout,
-                "ASCOM DSLR/CCD driver connection timed out: " + prog_id_
+                "ASCOM DSLR/CCD driver connection timed out: " + pid_copy
             );
         }
     }
@@ -636,8 +649,7 @@ void AscomCamera::close() {
         worker_thread_.join();
     }
     std::lock_guard<std::mutex> lock(state_mutex_);
-    if (is_open_) {
-        is_open_ = false;
+    if (is_open_.exchange(false)) {
         g_connected_ascom_count.fetch_sub(1);
     }
     source_width_ = 0;
@@ -658,7 +670,7 @@ CameraCaps AscomCamera::caps() const {
 CameraStatus AscomCamera::status() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     CameraStatus s{};
-    s.is_connected = is_open_ && !is_disconnected_.load();
+    s.is_connected = is_open_.load() && !is_disconnected_.load();
     s.is_streaming = is_streaming_.load();
     s.actual_fps = actual_fps_;
     s.frames_captured = frames_captured_;
@@ -675,7 +687,7 @@ CameraStatus AscomCamera::status() const {
 }
 
 core::Result<CameraSettings> AscomCamera::apply(const CameraSettings& settings) {
-    if (!is_open_) {
+    if (!is_open_.load()) {
         return core::Result<CameraSettings>::err(core::ErrorCode::InvalidState, "ASCOM Camera is not open");
     }
 
@@ -807,7 +819,7 @@ core::Result<CameraSettings> AscomCamera::execute_apply_com(void* disp_ptr, cons
 
 core::Result<void> AscomCamera::start(FrameCallback on_frame) {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    if (!is_open_ || !worker_running_.load()) {
+    if (!is_open_.load() || !worker_running_.load()) {
         return core::Result<void>::err(core::ErrorCode::InvalidState, "ASCOM Camera is not open");
     }
     frame_callback_ = std::move(on_frame);
@@ -821,19 +833,28 @@ void AscomCamera::stop() {
     is_streaming_.store(false);
 }
 
-void AscomCamera::camera_worker_loop(std::shared_ptr<std::promise<core::Result<CameraCaps>>> open_promise) {
+void AscomCamera::camera_worker_loop(
+    std::shared_ptr<std::promise<core::Result<CameraCaps>>> open_promise,
+    std::shared_ptr<OpenCancelGate> cancel_gate,
+    std::string pid_copy) {
     // Initialize COM in STA mode on the dedicated worker thread (required by ASCOM DSLR & CCD drivers)
+    // NOTE: Do NOT touch `this` until `cancel_gate->attached` is acquired, so a 15s open() timeout can safely detach.
     HRESULT hr_init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     bool should_uninit = SUCCEEDED(hr_init);
 
+    auto is_cancelled = [&]() -> bool {
+        if (!cancel_gate) return false;
+        std::lock_guard<std::mutex> glk(cancel_gate->mtx);
+        return cancel_gate->cancelled;
+    };
+
     CLSID clsid{};
-    std::wstring w_prog_id = utf8_to_wide(prog_id_);
+    std::wstring w_prog_id = utf8_to_wide(pid_copy);
     if (FAILED(CLSIDFromProgID(w_prog_id.c_str(), &clsid))) {
-        worker_running_.store(false);
-        if (open_promise) {
+        if (!is_cancelled() && open_promise) {
             open_promise->set_value(core::Result<CameraCaps>::err(
                 core::ErrorCode::DriverMissing,
-                "ASCOM ProgID not registered on this system: " + prog_id_
+                "ASCOM ProgID not registered on this system: " + pid_copy
             ));
         }
         if (should_uninit) CoUninitialize();
@@ -846,12 +867,11 @@ void AscomCamera::camera_worker_loop(std::shared_ptr<std::promise<core::Result<C
     if (FAILED(hr) || !disp) {
         char hr_buf[32];
         std::snprintf(hr_buf, sizeof(hr_buf), "0x%08lX", static_cast<unsigned long>(hr));
-        SABIT_LOG_ERROR("[ASCOM] CoCreateInstance failed for ", prog_id_, " hr=", hr_buf);
-        worker_running_.store(false);
-        if (open_promise) {
+        SABIT_LOG_ERROR("[ASCOM] CoCreateInstance failed for ", pid_copy, " hr=", hr_buf);
+        if (!is_cancelled() && open_promise) {
             open_promise->set_value(core::Result<CameraCaps>::err(
                 core::ErrorCode::HardwareError,
-                "Failed to instantiate ASCOM driver COM object: " + prog_id_ + " (HRESULT " + hr_buf + ")"
+                "Failed to instantiate ASCOM driver COM object: " + pid_copy + " (HRESULT " + hr_buf + ")"
             ));
         }
         if (should_uninit) CoUninitialize();
@@ -862,11 +882,10 @@ void AscomCamera::camera_worker_loop(std::shared_ptr<std::promise<core::Result<C
     hr = com_put_bool(disp, L"Connected", true, &connect_err);
     pump_sta_messages();
     if (FAILED(hr) || !com_get_bool(disp, L"Connected", false)) {
-        std::string formatted = format_ascom_error(prog_id_, "Connected = True", connect_err, static_cast<uint32_t>(hr));
+        std::string formatted = format_ascom_error(pid_copy, "Connected = True", connect_err, static_cast<uint32_t>(hr));
         SABIT_LOG_ERROR("[ASCOM] ", formatted);
         disp->Release();
-        worker_running_.store(false);
-        if (open_promise) {
+        if (!is_cancelled() && open_promise) {
             open_promise->set_value(core::Result<CameraCaps>::err(
                 core::ErrorCode::HardwareError,
                 formatted
@@ -874,6 +893,19 @@ void AscomCamera::camera_worker_loop(std::shared_ptr<std::promise<core::Result<C
         }
         if (should_uninit) CoUninitialize();
         return;
+    }
+
+    // Atomically attach to `this` — if open() already timed out, tear down COM locally without touching `this`!
+    if (cancel_gate) {
+        std::lock_guard<std::mutex> glk(cancel_gate->mtx);
+        if (cancel_gate->cancelled) {
+            com_put_bool(disp, L"Connected", false);
+            pump_sta_messages();
+            disp->Release();
+            if (should_uninit) CoUninitialize();
+            return;
+        }
+        cancel_gate->attached = true;
     }
 
     // Enable FastReadout if supported by CCD/CMOS/DSLR driver for smoother live preview
@@ -1073,9 +1105,15 @@ void AscomCamera::camera_worker_loop(std::shared_ptr<std::promise<core::Result<C
             continue;
         }
 
+        CameraSettings cur_settings{};
+        {
+            std::lock_guard<std::mutex> lock(cmd_mutex_);
+            cur_settings = active_settings_;
+        }
+
         double min_drv_s = static_cast<double>(std::max<int64_t>(100, caps_.min_exposure_us)) / 1e6;
         double max_drv_s = static_cast<double>(std::max<int64_t>(caps_.min_exposure_us, caps_.max_exposure_us)) / 1e6;
-        double exp_sec = static_cast<double>(active_settings_.exposure_us.value_or(100000)) / 1e6;
+        double exp_sec = static_cast<double>(cur_settings.exposure_us.value_or(100000)) / 1e6;
         if (is_live_view_adu) {
             exp_sec = std::max(0.001, min_drv_s); // minimal duration for ASCOM.DSLR live view frame grab
         } else {
@@ -1270,10 +1308,10 @@ void AscomCamera::camera_worker_loop(std::shared_ptr<std::promise<core::Result<C
 
                             float trim_mult = 1.0f;
                             if (is_live_view_adu) {
-                                int64_t exp_us = active_settings_.exposure_us.value_or(33333);
+                                int64_t exp_us = cur_settings.exposure_us.value_or(33333);
                                 float ratio = static_cast<float>(exp_us) / 33333.0f;
                                 trim_mult *= std::clamp(std::sqrt(ratio), 0.15f, 6.0f);
-                                double g_db = active_settings_.gain.value_or(0.0);
+                                double g_db = cur_settings.gain.value_or(0.0);
                                 if (g_db > 0.0) {
                                     trim_mult *= std::pow(10.0f, static_cast<float>(g_db) / 200.0f);
                                 }
@@ -1295,8 +1333,8 @@ void AscomCamera::camera_worker_loop(std::shared_ptr<std::promise<core::Result<C
 
                                 // Software white balance on the raw mosaic (R and B sites) for Bayer sensors
                                 if (frame.bayer != core::BayerPattern::None) {
-                                    const int wr = active_settings_.wb_red.value_or(50);
-                                    const int wbl = active_settings_.wb_blue.value_or(50);
+                                    const int wr = cur_settings.wb_red.value_or(50);
+                                    const int wbl = cur_settings.wb_blue.value_or(50);
                                     if (wr != 50 || wbl != 50) {
                                         const float wb_r = 1.0f + (wr - 50) * 0.015f;
                                         const float wb_b = 1.0f + (wbl - 50) * 0.015f;
@@ -1321,8 +1359,8 @@ void AscomCamera::camera_worker_loop(std::shared_ptr<std::promise<core::Result<C
                                 }
                             } else {
                                 // 3-channel RGB DSLR frame (apply software WB & software exposure trim multipliers if adjusted)
-                                float wb_r = 1.0f + (active_settings_.wb_red.value_or(50) - 50) * 0.015f;
-                                float wb_b = 1.0f + (active_settings_.wb_blue.value_or(50) - 50) * 0.015f;
+                                float wb_r = 1.0f + (cur_settings.wb_red.value_or(50) - 50) * 0.015f;
+                                float wb_b = 1.0f + (cur_settings.wb_blue.value_or(50) - 50) * 0.015f;
                                 for (size_t i = 0; i < pixel_count; ++i) {
                                     uint16_t r_val = 0, g_val = 0, b_val = 0;
                                     if (plane_major_rgb) {
@@ -1355,9 +1393,9 @@ void AscomCamera::camera_worker_loop(std::shared_ptr<std::promise<core::Result<C
                             }
 
                             frame.sensor_temp_c = sensor_temp_c_;
-                            frame.exposure_us = active_settings_.exposure_us.value_or(100000);
-                            frame.gain = active_settings_.gain.value_or(caps_.min_gain);
-                            frame.binning = active_settings_.binning.value_or(1);
+                            frame.exposure_us = cur_settings.exposure_us.value_or(100000);
+                            frame.gain = cur_settings.gain.value_or(caps_.min_gain);
+                            frame.binning = cur_settings.binning.value_or(1);
                             frame.source_width = source_width_;
                             frame.source_height = source_height_;
                             frame.source_fps = 0.0;

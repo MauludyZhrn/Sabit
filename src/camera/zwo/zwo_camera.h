@@ -56,7 +56,7 @@ private:
     // Current state & settings
     CameraCaps caps_{};
     CameraSettings active_settings_{};
-    bool is_open_{false};
+    std::atomic<bool> is_open_{false};
     std::atomic<bool> is_streaming_{false};
     std::atomic<bool> is_disconnected_{false};
     bool auto_reconnect_{true};

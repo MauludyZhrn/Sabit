@@ -1,4 +1,5 @@
 #include "src/imaging/io/mp4_writer.h"
+#include "src/core/utf8_path.h"
 #include <filesystem>
 #include <algorithm>
 #include <cstring>
@@ -57,8 +58,8 @@ core::Result<void> Mp4Writer::open(const std::string& file_path, int width, int 
         return core::Result<void>::err(core::ErrorCode::OutOfRange, "Dimensi video tidak valid untuk MP4");
     }
 
+    const std::filesystem::path p = core::utf8_to_path(file_path);
     try {
-        std::filesystem::path p(file_path);
         if (p.has_parent_path()) {
             std::filesystem::create_directories(p.parent_path());
         }
@@ -83,7 +84,7 @@ core::Result<void> Mp4Writer::open(const std::string& file_path, int width, int 
         const bool local_com = (hr_com == S_OK || hr_com == S_FALSE);
         const bool local_mf = SUCCEEDED(MFStartup(MF_VERSION));
         if (local_mf) {
-            std::wstring wpath = std::filesystem::path(file_path).wstring();
+            std::wstring wpath = p.wstring();
             IMFAttributes* attrs = nullptr;
             MFCreateAttributes(&attrs, 2);
             if (attrs) {
@@ -143,7 +144,7 @@ core::Result<void> Mp4Writer::open(const std::string& file_path, int width, int 
                 } else {
                     sink->Release();
                     std::error_code ec;
-                    std::filesystem::remove(file_path, ec);
+                    std::filesystem::remove(p, ec);
                 }
             }
             MFShutdown();
@@ -155,7 +156,7 @@ core::Result<void> Mp4Writer::open(const std::string& file_path, int width, int 
 #endif
 
     // Fallback: ISO Base Media File Format (MP4) raw box writer (supports small test dimensions like 32x32)
-    file_.open(file_path, std::ios::binary | std::ios::out | std::ios::trunc);
+    file_.open(p, std::ios::binary | std::ios::out | std::ios::trunc);
     if (!file_.is_open()) {
         return core::Result<void>::err(core::ErrorCode::SerializationError, "Gagal membuka file MP4 untuk penulisan");
     }

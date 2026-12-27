@@ -1,6 +1,7 @@
 #include "src/app/session.h"
 #include "src/core/clock.h"
 #include "src/core/logger.h"
+#include "src/core/utf8_path.h"
 
 #include <iomanip>
 #include <sstream>
@@ -115,21 +116,23 @@ bool Session::start(
         // Synthetic simulator sessions are explicitly tagged in folder name
         const std::string sim_prefix = (caps.driver == "sim") ? "[SIMULATOR]_" : "";
         std::string folder_name = sim_prefix + "Session_" + dt_str + "_" + clean_loc + "_" + clean_target;
-        std::filesystem::path base_path = base_captures_dir.empty() ? "Captures" : base_captures_dir;
-        std::filesystem::path session_dir = base_path / folder_name;
+        std::filesystem::path base_path = base_captures_dir.empty()
+            ? std::filesystem::path("Captures")
+            : core::utf8_to_path(base_captures_dir);
+        std::filesystem::path session_dir = base_path / core::utf8_to_path(folder_name);
 
         // Handle collision if folder already exists (non-throwing)
         std::error_code ec;
         int counter = 1;
         while (std::filesystem::exists(session_dir, ec) && !ec && counter < 10000) {
             folder_name = sim_prefix + "Session_" + dt_str + "_" + clean_loc + "_" + clean_target + "_" + std::to_string(counter++);
-            session_dir = base_path / folder_name;
+            session_dir = base_path / core::utf8_to_path(folder_name);
         }
 
         ec.clear();
         std::filesystem::create_directories(session_dir, ec);
         if (ec) {
-            SABIT_LOG_ERROR("Failed to create session directory: ", session_dir.string(), " (", ec.message(), ")");
+            SABIT_LOG_ERROR("Failed to create session directory: ", core::path_to_utf8(session_dir), " (", ec.message(), ")");
             return false;
         }
 
@@ -139,14 +142,14 @@ bool Session::start(
         std::filesystem::create_directories(logs_dir, ec);
         std::filesystem::create_directories(captures_dir, ec);
 
-        logs_dir_ = logs_dir.string();
-        captures_dir_ = captures_dir.string();
+        logs_dir_ = core::path_to_utf8(logs_dir);
+        captures_dir_ = core::path_to_utf8(captures_dir);
         current_event_dir_.clear();
         current_event_prefix_.clear();
 
         info_.session_id = folder_name;
         info_.folder_name = folder_name;
-        info_.folder_path = session_dir.string();
+        info_.folder_path = core::path_to_utf8(session_dir);
         info_.location = location;
         info_.target = target;
         info_.observer = observer;
@@ -235,6 +238,11 @@ void Session::update_counts(uint64_t captured, uint64_t recorded, uint64_t detec
     info_.detections_count = detections;
 }
 
+void Session::add_recorded_bytes(uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    info_.disk_usage_bytes += bytes;
+}
+
 void Session::set_mount_info(const std::string& driver, const std::string& name, const std::string& prog_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     info_.mount_driver = driver;
@@ -272,8 +280,9 @@ void Session::calculate_disk_usage_locked() {
     uint64_t total = 0;
     try {
         std::error_code ec;
-        if (!info_.folder_path.empty() && std::filesystem::exists(info_.folder_path, ec) && !ec) {
-            for (const auto& entry : std::filesystem::recursive_directory_iterator(info_.folder_path, ec)) {
+        const std::filesystem::path folder_p = core::utf8_to_path(info_.folder_path);
+        if (!info_.folder_path.empty() && std::filesystem::exists(folder_p, ec) && !ec) {
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(folder_p, ec)) {
                 if (ec) break;
                 if (entry.is_regular_file(ec) && !ec) {
                     auto sz = entry.file_size(ec);
@@ -285,7 +294,7 @@ void Session::calculate_disk_usage_locked() {
     info_.disk_usage_bytes = total;
 }
 
-void Session::write_manifest() {
+void Session::write_manifest(bool recalc_disk_usage) {
     SessionInfo snap;
     std::string snap_logs_dir;
     std::string snap_captures_dir;
@@ -297,25 +306,29 @@ void Session::write_manifest() {
         snap_captures_dir = captures_dir_;
     }
 
-    // Calculate disk usage outside mutex to avoid stalling UI/AI/capture threads
-    uint64_t total = 0;
-    try {
-        std::error_code ec;
-        if (std::filesystem::exists(snap.folder_path, ec) && !ec) {
-            for (const auto& entry : std::filesystem::recursive_directory_iterator(snap.folder_path, ec)) {
-                if (ec) break;
-                if (entry.is_regular_file(ec) && !ec) {
-                    auto sz = entry.file_size(ec);
-                    if (!ec) total += sz;
+    // Only traverse the entire session directory when explicitly requested (e.g. session finish);
+    // periodic 5s manifest writes use the incrementally tracked disk_usage_bytes (PERF-005).
+    if (recalc_disk_usage) {
+        uint64_t total = 0;
+        try {
+            std::error_code ec;
+            const std::filesystem::path folder_p = core::utf8_to_path(snap.folder_path);
+            if (std::filesystem::exists(folder_p, ec) && !ec) {
+                for (const auto& entry : std::filesystem::recursive_directory_iterator(folder_p, ec)) {
+                    if (ec) break;
+                    if (entry.is_regular_file(ec) && !ec) {
+                        auto sz = entry.file_size(ec);
+                        if (!ec) total += sz;
+                    }
                 }
             }
-        }
-    } catch (...) {}
-    snap.disk_usage_bytes = total;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (info_.folder_path == snap.folder_path) {
-            info_.disk_usage_bytes = total;
+        } catch (...) {}
+        snap.disk_usage_bytes = total;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (info_.folder_path == snap.folder_path) {
+                info_.disk_usage_bytes = total;
+            }
         }
     }
 
@@ -325,7 +338,7 @@ void Session::write_manifest() {
 void Session::write_manifest_unlocked(const SessionInfo& snap, const std::string& logs_dir, const std::string& captures_dir) const {
     if (snap.folder_path.empty()) return;
 
-    std::filesystem::path primary_dir = logs_dir.empty() ? std::filesystem::path(snap.folder_path) : std::filesystem::path(logs_dir);
+    std::filesystem::path primary_dir = logs_dir.empty() ? core::utf8_to_path(snap.folder_path) : core::utf8_to_path(logs_dir);
     std::filesystem::path final_path = primary_dir / "session.json";
     std::filesystem::path temp_path = primary_dir / "session.json.tmp";
 
@@ -392,7 +405,7 @@ void Session::write_manifest_unlocked(const SessionInfo& snap, const std::string
             }
 
             // Also duplicate manifest in root session folder for easy access
-            std::filesystem::path root_manifest = std::filesystem::path(snap.folder_path) / "session.json";
+            std::filesystem::path root_manifest = core::utf8_to_path(snap.folder_path) / "session.json";
             if (root_manifest != final_path) {
                 std::filesystem::copy_file(final_path, root_manifest, std::filesystem::copy_options::overwrite_existing, ec);
             }
@@ -433,18 +446,18 @@ std::string Session::begin_capture_event(const std::string& capture_type, int ta
     }
 
     std::filesystem::path base_cap = captures_dir_.empty()
-        ? (std::filesystem::path(info_.folder_path) / "captures")
-        : std::filesystem::path(captures_dir_);
-    std::filesystem::path event_path = base_cap / event_folder_name;
+        ? (core::utf8_to_path(info_.folder_path) / "captures")
+        : core::utf8_to_path(captures_dir_);
+    std::filesystem::path event_path = base_cap / core::utf8_to_path(event_folder_name);
 
     std::error_code ec;
     int col_idx = 1;
     while (std::filesystem::exists(event_path, ec) && !ec && col_idx < 1000) {
-        event_path = base_cap / (event_folder_name + "_" + std::to_string(col_idx++));
+        event_path = base_cap / core::utf8_to_path(event_folder_name + "_" + std::to_string(col_idx++));
     }
     ec.clear();
     std::filesystem::create_directories(event_path, ec);
-    current_event_dir_ = event_path.string();
+    current_event_dir_ = core::path_to_utf8(event_path);
 
     if (log_stream_.is_open()) {
         std::string time_str = core::Clock::to_iso8601(now);
@@ -465,56 +478,53 @@ void Session::end_capture_event() {
 std::string Session::get_frame_filepath(const std::string& ext, uint64_t seq) const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::filesystem::path dir = current_event_dir_.empty()
-        ? (captures_dir_.empty() ? std::filesystem::path(info_.folder_path) : std::filesystem::path(captures_dir_))
-        : std::filesystem::path(current_event_dir_);
+        ? (captures_dir_.empty() ? core::utf8_to_path(info_.folder_path) : core::utf8_to_path(captures_dir_))
+        : core::utf8_to_path(current_event_dir_);
 
     std::string prefix = current_event_prefix_.empty()
         ? sanitize_filename(info_.target.empty() ? "Hilal" : info_.target)
         : current_event_prefix_;
 
-    std::ostringstream ss;
     if (ext == "avi" || ext == "mp4") {
-        ss << (dir / (prefix + "." + ext)).string();
-    } else {
-        ss << (dir / (prefix + "_" + std::to_string(seq) + "." + ext)).string();
+        return core::path_to_utf8(dir / core::utf8_to_path(prefix + "." + ext));
     }
-    return ss.str();
+    return core::path_to_utf8(dir / core::utf8_to_path(prefix + "_" + std::to_string(seq) + "." + ext));
 }
 
 std::string Session::get_capture_metadata_csv_filepath() const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::filesystem::path dir = current_event_dir_.empty()
-        ? (captures_dir_.empty() ? std::filesystem::path(info_.folder_path) : std::filesystem::path(captures_dir_))
-        : std::filesystem::path(current_event_dir_);
-    return (dir / "capture_metadata.csv").string();
+        ? (captures_dir_.empty() ? core::utf8_to_path(info_.folder_path) : core::utf8_to_path(captures_dir_))
+        : core::utf8_to_path(current_event_dir_);
+    return core::path_to_utf8(dir / "capture_metadata.csv");
 }
 
 std::string Session::get_log_filepath() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::filesystem::path dir = logs_dir_.empty() ? std::filesystem::path(info_.folder_path) : std::filesystem::path(logs_dir_);
-    return (dir / "session.log").string();
+    std::filesystem::path dir = logs_dir_.empty() ? core::utf8_to_path(info_.folder_path) : core::utf8_to_path(logs_dir_);
+    return core::path_to_utf8(dir / "session.log");
 }
 
 std::string Session::get_detections_csv_filepath() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::filesystem::path dir = logs_dir_.empty() ? std::filesystem::path(info_.folder_path) : std::filesystem::path(logs_dir_);
-    return (dir / "detections.csv").string();
+    std::filesystem::path dir = logs_dir_.empty() ? core::utf8_to_path(info_.folder_path) : core::utf8_to_path(logs_dir_);
+    return core::path_to_utf8(dir / "detections.csv");
 }
 
 std::string Session::get_manifest_filepath() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::filesystem::path dir = logs_dir_.empty() ? std::filesystem::path(info_.folder_path) : std::filesystem::path(logs_dir_);
-    return (dir / "session.json").string();
+    std::filesystem::path dir = logs_dir_.empty() ? core::utf8_to_path(info_.folder_path) : core::utf8_to_path(logs_dir_);
+    return core::path_to_utf8(dir / "session.json");
 }
 
 std::string Session::get_logs_dir() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return logs_dir_.empty() ? (std::filesystem::path(info_.folder_path) / "logs").string() : logs_dir_;
+    return logs_dir_.empty() ? core::path_to_utf8(core::utf8_to_path(info_.folder_path) / "logs") : logs_dir_;
 }
 
 std::string Session::get_captures_dir() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return captures_dir_.empty() ? (std::filesystem::path(info_.folder_path) / "captures").string() : captures_dir_;
+    return captures_dir_.empty() ? core::path_to_utf8(core::utf8_to_path(info_.folder_path) / "captures") : captures_dir_;
 }
 
 std::string Session::get_current_event_dir() const {
@@ -533,26 +543,24 @@ bool Session::is_active() const {
 }
 
 bool Session::export_diagnostic_zip(const std::string& zip_dest_path, bool mask_coordinates) const {
-    std::string folder_path;
-    std::string manifest_path;
-    std::string log_path;
-    std::string csv_path;
+    std::filesystem::path manifest_path;
+    std::filesystem::path log_path;
+    std::filesystem::path csv_path;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (info_.folder_path.empty()) return false;
-        folder_path = info_.folder_path;
-        std::filesystem::path log_dir = logs_dir_.empty() ? std::filesystem::path(info_.folder_path) : std::filesystem::path(logs_dir_);
-        manifest_path = (log_dir / "session.json").string();
-        log_path = (log_dir / "session.log").string();
-        csv_path = (log_dir / "detections.csv").string();
+        std::filesystem::path log_dir = logs_dir_.empty() ? core::utf8_to_path(info_.folder_path) : core::utf8_to_path(logs_dir_);
+        manifest_path = log_dir / "session.json";
+        log_path = log_dir / "session.log";
+        csv_path = log_dir / "detections.csv";
     }
 
     // Perform all file I/O unlocked with non-throwing std::error_code
-    std::filesystem::path dest_dir = std::filesystem::path(zip_dest_path).replace_extension("");
+    std::filesystem::path dest_dir = core::utf8_to_path(zip_dest_path).replace_extension("");
     std::error_code ec;
     std::filesystem::create_directories(dest_dir, ec);
     if (ec) {
-        SABIT_LOG_ERROR("Failed to create diagnostic export directory: ", dest_dir.string(), " (", ec.message(), ")");
+        SABIT_LOG_ERROR("Failed to create diagnostic export directory: ", core::path_to_utf8(dest_dir), " (", ec.message(), ")");
         return false;
     }
 

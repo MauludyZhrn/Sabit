@@ -25,6 +25,9 @@ public:
     void set_record_target(int target_frames);
     void set_custom_status(const QString& text);
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 private:
     FluentBadge* camera_badge_{nullptr};
     FluentBadge* fps_badge_{nullptr};

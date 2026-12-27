@@ -1,4 +1,5 @@
 #include "src/ui/main_window.h"
+#include "src/core/utf8_path.h"
 #include "src/ui/theme/theme_manager.h"
 #include "src/ui/i18n/translator.h"
 #include "src/ui/widgets/collapsible_section.h"
@@ -228,7 +229,7 @@ MainWindow::MainWindow(app::AppController& controller, QWidget* parent)
     std::string model_p = (app_dir + "/models/hilal/yolov8s/hilal_yolov8s_640.onnx").toStdString();
     std::string manifest_p = (app_dir + "/models/manifest.json").toStdString();
     std::error_code fs_ec;
-    if (!std::filesystem::exists(model_p, fs_ec)) {
+    if (!std::filesystem::exists(core::utf8_to_path(model_p), fs_ec)) {
         model_p = "models/hilal/yolov8s/hilal_yolov8s_640.onnx";
         manifest_p = "models/manifest.json";
     }
@@ -236,7 +237,7 @@ MainWindow::MainWindow(app::AppController& controller, QWidget* parent)
     if (!ai_init_res.is_ok()) {
         // Fallback to legacy model path if v2 deployment directory is absent
         std::string legacy_p = (app_dir + "/models/hilal_v1.onnx").toStdString();
-        if (!std::filesystem::exists(legacy_p, fs_ec)) legacy_p = "models/hilal_v1.onnx";
+        if (!std::filesystem::exists(core::utf8_to_path(legacy_p), fs_ec)) legacy_p = "models/hilal_v1.onnx";
         controller_.init_ai(legacy_p, manifest_p);
     }
     load_persisted_settings();
@@ -283,6 +284,98 @@ MainWindow::~MainWindow() {
     }
     controller_.set_status_message_callback(nullptr);
     controller_.set_ai_annotated_image_writer(nullptr);
+    join_controller_tasks();
+}
+
+void MainWindow::closeEvent(QCloseEvent* event) {
+    if (controller_.is_recording() && QGuiApplication::platformName() != "offscreen") {
+        const bool is_id = (Translator::instance().language() == Language::Indonesian);
+        const auto ans = QMessageBox::question(
+            this,
+            is_id ? "Perekaman Sedang Aktif" : "Recording In Progress",
+            is_id ? "Perekaman sedang berjalan. Yakin ingin menghentikan perekaman dan menutup Sabit?"
+                  : "A recording is currently in progress. Are you sure you want to stop recording and exit Sabit?",
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No
+        );
+        if (ans != QMessageBox::Yes) {
+            event->ignore();
+            return;
+        }
+        controller_.stop_recording();
+    }
+
+    if (alive_flag_) {
+        alive_flag_->store(false);
+    }
+    if (update_timer_) {
+        update_timer_->stop();
+    }
+    controller_.set_status_message_callback(nullptr);
+    controller_.set_ai_annotated_image_writer(nullptr);
+    join_controller_tasks();
+    QMainWindow::closeEvent(event);
+}
+
+void MainWindow::resizeEvent(QResizeEvent* event) {
+    QMainWindow::resizeEvent(event);
+    const bool compact = (width() < 1260);
+    if (lbl_target_) lbl_target_->setVisible(!compact);
+    if (lbl_fmt_) lbl_fmt_->setVisible(!compact);
+    if (lbl_limit_) lbl_limit_->setVisible(!compact);
+    if (lbl_zoom_) lbl_zoom_->setVisible(!compact);
+    if (lbl_conf_) lbl_conf_->setVisible(!compact);
+    const Qt::ToolButtonStyle aux_style = compact ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon;
+    if (btn_reticle_) btn_reticle_->setToolButtonStyle(aux_style);
+    if (btn_grid_) btn_grid_->setToolButtonStyle(aux_style);
+}
+
+void MainWindow::launch_controller_task(std::function<void()> task) {
+    std::vector<std::thread> to_join;
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard<std::mutex> lk(tasks_mutex_);
+        auto it = controller_tasks_.begin();
+        while (it != controller_tasks_.end()) {
+            if (it->done && it->done->load()) {
+                if (it->worker.joinable()) {
+                    to_join.push_back(std::move(it->worker));
+                }
+                it = controller_tasks_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        controller_tasks_.push_back(TrackedTask{
+            std::thread([fn = std::move(task), done]() {
+                try {
+                    fn();
+                } catch (...) {
+                }
+                done->store(true);
+            }),
+            done
+        });
+    }
+    for (auto& t : to_join) {
+        if (t.joinable()) t.join();
+    }
+}
+
+void MainWindow::join_controller_tasks() {
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> lk(tasks_mutex_);
+        for (auto& item : controller_tasks_) {
+            if (item.worker.joinable()) {
+                to_join.push_back(std::move(item.worker));
+            }
+        }
+        controller_tasks_.clear();
+    }
+    for (auto& t : to_join) {
+        if (t.joinable()) t.join();
+    }
 }
 
 QIcon MainWindow::get_asset_icon(const QString& filename) const {
@@ -1489,7 +1582,7 @@ void MainWindow::on_open_capture_folder() {
     if (controller_.is_session_active()) {
         std::string cap_sub = controller_.session().get_captures_dir();
         std::error_code ec;
-        if (!cap_sub.empty() && std::filesystem::exists(cap_sub, ec)) {
+        if (!cap_sub.empty() && std::filesystem::exists(core::utf8_to_path(cap_sub), ec)) {
             folder_path = cap_sub;
         } else {
             folder_path = controller_.session_info().folder_path;
@@ -1497,8 +1590,9 @@ void MainWindow::on_open_capture_folder() {
     }
     try {
         std::error_code ec;
-        std::filesystem::create_directories(folder_path, ec);
-        std::string abs_path = std::filesystem::absolute(folder_path, ec).string();
+        const std::filesystem::path fp = core::utf8_to_path(folder_path);
+        std::filesystem::create_directories(fp, ec);
+        std::string abs_path = core::path_to_utf8(std::filesystem::absolute(fp, ec));
         QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(abs_path)));
         bool is_id = (Translator::instance().language() == Language::Indonesian);
         video_widget_->show_toast(is_id ? "Membuka Folder Tangkapan" : "Opening Capture Folder");
@@ -1530,7 +1624,7 @@ void MainWindow::on_delete_capture_clicked() {
         ? controller_.session().get_captures_dir()
         : controller_.captures_dir();
     std::error_code fs_ec;
-    if (!std::filesystem::exists(folder_path, fs_ec) && controller_.is_session_active()) {
+    if (!std::filesystem::exists(core::utf8_to_path(folder_path), fs_ec) && controller_.is_session_active()) {
         folder_path = controller_.session_info().folder_path;
     }
 
@@ -1696,7 +1790,7 @@ void MainWindow::on_export_pdf_clicked() {
 }
 
 void MainWindow::on_open_detection_log() {
-    std::string csv_path = (std::filesystem::path(controller_.captures_dir()) / "logs" / "detections.csv").string();
+    std::string csv_path = core::path_to_utf8(core::utf8_to_path(controller_.captures_dir()) / "logs" / "detections.csv");
     if (controller_.is_session_active()) {
         std::string sess_csv = controller_.session().get_detections_csv_filepath();
         if (!sess_csv.empty()) {
@@ -1704,7 +1798,7 @@ void MainWindow::on_open_detection_log() {
         }
     }
     try {
-        std::filesystem::path p(csv_path);
+        std::filesystem::path p = core::utf8_to_path(csv_path);
         if (p.has_parent_path()) {
             std::filesystem::create_directories(p.parent_path());
         }
@@ -1712,7 +1806,7 @@ void MainWindow::on_open_detection_log() {
             std::ofstream ofs(p);
             ofs << detect::DetectionLogger::csv_header() << "\n";
         }
-        std::string abs_path = std::filesystem::absolute(p).string();
+        std::string abs_path = core::path_to_utf8(std::filesystem::absolute(p));
         QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(abs_path)));
         bool is_id = (Translator::instance().language() == Language::Indonesian);
         video_widget_->show_toast(is_id ? "Membuka Log CSV Deteksi AI" : "Opening AI Detection CSV Log");
@@ -1953,15 +2047,15 @@ void MainWindow::disconnect_camera_async() {
 
     QPointer<MainWindow> self(this);
     auto alive = alive_flag_;
-    std::thread([this, self, alive]() {
+    launch_controller_task([this, self, alive]() {
         controller_.disconnect_camera();
-        if (!alive || !alive->load()) return;
+        if (!alive || !alive->load() || QCoreApplication::instance() == nullptr) return;
         QMetaObject::invokeMethod(qApp, [self, alive]() {
             if (!alive || !alive->load() || !self) return;
             self->is_disconnecting_camera_.store(false);
             self->rebuild_cameras_menu();
         }, Qt::QueuedConnection);
-    }).detach();
+    });
 }
 
 void MainWindow::connect_camera_async(const camera::CameraId& cam) {
@@ -1974,14 +2068,14 @@ void MainWindow::connect_camera_async(const camera::CameraId& cam) {
 
     QPointer<MainWindow> self(this);
     auto alive = alive_flag_;
-    std::thread([this, self, alive, cam]() {
+    launch_controller_task([this, self, alive, cam]() {
         auto res = controller_.connect_camera(cam);
-        if (!alive || !alive->load()) return;
+        if (!alive || !alive->load() || QCoreApplication::instance() == nullptr) return;
         QMetaObject::invokeMethod(qApp, [self, alive, cam, res]() {
             if (!alive || !alive->load() || !self) return;
             self->handle_camera_connected(cam, res);
         }, Qt::QueuedConnection);
-    }).detach();
+    });
 }
 
 void MainWindow::handle_camera_connected(const camera::CameraId& cam, const core::Result<camera::CameraCaps>& res) {
@@ -2030,9 +2124,9 @@ void MainWindow::connect_mount_async(const mount::MountId& m) {
 
     QPointer<MainWindow> self(this);
     auto alive = alive_flag_;
-    std::thread([this, self, alive, m]() {
+    launch_controller_task([this, self, alive, m]() {
         auto res = controller_.connect_mount(m);
-        if (!alive || !alive->load()) return;
+        if (!alive || !alive->load() || QCoreApplication::instance() == nullptr) return;
 
         QMetaObject::invokeMethod(qApp, [self, alive, m, res]() {
             if (!alive || !alive->load() || !self) return;
@@ -2069,16 +2163,16 @@ void MainWindow::connect_mount_async(const mount::MountId& m) {
                     QString::fromStdString(res.error().message));
             }
         }, Qt::QueuedConnection);
-    }).detach();
+    });
 }
 
 void MainWindow::disconnect_mount_async() {
     if (is_connecting_mount_.load()) return;
     QPointer<MainWindow> self(this);
     auto alive = alive_flag_;
-    std::thread([this, self, alive]() {
+    launch_controller_task([this, self, alive]() {
         controller_.disconnect_mount();
-        if (!alive || !alive->load()) return;
+        if (!alive || !alive->load() || QCoreApplication::instance() == nullptr) return;
         QMetaObject::invokeMethod(qApp, [self, alive]() {
             if (!alive || !alive->load() || !self) return;
             if (self->mount_panel_) {
@@ -2092,7 +2186,7 @@ void MainWindow::disconnect_mount_async() {
                 self->video_widget_->show_toast(is_id ? "Mount Teleskop Terputus" : "Telescope Mount Disconnected");
             }
         }, Qt::QueuedConnection);
-    }).detach();
+    });
 }
 
 void MainWindow::on_connect_camera_clicked() {
@@ -2333,7 +2427,7 @@ void MainWindow::on_check_updates_clicked(bool silent_startup) {
 
     std::thread([self, alive, manifest_url, silent_startup]() {
         UpdateInfo info = UpdateDialog::fetch_latest_update_sync(manifest_url);
-        if (!alive || !alive->load()) return;
+        if (!alive || !alive->load() || QCoreApplication::instance() == nullptr) return;
 
         QMetaObject::invokeMethod(qApp, [self, alive, info, silent_startup]() {
             if (!alive || !alive->load() || !self) return;
@@ -2726,7 +2820,7 @@ void MainWindow::on_about_clicked() {
     if (is_id) {
         QMessageBox::about(this, "Tentang Sabit",
             "<h3>Sabit \xe2\x80\x94 Presisi Otomatis Pengamatan Hilal</h3>"
-            "<p><b>Versi 1.2.9</b> (Native C++20 / Qt 6.8)</p>"
+            "<p><b>Versi 1.3.0</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Aplikasi observasi dan pembuktian rukyatul hilal terintegrasi dengan pemrosesan citra 16-bit, "
             "<i>plate solving</i> astrometri bintang, kontrol <b>ASCOM Telescope Mount</b>, kalkulasi astronomi toposentrik presisi, "
             "dan deteksi kecerdasan buatan (<i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i>) berkoordinat Alt/Az nyata.</p>"
@@ -2739,7 +2833,7 @@ void MainWindow::on_about_clicked() {
     } else {
         QMessageBox::about(this, "About Sabit",
             "<h3>Sabit \xe2\x80\x94 Automated Precision for Lunar Sighting</h3>"
-            "<p><b>Version 1.2.9</b> (Native C++20 / Qt 6.8)</p>"
+            "<p><b>Version 1.3.0</b> (Native C++20 / Qt 6.8)</p>"
             "<p>Integrated lunar crescent (<i>hilal</i>) sighting application featuring 16-bit astronomical image processing, "
             "astrometric star plate solving, <b>ASCOM Telescope Mount</b> integration, precision topocentric ephemeris calculations, "
             "and <i>ONNX Runtime Dual-Model YOLOv8s / YOLOv8n</i> AI detection with auditable Alt/Az telemetry.</p>"
@@ -2753,13 +2847,16 @@ void MainWindow::on_about_clicked() {
 }
 
 void MainWindow::on_timer_tick() {
-    // 1. Video Preview (only copy/upload when a genuinely new frame version arrived)
+    const bool cam_ok = controller_.camera_status().is_connected;
+    const bool rec_now = controller_.is_recording();
+
+    // 1. Video Preview (zero-copy shared_ptr; only upload when a genuinely new frame version arrived)
     const uint64_t cur_ver = controller_.preview_version();
     if (cur_ver != 0 && cur_ver != last_preview_version_) {
-        auto preview_opt = controller_.get_latest_preview();
-        if (preview_opt.has_value()) {
+        auto preview_ptr = controller_.get_latest_preview_shared();
+        if (preview_ptr) {
             last_preview_version_ = cur_ver;
-            const auto& p = *preview_opt;
+            const auto& p = *preview_ptr;
             video_widget_->update_frame(p.rgb_pixels, p.width, p.height);
             video_widget_->set_show_timestamp(p.timestamp_frames);
             histogram_widget_->update_histogram_rgb(p.histogram_r, p.histogram_g, p.histogram_b, p.histogram_256, p.is_color_histogram);
@@ -2781,7 +2878,7 @@ void MainWindow::on_timer_tick() {
                 QString::fromStdString(p.source_pixel_format)
             );
         }
-    } else if (!controller_.camera_status().is_connected) {
+    } else if (!cam_ok && (last_cam_connected_ || !video_widget_->is_empty())) {
         last_preview_version_ = 0;
         if (!video_widget_->is_empty()) {
             video_widget_->clear_frame();
@@ -2792,14 +2889,16 @@ void MainWindow::on_timer_tick() {
         }
     }
 
-    // 2. AI Overlay
-    auto dets = controller_.get_latest_overlay(500);
-    video_widget_->update_detections(dets);
+    // 2. AI Overlay (only query when AI is active or clearing a stale overlay)
+    if (controller_.is_ai_enabled() || had_ai_overlay_) {
+        auto dets = controller_.get_latest_overlay(500);
+        had_ai_overlay_ = !dets.empty();
+        video_widget_->update_detections(dets);
+    }
 
     // 3. Ephemeris (calculate real-time position; cache sunset/moonset/ijtima per site + local date)
-    static int eph_counter = 0;
-    if (++eph_counter >= 8) { // update every ~250ms for smooth real-time clock & sky tracking
-        eph_counter = 0;
+    if (++eph_tick_counter_ >= 8) { // update every ~250ms for smooth real-time clock & sky tracking
+        eph_tick_counter_ = 0;
         auto now = core::Clock::now_utc();
         auto site = controller_.observer_site();
         auto phen = controller_.calculate_ephemeris(now);
@@ -2834,25 +2933,32 @@ void MainWindow::on_timer_tick() {
         }
     }
 
-    // 4. Live Log Update
-    if (live_log_panel_) {
+    // 4. Live Log Update (~8 Hz to reduce mutex traffic while staying responsive)
+    if (live_log_panel_ && (++log_tick_counter_ >= 4)) {
+        log_tick_counter_ = 0;
         live_log_panel_->poll_logs();
     }
 
-    // 5. System Status Bar
-    auto sys_st = controller_.get_system_status();
-    status_bar_->update_status(sys_st);
+    // 5. System Status Bar (4 Hz steady-state, immediate on connect/record state transitions)
+    const bool state_changed = (cam_ok != last_cam_connected_) || (rec_now != last_recording_state_);
+    if (state_changed || (++status_tick_counter_ >= 8)) {
+        status_tick_counter_ = 0;
+        auto sys_st = controller_.get_system_status();
+        status_bar_->update_status(sys_st);
 
-    // If recording was active and now finished automatically (e.g. hit frame limit)
-    if (btn_record_ && btn_record_->isChecked() && !sys_st.is_recording) {
-        btn_record_->setChecked(false);
-        btn_record_->setText(tr_str("record"));
+        // If recording was active and now finished automatically (e.g. hit frame limit)
+        if (btn_record_ && btn_record_->isChecked() && !sys_st.is_recording) {
+            btn_record_->setChecked(false);
+            btn_record_->setText(tr_str("record"));
+        }
+
+        btn_stop_->setEnabled(sys_st.is_recording);
+        btn_record_->setEnabled(cam_ok || sys_st.is_recording);
+        btn_quick_capture_->setEnabled(cam_ok);
     }
 
-    const bool cam_ok = controller_.camera_status().is_connected;
-    btn_stop_->setEnabled(sys_st.is_recording);
-    btn_record_->setEnabled(cam_ok || sys_st.is_recording);
-    btn_quick_capture_->setEnabled(cam_ok);
+    last_cam_connected_ = cam_ok;
+    last_recording_state_ = rec_now;
 }
 
 } // namespace sabit::ui

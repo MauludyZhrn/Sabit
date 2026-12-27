@@ -1,5 +1,6 @@
 #include "src/core/logger.h"
 #include "src/core/clock.h"
+#include "src/core/utf8_path.h"
 #include <iostream>
 #include <fstream>
 #include <mutex>
@@ -33,8 +34,9 @@ void Logger::init(const std::string& app_log_dir, bool verbose) {
 
     if (!app_log_dir.empty()) {
         try {
-            std::filesystem::create_directories(app_log_dir);
-            std::string log_file = app_log_dir + "/app.log";
+            std::filesystem::path dir_path = utf8_to_path(app_log_dir);
+            std::filesystem::create_directories(dir_path);
+            std::filesystem::path log_file = dir_path / "app.log";
             g_app_log_stream.open(log_file, std::ios::out | std::ios::app);
         } catch (...) {
             std::cerr << "[Logger] Failed to open app log directory: " << app_log_dir << std::endl;
@@ -48,11 +50,11 @@ void Logger::set_session_log(const std::string& session_log_path) {
         g_session_log_stream.close();
     }
     try {
-        std::filesystem::path p(session_log_path);
+        std::filesystem::path p = utf8_to_path(session_log_path);
         if (p.has_parent_path()) {
             std::filesystem::create_directories(p.parent_path());
         }
-        g_session_log_stream.open(session_log_path, std::ios::out | std::ios::app);
+        g_session_log_stream.open(p, std::ios::out | std::ios::app);
     } catch (...) {
         std::cerr << "[Logger] Failed to open session log: " << session_log_path << std::endl;
     }

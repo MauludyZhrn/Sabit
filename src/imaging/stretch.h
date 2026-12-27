@@ -73,11 +73,36 @@ struct StretchConfig {
 
 class ImageStretcher {
 public:
+    struct ChannelStretch {
+        float bp{0.0f};
+        float wp{65535.0f};
+        float mtf_m{0.5f};   // 0.5 == linear identity
+        bool use_mtf{false};
+    };
+
+    struct TemporalState {
+        float smooth_black{0.0f};
+        float smooth_white{65535.0f};
+        float smooth_gamma{1.0f};
+        std::array<ChannelStretch, 3> smooth_ch{};
+        bool smooth_initialized{false};
+        AutoStretchMode last_auto_mode{AutoStretchMode::StfHilal};
+        bool last_unlinked_rgb{true};
+        bool last_unlinked_active{false};
+        float ref_centroid_x{-1.0f};
+        float ref_centroid_y{-1.0f};
+        int last_stab_w{0};
+        int last_stab_h{0};
+    };
+
     explicit ImageStretcher(StretchConfig config = {});
     ~ImageStretcher() = default;
 
     void set_config(const StretchConfig& config);
     [[nodiscard]] StretchConfig config() const noexcept { return config_; }
+    [[nodiscard]] uint64_t generation() const noexcept { return config_generation_; }
+    [[nodiscard]] TemporalState get_temporal_state() const noexcept;
+    void set_temporal_state(const TemporalState& st) noexcept;
 
     void reset_temporal_smoothing();
 
@@ -151,13 +176,6 @@ public:
     );
 
 private:
-    struct ChannelStretch {
-        float bp{0.0f};
-        float wp{65535.0f};
-        float mtf_m{0.5f};   // 0.5 == linear identity
-        bool use_mtf{false};
-    };
-
     struct ChannelStats {
         float median{0.0f};
         float mad{0.0f};
@@ -173,6 +191,7 @@ private:
     void apply_sharpen(uint8_t* img, int w, int h, int channels = 1) const;
 
     StretchConfig config_;
+    uint64_t config_generation_{0};
     float smooth_black_{0.0f};
     float smooth_white_{65535.0f};
     float smooth_gamma_{1.0f};

@@ -1,4 +1,5 @@
 #include "src/imaging/io/avi_writer.h"
+#include "src/core/utf8_path.h"
 #include <filesystem>
 #include <algorithm>
 #include <cstring>
@@ -38,8 +39,8 @@ core::Result<void> AviWriter::open(const std::string& file_path, int width, int 
         return core::Result<void>::err(core::ErrorCode::OutOfRange, "Dimensi video tidak valid untuk AVI");
     }
 
+    const std::filesystem::path p = core::utf8_to_path(file_path);
     try {
-        std::filesystem::path p(file_path);
         if (p.has_parent_path()) {
             std::filesystem::create_directories(p.parent_path());
         }
@@ -47,7 +48,7 @@ core::Result<void> AviWriter::open(const std::string& file_path, int width, int 
         return core::Result<void>::err(core::ErrorCode::SerializationError, std::string("Gagal membuat direktori AVI: ") + e.what());
     }
 
-    file_.open(file_path, std::ios::binary | std::ios::out | std::ios::trunc);
+    file_.open(p, std::ios::binary | std::ios::out | std::ios::trunc);
     if (!file_.is_open()) {
         return core::Result<void>::err(core::ErrorCode::SerializationError, "Gagal membuka file AVI untuk penulisan");
     }

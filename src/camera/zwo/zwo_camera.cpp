@@ -1,6 +1,7 @@
 #include "src/camera/zwo/zwo_camera.h"
 #include "src/core/clock.h"
 #include "src/core/logger.h"
+#include "src/core/utf8_path.h"
 #include <windows.h>
 #include <iostream>
 #include <algorithm>
@@ -21,31 +22,34 @@ ZwoCamera::~ZwoCamera() {
 bool ZwoCamera::load_sdk() {
     if (dll_handle_) return true;
 
-    char exe_buf[MAX_PATH] = {0};
-    GetModuleFileNameA(NULL, exe_buf, MAX_PATH);
+    wchar_t exe_buf[MAX_PATH] = {0};
+    GetModuleFileNameW(NULL, exe_buf, MAX_PATH);
     std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
 
+    // Always prioritize application directory (exe_dir) before any fallback to prevent CWD DLL preloading (HIGH-002)
     const std::vector<std::filesystem::path> candidates = {
-        dll_path_,
-        "ASICamera2.dll",
-        "vendor/zwo/ASICamera2.dll",
-        ".onyx_ref/Onyx_Test/ASICamera2.dll",
         exe_dir / "ASICamera2.dll",
         exe_dir / "vendor" / "zwo" / "ASICamera2.dll",
         exe_dir.parent_path() / "vendor" / "zwo" / "ASICamera2.dll",
-        exe_dir.parent_path() / ".onyx_ref" / "Onyx_Test" / "ASICamera2.dll"
+        core::utf8_to_path(dll_path_)
     };
 
     HMODULE mod = nullptr;
     for (const auto& cand : candidates) {
+        if (cand.empty()) continue;
         std::error_code ec;
-        if (std::filesystem::exists(cand, ec)) {
-            mod = LoadLibraryA(cand.string().c_str());
-            if (mod) break;
+        if (std::filesystem::exists(cand, ec) && !ec) {
+            auto abs_path = std::filesystem::absolute(cand, ec);
+            if (!ec) {
+                mod = LoadLibraryExW(abs_path.wstring().c_str(), NULL,
+                                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if (mod) break;
+            }
         }
     }
     if (!mod) {
-        mod = LoadLibraryA("ASICamera2.dll");
+        mod = LoadLibraryExW(L"ASICamera2.dll", NULL,
+                             LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
     if (!mod) {
         SABIT_LOG_WARN("ZWO SDK DLL not found at: ", dll_path_);
@@ -433,8 +437,12 @@ bool ZwoCamera::try_reconnect() {
         int n = p_ASIGetNumOfConnectedCameras();
         if (n > 0) {
             if (p_ASIOpenCamera(camera_id_) == ASI_SUCCESS && p_ASIInitCamera(camera_id_) == ASI_SUCCESS) {
-                // Reapply last active settings
-                execute_apply_hardware(active_settings_);
+                // Reapply last active settings safely under cmd_mutex_
+                {
+                    std::lock_guard<std::mutex> clk(cmd_mutex_);
+                    CameraSettings saved = active_settings_;
+                    execute_apply_hardware(saved);
+                }
                 p_ASIStartVideoCapture(camera_id_);
                 is_disconnected_.store(false);
                 SABIT_LOG_INFO("[ZWO Reconnect] Successfully reconnected to camera ID: ", camera_id_);
@@ -534,8 +542,11 @@ void ZwoCamera::camera_worker_loop() {
                 sensor_temp_c_ = temp_raw / 10.0;
             }
             frame.sensor_temp_c = sensor_temp_c_;
-            frame.exposure_us = active_settings_.exposure_us.value_or(100000);
-            frame.gain = active_settings_.gain.value_or(100.0);
+            {
+                std::lock_guard<std::mutex> clk(cmd_mutex_);
+                frame.exposure_us = active_settings_.exposure_us.value_or(100000);
+                frame.gain = active_settings_.gain.value_or(100.0);
+            }
             frame.binning = bin;
             frame.timestamp_utc = core::Clock::now_utc();
             frame.clock_sync = core::Clock::get_sync();

@@ -58,6 +58,7 @@ void ImageStretcher::set_config(const StretchConfig& config) {
         smooth_initialized_ = false;
     }
     config_ = config;
+    ++config_generation_;
 }
 
 void ImageStretcher::reset_temporal_smoothing() {
@@ -67,6 +68,39 @@ void ImageStretcher::reset_temporal_smoothing() {
     smooth_gamma_ = 1.0f;
     ref_centroid_x_ = -1.0f;
     ref_centroid_y_ = -1.0f;
+    ++config_generation_;
+}
+
+ImageStretcher::TemporalState ImageStretcher::get_temporal_state() const noexcept {
+    TemporalState st{};
+    st.smooth_black = smooth_black_;
+    st.smooth_white = smooth_white_;
+    st.smooth_gamma = smooth_gamma_;
+    st.smooth_ch = smooth_ch_;
+    st.smooth_initialized = smooth_initialized_;
+    st.last_auto_mode = last_auto_mode_;
+    st.last_unlinked_rgb = last_unlinked_rgb_;
+    st.last_unlinked_active = last_unlinked_active_;
+    st.ref_centroid_x = ref_centroid_x_;
+    st.ref_centroid_y = ref_centroid_y_;
+    st.last_stab_w = last_stab_w_;
+    st.last_stab_h = last_stab_h_;
+    return st;
+}
+
+void ImageStretcher::set_temporal_state(const TemporalState& st) noexcept {
+    smooth_black_ = st.smooth_black;
+    smooth_white_ = st.smooth_white;
+    smooth_gamma_ = st.smooth_gamma;
+    smooth_ch_ = st.smooth_ch;
+    smooth_initialized_ = st.smooth_initialized;
+    last_auto_mode_ = st.last_auto_mode;
+    last_unlinked_rgb_ = st.last_unlinked_rgb;
+    last_unlinked_active_ = st.last_unlinked_active;
+    ref_centroid_x_ = st.ref_centroid_x;
+    ref_centroid_y_ = st.ref_centroid_y;
+    last_stab_w_ = st.last_stab_w;
+    last_stab_h_ = st.last_stab_h;
 }
 
 float ImageStretcher::eval_mtf(float x, float m) noexcept {

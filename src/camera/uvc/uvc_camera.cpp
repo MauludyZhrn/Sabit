@@ -221,8 +221,8 @@ void enum_registry_pnp_video_classes(std::vector<CameraId>& list, std::set<std::
 } // namespace
 
 UvcCamera::UvcCamera() {
-    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    com_owned_ = (hr == S_OK || hr == S_FALSE);
+    // MFStartup/MFShutdown is process-wide ref-counted; per-thread COM init/uninit is handled via MFScope
+    // on each thread that enters open(), close(), execute_apply_hardware(), or worker_loop().
     mf_started_ = SUCCEEDED(MFStartup(MF_VERSION));
 }
 
@@ -231,10 +231,6 @@ UvcCamera::~UvcCamera() {
     if (mf_started_) {
         MFShutdown();
         mf_started_ = false;
-    }
-    if (com_owned_) {
-        CoUninitialize();
-        com_owned_ = false;
     }
 }
 
@@ -732,11 +728,12 @@ void UvcCamera::update_caps_from_active_mode() {
 }
 
 core::Result<CameraCaps> UvcCamera::open(const CameraId& id) {
+    MFScope open_com_guard;
     stop();
     std::lock_guard<std::mutex> lock(state_mutex_);
-    if (is_open_) {
+    if (is_open_.load()) {
         release_mf_resources();
-        is_open_ = false;
+        is_open_.store(false);
     }
 
     int requested_idx = -1;
@@ -924,22 +921,25 @@ core::Result<CameraCaps> UvcCamera::open(const CameraId& id) {
 
     update_caps_from_active_mode();
 
-    active_settings_.exposure_us = (source_fps_ >= 1.0)
-        ? static_cast<int64_t>(std::lround(1000000.0 / source_fps_))
-        : 33333;
-    active_settings_.auto_exposure = false;
-    active_settings_.gain = 0.0;
-    active_settings_.auto_gain = false;
-    active_settings_.wb_red = 50;
-    active_settings_.wb_blue = 50;
-    active_settings_.binning = 1;
-    active_settings_.bit_depth = 8;
-    active_settings_.roi = Roi{0, 0, source_width_, source_height_};
-    active_settings_.target_width = source_width_;
-    active_settings_.target_height = source_height_;
-    active_settings_.target_fps = source_fps_;
+    {
+        std::lock_guard<std::mutex> clk(cmd_mutex_);
+        active_settings_.exposure_us = (source_fps_ >= 1.0)
+            ? static_cast<int64_t>(std::lround(1000000.0 / source_fps_))
+            : 33333;
+        active_settings_.auto_exposure = false;
+        active_settings_.gain = 0.0;
+        active_settings_.auto_gain = false;
+        active_settings_.wb_red = 50;
+        active_settings_.wb_blue = 50;
+        active_settings_.binning = 1;
+        active_settings_.bit_depth = 8;
+        active_settings_.roi = Roi{0, 0, source_width_, source_height_};
+        active_settings_.target_width = source_width_;
+        active_settings_.target_height = source_height_;
+        active_settings_.target_fps = source_fps_;
+    }
 
-    is_open_ = true;
+    is_open_.store(true);
     is_disconnected_.store(false);
 
     char log_buf[320];
@@ -956,6 +956,7 @@ core::Result<CameraCaps> UvcCamera::open(const CameraId& id) {
 }
 
 void UvcCamera::close() {
+    MFScope close_com_guard;
     stop();
     std::lock_guard<std::mutex> lock(state_mutex_);
     release_mf_resources();
@@ -967,7 +968,7 @@ void UvcCamera::close() {
     capture_width_ = 0;
     capture_height_ = 0;
     resolution_fallback_used_ = false;
-    is_open_ = false;
+    is_open_.store(false);
 }
 
 CameraCaps UvcCamera::caps() const {
@@ -978,7 +979,7 @@ CameraCaps UvcCamera::caps() const {
 CameraStatus UvcCamera::status() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
     CameraStatus st{};
-    st.is_connected = is_open_ && !is_disconnected_.load();
+    st.is_connected = is_open_.load() && !is_disconnected_.load();
     st.is_streaming = is_streaming_.load();
     st.actual_fps = actual_fps_;
     st.frames_captured = frames_captured_;
@@ -993,37 +994,43 @@ CameraStatus UvcCamera::status() const {
 }
 
 core::Result<CameraSettings> UvcCamera::execute_apply_hardware(const CameraSettings& req, bool apply_mode) {
-    if (!is_open_ || !mf_source_) {
+    MFScope apply_com_guard;
+    if (!is_open_.load() || !mf_source_) {
         return core::Result<CameraSettings>::err(core::Error(core::ErrorCode::InvalidState, "Camera not open"));
     }
 
     IMFMediaSource* pSource = reinterpret_cast<IMFMediaSource*>(mf_source_);
     IMFSourceReader* pReader = reinterpret_cast<IMFSourceReader*>(mf_reader_);
 
-    if (req.wb_red.has_value()) {
-        active_settings_.wb_red = std::clamp(*req.wb_red, 0, 100);
-    }
-    if (req.wb_blue.has_value()) {
-        active_settings_.wb_blue = std::clamp(*req.wb_blue, 0, 100);
-    }
-    if (req.auto_exposure.has_value()) {
-        active_settings_.auto_exposure = *req.auto_exposure;
-    }
-    if (req.exposure_us.has_value()) {
-        active_settings_.exposure_us = std::clamp<int64_t>(*req.exposure_us, caps_.min_exposure_us, caps_.max_exposure_us);
-    }
-    if (req.auto_gain.has_value()) {
-        active_settings_.auto_gain = *req.auto_gain;
-    }
-    if (req.gain.has_value()) {
-        active_settings_.gain = std::clamp(*req.gain, caps_.min_gain, caps_.max_gain);
-    }
-    if (req.crop_dslr_pillarbox.has_value()) {
-        crop_dslr_pillarbox_ = *req.crop_dslr_pillarbox;
-        active_settings_.crop_dslr_pillarbox = crop_dslr_pillarbox_;
-        auto [cw, ch] = compute_uvc_capture_dims(source_width_, source_height_, crop_dslr_pillarbox_);
-        capture_width_ = cw;
-        capture_height_ = ch;
+    CameraSettings snap{};
+    {
+        std::lock_guard<std::mutex> clk(cmd_mutex_);
+        if (req.wb_red.has_value()) {
+            active_settings_.wb_red = std::clamp(*req.wb_red, 0, 100);
+        }
+        if (req.wb_blue.has_value()) {
+            active_settings_.wb_blue = std::clamp(*req.wb_blue, 0, 100);
+        }
+        if (req.auto_exposure.has_value()) {
+            active_settings_.auto_exposure = *req.auto_exposure;
+        }
+        if (req.exposure_us.has_value()) {
+            active_settings_.exposure_us = std::clamp<int64_t>(*req.exposure_us, caps_.min_exposure_us, caps_.max_exposure_us);
+        }
+        if (req.auto_gain.has_value()) {
+            active_settings_.auto_gain = *req.auto_gain;
+        }
+        if (req.gain.has_value()) {
+            active_settings_.gain = std::clamp(*req.gain, caps_.min_gain, caps_.max_gain);
+        }
+        if (req.crop_dslr_pillarbox.has_value()) {
+            crop_dslr_pillarbox_ = *req.crop_dslr_pillarbox;
+            active_settings_.crop_dslr_pillarbox = crop_dslr_pillarbox_;
+            auto [cw, ch] = compute_uvc_capture_dims(source_width_, source_height_, crop_dslr_pillarbox_);
+            capture_width_ = cw;
+            capture_height_ = ch;
+        }
+        snap = active_settings_;
     }
 
     // Live HDMI/UVC resolution & FPS mode switch with automatic fallback
@@ -1047,10 +1054,14 @@ core::Result<CameraSettings> UvcCamera::execute_apply_hardware(const CameraSetti
             read_current_media_type(pReader);
             update_caps_from_active_mode();
 
-            active_settings_.target_width = source_width_;
-            active_settings_.target_height = source_height_;
-            active_settings_.target_fps = source_fps_;
-            active_settings_.roi = Roi{0, 0, source_width_, source_height_};
+            {
+                std::lock_guard<std::mutex> clk(cmd_mutex_);
+                active_settings_.target_width = source_width_;
+                active_settings_.target_height = source_height_;
+                active_settings_.target_fps = source_fps_;
+                active_settings_.roi = Roi{0, 0, source_width_, source_height_};
+                snap = active_settings_;
+            }
 
             char mode_buf[256];
             std::snprintf(mode_buf, sizeof(mode_buf),
@@ -1067,11 +1078,11 @@ core::Result<CameraSettings> UvcCamera::execute_apply_hardware(const CameraSetti
     if (hw_exp_supported_) {
         IAMCameraControl* pCamControl = nullptr;
         if (SUCCEEDED(pSource->QueryInterface(IID_PPV_ARGS(&pCamControl))) && pCamControl) {
-            bool auto_exp = active_settings_.auto_exposure.value_or(true);
+            bool auto_exp = snap.auto_exposure.value_or(true);
             if (auto_exp) {
                 pCamControl->Set(CameraControl_Exposure, -5, CameraControl_Flags_Auto);
             } else {
-                int64_t exp_us = active_settings_.exposure_us.value_or(33333);
+                int64_t exp_us = snap.exposure_us.value_or(33333);
                 double exp_sec = std::max(0.0001, static_cast<double>(exp_us) / 1e6);
                 long exp_val = std::clamp<long>(static_cast<long>(std::lround(std::log2(exp_sec))), -13L, 0L);
                 pCamControl->Set(CameraControl_Exposure, exp_val, CameraControl_Flags_Manual);
@@ -1084,22 +1095,22 @@ core::Result<CameraSettings> UvcCamera::execute_apply_hardware(const CameraSetti
     if (hw_gain_supported_) {
         IAMVideoProcAmp* pProcAmp = nullptr;
         if (SUCCEEDED(pSource->QueryInterface(IID_PPV_ARGS(&pProcAmp))) && pProcAmp) {
-            bool auto_g = active_settings_.auto_gain.value_or(false);
+            bool auto_g = snap.auto_gain.value_or(false);
             if (auto_g) {
                 pProcAmp->Set(VideoProcAmp_Gain, 0, VideoProcAmp_Flags_Auto);
             } else {
-                long gain_val = static_cast<long>(active_settings_.gain.value_or(0.0));
+                long gain_val = static_cast<long>(snap.gain.value_or(0.0));
                 pProcAmp->Set(VideoProcAmp_Gain, gain_val, VideoProcAmp_Flags_Manual);
             }
             pProcAmp->Release();
         }
     }
 
-    return core::Result<CameraSettings>::ok(active_settings_);
+    return core::Result<CameraSettings>::ok(snap);
 }
 
 core::Result<CameraSettings> UvcCamera::apply(const CameraSettings& settings) {
-    if (!is_open_) {
+    if (!is_open_.load()) {
         return core::Result<CameraSettings>::err(core::Error(core::ErrorCode::InvalidState, "UVC Camera is not connected"));
     }
 
@@ -1195,7 +1206,11 @@ void UvcCamera::stop() {
 
 bool UvcCamera::try_reconnect() {
     const int delays_sec[] = {1, 2, 4, 8, 8};
-    const CameraSettings saved_settings = active_settings_;
+    CameraSettings saved_settings{};
+    {
+        std::lock_guard<std::mutex> clk(cmd_mutex_);
+        saved_settings = active_settings_;
+    }
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (!is_streaming_.load()) return false;
         SABIT_LOG_INFO("Reconnecting UVC Camera in ", delays_sec[attempt], " s (attempt ", attempt + 1, "/5)...");
@@ -1209,7 +1224,7 @@ bool UvcCamera::try_reconnect() {
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             release_mf_resources();
-            is_open_ = false;
+            is_open_.store(false);
         }
 
         CameraId id{.driver = "uvc", .id = std::to_string(device_index_), .name = device_name_};
@@ -1270,7 +1285,7 @@ bool UvcCamera::try_reconnect() {
             device_index_ = matched;
             mf_source_ = pSource;
             mf_reader_ = pReader;
-            is_open_ = true;
+            is_open_.store(true);
             enumerate_native_modes(pReader, raw_native_modes_);
             int pref_w = saved_settings.target_width.value_or(0);
             int pref_h = saved_settings.target_height.value_or(0);
@@ -1313,7 +1328,12 @@ void UvcCamera::worker_loop() {
                 cmd_queue_.pop();
                 lock.unlock();
 
-                core::Result<CameraSettings> res = core::Result<CameraSettings>::ok(active_settings_);
+                CameraSettings fallback_settings{};
+                {
+                    std::lock_guard<std::mutex> clk(cmd_mutex_);
+                    fallback_settings = active_settings_;
+                }
+                core::Result<CameraSettings> res = core::Result<CameraSettings>::ok(fallback_settings);
                 {
                     std::lock_guard<std::mutex> state_lock(state_mutex_);
                     res = execute_apply_hardware(cmd.settings, cmd.has_mode_request);

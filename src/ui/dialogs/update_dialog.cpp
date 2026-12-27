@@ -1,4 +1,5 @@
 #include "src/ui/dialogs/update_dialog.h"
+#include "src/detect/sha256.h"
 #include "src/ui/fluent/fluent_card.h"
 #include "src/ui/i18n/translator.h"
 #include "src/ui/theme/theme_manager.h"
@@ -78,6 +79,12 @@ HttpResponse winhttp_get_sync(
         return resp;
     }
 
+    // Security (HIGH-003): Enforce HTTPS for all remote update manifest & installer fetches
+    if (uc.nScheme != INTERNET_SCHEME_HTTPS) {
+        resp.error = "Insecure HTTP scheme rejected; HTTPS is required for updates";
+        return resp;
+    }
+
     HINTERNET hSession = WinHttpOpen(
         L"Sabit-Updater/1.0 (Windows; +https://github.com/MauludyZhrn/Sabit)",
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -149,7 +156,7 @@ HttpResponse winhttp_get_sync(
         *active_req_out = hRequest;
     }
 
-    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
 
     const wchar_t* headers = L"Accept: application/vnd.github+json, application/json, */*\r\nCache-Control: no-cache\r\n";
@@ -362,6 +369,10 @@ UpdateInfo UpdateDialog::parse_version_manifest_json(const QByteArray& json_byte
     info.latest_version = ver;
     info.release_date = obj.value("release_date").toString().trimmed();
     info.download_url = obj.value("download_url").toString().trimmed();
+    info.expected_sha256 = obj.value("sha256").toString().trimmed().toLower();
+    if (info.expected_sha256.isEmpty() && obj.contains("installer_sha256")) {
+        info.expected_sha256 = obj.value("installer_sha256").toString().trimmed().toLower();
+    }
     if (obj.contains("release_page_url") && !obj.value("release_page_url").toString().trimmed().isEmpty()) {
         info.release_page_url = obj.value("release_page_url").toString().trimmed();
     }
@@ -819,6 +830,7 @@ void UpdateDialog::on_update_now_clicked() {
     }
 
     const QString url = info_.download_url;
+    const QString expected_sha256 = info_.expected_sha256.trimmed().toLower();
     const QString fallback_page = info_.release_page_url;
     const QString ver = info_.latest_version;
     const QString temp_dir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
@@ -826,7 +838,7 @@ void UpdateDialog::on_update_now_clicked() {
     QPointer<UpdateDialog> self(this);
     auto abort_state = abort_state_;
 
-    download_thread_ = std::thread([self, abort_state, url, fallback_page, dest_path, is_id]() {
+    download_thread_ = std::thread([self, abort_state, url, expected_sha256, fallback_page, dest_path, is_id]() {
         const HttpResponse r = winhttp_get_sync(
             url,
             60000,
@@ -862,6 +874,7 @@ void UpdateDialog::on_update_now_clicked() {
             abort_state ? &abort_state->h_request : nullptr);
 
         bool valid_pe = false;
+        bool sha_mismatch = false;
         if (r.transport_ok && r.status_code >= 200 && r.status_code < 300) {
             QFile f(dest_path);
             if (f.size() > 100 * 1024 && f.open(QIODevice::ReadOnly)) {
@@ -869,12 +882,31 @@ void UpdateDialog::on_update_now_clicked() {
                 valid_pe = (magic == "MZ");
                 f.close();
             }
+            if (valid_pe && !expected_sha256.isEmpty()) {
+                const QString actual_sha = QString::fromStdString(
+                    detect::Sha256::file_sha256(dest_path.toStdString())).toLower();
+                if (actual_sha != expected_sha256) {
+                    valid_pe = false;
+                    sha_mismatch = true;
+                }
+            }
         }
 
-        QMetaObject::invokeMethod(self, [self, r, valid_pe, dest_path, fallback_page, is_id]() {
+        QMetaObject::invokeMethod(self, [self, r, valid_pe, sha_mismatch, dest_path, fallback_page, is_id]() {
             if (!self) return;
             self->download_in_progress_.store(false);
             if (self->cancel_download_.load()) {
+                return;
+            }
+
+            if (sha_mismatch) {
+                QFile::remove(dest_path);
+                self->progress_bar_->setVisible(false);
+                if (self->update_now_btn_) self->update_now_btn_->setEnabled(true);
+                if (self->later_btn_) self->later_btn_->setText(is_id ? "Nanti Saja" : "Remind Me Later");
+                self->status_lbl_->setText(
+                    is_id ? "Verifikasi SHA-256 installer gagal! Berkas dibatalkan demi keamanan."
+                          : "Installer SHA-256 verification failed! File discarded for security.");
                 return;
             }
 

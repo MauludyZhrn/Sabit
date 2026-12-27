@@ -1,11 +1,11 @@
-# Sabit 1.0 Portable Deployment Script
-# Creates a standalone, zero-admin portable distribution in dist/Sabit/
-# Compatible with FR-36 & NFR-09
+# Sabit Portable Deployment Script (v1.2.9+)
+# Creates a clean, reproducible portable distribution in dist/package/Sabit/
+# Matches installer/Sabit.iss without developer Captures/ or machine-specific settings.json
 
 $ErrorActionPreference = "Stop"
 
 $ProjectRoot = Resolve-Path "$PSScriptRoot\.."
-$DistDir = Join-Path $ProjectRoot "dist\Sabit"
+$DistDir = Join-Path $ProjectRoot "dist\package\Sabit"
 $BuildDir = Join-Path $ProjectRoot "build"
 $MinGWBin = "D:\mingw64\bin"
 $QtBin = "D:\Qt\6.8.0\mingw_64\bin"
@@ -20,9 +20,10 @@ if (Test-Path $DistDir) {
 New-Item -ItemType Directory -Path "$DistDir\platforms" -Force | Out-Null
 New-Item -ItemType Directory -Path "$DistDir\styles" -Force | Out-Null
 New-Item -ItemType Directory -Path "$DistDir\imageformats" -Force | Out-Null
-New-Item -ItemType Directory -Path "$DistDir\models" -Force | Out-Null
+New-Item -ItemType Directory -Path "$DistDir\models\hilal\yolov8s" -Force | Out-Null
+New-Item -ItemType Directory -Path "$DistDir\models\hilal\yolov8n" -Force | Out-Null
 New-Item -ItemType Directory -Path "$DistDir\assets\icons" -Force | Out-Null
-New-Item -ItemType Directory -Path "$DistDir\config" -Force | Out-Null
+New-Item -ItemType Directory -Path "$DistDir\docs" -Force | Out-Null
 New-Item -ItemType Directory -Path "$DistDir\src\ui\theme" -Force | Out-Null
 
 # 2. Main Executable
@@ -60,74 +61,62 @@ if (Test-Path "$QtPlugins\imageformats\qsvg.dll") {
     Copy-Item "$QtPlugins\imageformats\qsvg.dll" "$DistDir\imageformats\"
 }
 
-# 6. Hardware Camera SDKs & AI Runtime
+# 6. Hardware Camera SDKs & AI Runtime (strictly from repo/vendor, never System32)
 Write-Host "  Copying Camera & AI Runtime DLLs..."
 if (Test-Path "$ProjectRoot\vendor\zwo\ASICamera2.dll") {
     Copy-Item "$ProjectRoot\vendor\zwo\ASICamera2.dll" "$DistDir\"
 }
-if (Test-Path "C:\Windows\System32\onnxruntime.dll") {
-    Copy-Item "C:\Windows\System32\onnxruntime.dll" "$DistDir\"
+if (Test-Path "$ProjectRoot\vendor\qhy\qhyccd.dll") {
+    Copy-Item "$ProjectRoot\vendor\qhy\qhyccd.dll" "$DistDir\"
+}
+if (Test-Path "$ProjectRoot\vendor\qhy\ftd2xx.dll") {
+    Copy-Item "$ProjectRoot\vendor\qhy\ftd2xx.dll" "$DistDir\"
+}
+$OrtCandidates = @(
+    "$ProjectRoot\vendor\onnxruntime\onnxruntime.dll",
+    "$BuildDir\onnxruntime.dll",
+    "$ProjectRoot\dist\Sabit\onnxruntime.dll"
+)
+foreach ($ort in $OrtCandidates) {
+    if (Test-Path $ort) {
+        Copy-Item $ort "$DistDir\onnxruntime.dll"
+        break
+    }
 }
 
-# 7. AI Models & Manifest
-Write-Host "  Copying Hilal AI model & manifest..."
-Copy-Item "$ProjectRoot\models\hilal_v1.onnx" "$DistDir\models\"
-Copy-Item "$ProjectRoot\models\manifest.json" "$DistDir\models\"
+# 7. AI Models, Profiles & Manifest (v2 Dual-Model YOLOv8s + YOLOv8n)
+Write-Host "  Copying Hilal AI v2 models, profiles & manifest..."
+if (Test-Path "$ProjectRoot\models\hilal\yolov8s\hilal_yolov8s_640.onnx") {
+    Copy-Item "$ProjectRoot\models\hilal\yolov8s\hilal_yolov8s_640.onnx" "$DistDir\models\hilal\yolov8s\"
+}
+if (Test-Path "$ProjectRoot\models\hilal\yolov8n\best.onnx") {
+    Copy-Item "$ProjectRoot\models\hilal\yolov8n\best.onnx" "$DistDir\models\hilal\yolov8n\"
+}
+if (Test-Path "$ProjectRoot\models\model_profiles.json") {
+    Copy-Item "$ProjectRoot\models\model_profiles.json" "$DistDir\models\"
+}
+if (Test-Path "$ProjectRoot\models\manifest.json") {
+    Copy-Item "$ProjectRoot\models\manifest.json" "$DistDir\models\"
+}
 
-# 8. Icons & Assets
-Write-Host "  Copying UI icons & themes..."
+# 8. Icons, Fonts, Themes & User Manual
+Write-Host "  Copying UI assets, themes & documentation..."
 if (Test-Path "$ProjectRoot\assets\icons") {
     Copy-Item "$ProjectRoot\assets\icons\*" "$DistDir\assets\icons\" -Recurse
+}
+if (Test-Path "$ProjectRoot\assets\fonts") {
+    Copy-Item "$ProjectRoot\assets\fonts" "$DistDir\assets\fonts" -Recurse
 }
 if (Test-Path "$ProjectRoot\assets\logo.ico") { Copy-Item "$ProjectRoot\assets\logo.ico" "$DistDir\assets\" }
 if (Test-Path "$ProjectRoot\assets\logo.png") { Copy-Item "$ProjectRoot\assets\logo.png" "$DistDir\assets\" }
 if (Test-Path "$ProjectRoot\assets\splash.png") { Copy-Item "$ProjectRoot\assets\splash.png" "$DistDir\assets\" }
+if (Test-Path "$ProjectRoot\docs\User_Manual.pdf") {
+    Copy-Item "$ProjectRoot\docs\User_Manual.pdf" "$DistDir\docs\User_Manual.pdf"
+}
 Copy-Item "$ProjectRoot\src\ui\theme\tokens.json" "$DistDir\src\ui\theme\tokens.json"
 Copy-Item "$ProjectRoot\src\ui\theme\tokens.json" "$DistDir\tokens.json"
 
-# 9. Default Configuration
-Write-Host "  Creating default settings.json..."
-$DefaultSettings = @"
-{
-    "schema_version": 2,
-    "general": {
-        "theme": "Dark",
-        "language": "id",
-        "observer_name": "Sabit Observer",
-        "default_location": "Semarang"
-    },
-    "camera": {
-        "default_driver": "sim",
-        "default_exposure_ms": 33.3,
-        "default_gain": 100.0,
-        "default_binning": 1,
-        "auto_reconnect": true
-    },
-    "imaging": {
-        "default_stack_method": "Mean",
-        "stack_ram_mb": 512,
-        "auto_stretch": true,
-        "clahe": false,
-        "sharpen": false,
-        "invert": false
-    },
-    "ai": {
-        "auto_init": true,
-        "conf_threshold": 0.25,
-        "nms_threshold": 0.45,
-        "max_fps": 3
-    },
-    "recording": {
-        "format": "fits",
-        "fits_compress": false,
-        "csv_interval_ms": 1000
-    }
-}
-"@
-Set-Content -Path "$DistDir\config\settings.json" -Value $DefaultSettings -Encoding UTF8
-Set-Content -Path "$DistDir\settings.json" -Value $DefaultSettings -Encoding UTF8
-
-# 10. Portable qt.conf
+# 9. Portable qt.conf
 Write-Host "  Generating qt.conf..."
 $QtConf = @"
 [Paths]
@@ -135,7 +124,7 @@ Prefix = .
 "@
 Set-Content -Path "$DistDir\qt.conf" -Value $QtConf -Encoding UTF8
 
-# 11. Run script launcher
+# 10. Run script launcher
 $Launcher = @"
 @echo off
 setlocal

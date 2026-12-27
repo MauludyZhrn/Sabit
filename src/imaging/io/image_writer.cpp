@@ -1,4 +1,5 @@
 #include "src/imaging/io/image_writer.h"
+#include "src/core/utf8_path.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -48,7 +49,7 @@ core::Result<void> ImageWriter::write_tiff_16bit(const std::string& file_path, c
         return core::Result<void>::err(core::ErrorCode::InvalidState, "Cannot write invalid frame to TIFF");
     }
 
-    std::filesystem::path final_path(file_path);
+    std::filesystem::path final_path = core::utf8_to_path(file_path);
     {
         std::error_code dir_ec;
         if (final_path.has_parent_path()) {
@@ -59,7 +60,7 @@ core::Result<void> ImageWriter::write_tiff_16bit(const std::string& file_path, c
         }
     }
 
-    std::string tmp_path = file_path + ".tmp";
+    std::filesystem::path tmp_path = core::utf8_to_path(file_path + ".tmp");
     std::ofstream ofs(tmp_path, std::ios::binary);
     if (!ofs.is_open()) {
         return core::Result<void>::err(core::ErrorCode::PermissionDenied, "Failed to open temporary TIFF file");
@@ -172,7 +173,7 @@ core::Result<void> ImageWriter::write_tiff_16bit(const std::string& file_path, c
 }
 
 core::Result<core::Frame> ImageWriter::read_tiff_16bit(const std::string& file_path) {
-    std::ifstream ifs(file_path, std::ios::binary);
+    std::ifstream ifs(core::utf8_to_path(file_path), std::ios::binary);
     if (!ifs.is_open()) {
         return core::Result<core::Frame>::err(core::ErrorCode::NotFound, "Failed to open TIFF file");
     }
@@ -233,7 +234,7 @@ core::Result<void> ImageWriter::write_pgm_16bit(const std::string& file_path, co
         return core::Result<void>::err(core::ErrorCode::InvalidState, "Cannot write invalid frame to PGM");
     }
 
-    std::filesystem::path final_path(file_path);
+    std::filesystem::path final_path = core::utf8_to_path(file_path);
     {
         std::error_code dir_ec;
         if (final_path.has_parent_path()) {
@@ -244,7 +245,7 @@ core::Result<void> ImageWriter::write_pgm_16bit(const std::string& file_path, co
         }
     }
 
-    std::string tmp_path = file_path + ".tmp";
+    std::filesystem::path tmp_path = core::utf8_to_path(file_path + ".tmp");
     std::ofstream ofs(tmp_path, std::ios::binary);
     if (!ofs.is_open()) {
         return core::Result<void>::err(core::ErrorCode::PermissionDenied, "Failed to open temporary PGM file");
@@ -296,7 +297,7 @@ core::Result<void> ImageWriter::write_pgm_16bit(const std::string& file_path, co
 }
 
 core::Result<core::Frame> ImageWriter::read_pgm_16bit(const std::string& file_path) {
-    std::ifstream ifs(file_path, std::ios::binary);
+    std::ifstream ifs(core::utf8_to_path(file_path), std::ios::binary);
     if (!ifs.is_open()) {
         return core::Result<core::Frame>::err(core::ErrorCode::NotFound, "Failed to open PGM file");
     }
@@ -337,7 +338,7 @@ core::Result<void> ImageWriter::write_ppm_8bit(const std::string& file_path, int
         return core::Result<void>::err(core::ErrorCode::InvalidState, "Invalid arguments for PPM write");
     }
 
-    std::filesystem::path final_path(file_path);
+    std::filesystem::path final_path = core::utf8_to_path(file_path);
     {
         std::error_code dir_ec;
         if (final_path.has_parent_path()) {
@@ -348,7 +349,7 @@ core::Result<void> ImageWriter::write_ppm_8bit(const std::string& file_path, int
         }
     }
 
-    std::string tmp_path = file_path + ".tmp";
+    std::filesystem::path tmp_path = core::utf8_to_path(file_path + ".tmp");
     std::ofstream ofs(tmp_path, std::ios::binary);
     if (!ofs.is_open()) {
         return core::Result<void>::err(core::ErrorCode::PermissionDenied, "Failed to open temporary PPM file");
@@ -383,37 +384,204 @@ core::Result<void> ImageWriter::write_ppm_8bit(const std::string& file_path, int
 }
 
 // ============================================================================
-// Standard PNG Writer (RFC 2083 / ISO/IEC 15948)
+// Standard PNG Writer (RFC 2083 / ISO/IEC 15948) with Fixed-Huffman Deflate
 // ============================================================================
-static uint32_t png_crc32(const uint8_t* data, size_t len) {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; ++b) {
-            crc = (crc >> 1) ^ (0xEDB88320u & (-(static_cast<int32_t>(crc & 1))));
+static uint32_t png_crc32_update(uint32_t crc, const uint8_t* data, size_t len) {
+    struct CrcTable {
+        uint32_t t[256];
+        CrcTable() {
+            for (uint32_t n = 0; n < 256; ++n) {
+                uint32_t c = n;
+                for (int k = 0; k < 8; ++k) {
+                    c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                }
+                t[n] = c;
+            }
         }
+    };
+    static const CrcTable kCrc;
+    for (size_t i = 0; i < len; ++i) {
+        crc = kCrc.t[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
     }
-    return ~crc;
+    return crc;
 }
 
-static void write_png_chunk(std::ostream& os, const char type[4], const uint8_t* payload, size_t len) {
-    std::vector<uint8_t> buf;
-    buf.reserve(4 + len);
-    buf.push_back(static_cast<uint8_t>(type[0]));
-    buf.push_back(static_cast<uint8_t>(type[1]));
-    buf.push_back(static_cast<uint8_t>(type[2]));
-    buf.push_back(static_cast<uint8_t>(type[3]));
-    if (len > 0 && payload) {
-        buf.insert(buf.end(), payload, payload + len);
+static uint32_t png_adler32(const uint8_t* data, size_t len) {
+    uint32_t s1 = 1;
+    uint32_t s2 = 0;
+    size_t i = 0;
+    while (i < len) {
+        size_t chunk = std::min<size_t>(5552, len - i);
+        for (size_t k = 0; k < chunk; ++k) {
+            s1 += data[i + k];
+            s2 += s1;
+        }
+        s1 %= 65521u;
+        s2 %= 65521u;
+        i += chunk;
     }
-    uint32_t crc = png_crc32(buf.data(), buf.size());
+    return (s2 << 16) | s1;
+}
 
+namespace {
+
+struct DeflateBitWriter {
+    std::vector<uint8_t>& out;
+    uint64_t bit_buf{0};
+    int bit_cnt{0};
+
+    explicit DeflateBitWriter(std::vector<uint8_t>& buf) : out(buf) {}
+
+    void put_bits_lsb(uint32_t val, int nbits) {
+        bit_buf |= (static_cast<uint64_t>(val) << bit_cnt);
+        bit_cnt += nbits;
+        while (bit_cnt >= 8) {
+            out.push_back(static_cast<uint8_t>(bit_buf & 0xFFu));
+            bit_buf >>= 8;
+            bit_cnt -= 8;
+        }
+    }
+
+    void put_bits_msb(uint32_t val, int nbits) {
+        uint32_t rev = 0;
+        for (int i = 0; i < nbits; ++i) {
+            rev = (rev << 1) | ((val >> i) & 1u);
+        }
+        put_bits_lsb(rev, nbits);
+    }
+
+    void put_fixed_litlen(int sym) {
+        if (sym <= 143) {
+            put_bits_msb(static_cast<uint32_t>(48 + sym), 8);
+        } else if (sym <= 255) {
+            put_bits_msb(static_cast<uint32_t>(400 + (sym - 144)), 9);
+        } else if (sym <= 279) {
+            put_bits_msb(static_cast<uint32_t>(sym - 256), 7);
+        } else {
+            put_bits_msb(static_cast<uint32_t>(192 + (sym - 280)), 8);
+        }
+    }
+
+    void flush() {
+        if (bit_cnt > 0) {
+            out.push_back(static_cast<uint8_t>(bit_buf & 0xFFu));
+            bit_buf = 0;
+            bit_cnt = 0;
+        }
+    }
+};
+
+// RFC 1951 Fixed-Huffman LZ77 Deflate compressor (fast O(N) hash-chain level)
+static void deflate_fixed_lz77(const uint8_t* src, size_t len, std::vector<uint8_t>& dst) {
+    static constexpr uint16_t kLenBase[29] = {
+        3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258
+    };
+    static constexpr uint8_t kLenExtra[29] = {
+        0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0
+    };
+    static constexpr uint16_t kDistBase[30] = {
+        1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,
+        1025,1537,2049,3073,4097,6145,8193,12289,16385,24577
+    };
+    static constexpr uint8_t kDistExtra[30] = {
+        0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13
+    };
+
+    DeflateBitWriter bw(dst);
+    bw.put_bits_lsb(1u, 1); // BFINAL = 1
+    bw.put_bits_lsb(1u, 2); // BTYPE = 01 (Fixed Huffman)
+
+    constexpr size_t kHashSize = 8192;
+    constexpr size_t kHashMask = kHashSize - 1;
+    std::vector<int32_t> head(kHashSize, -1);
+
+    auto hash3 = [](const uint8_t* p) -> size_t {
+        return ((static_cast<size_t>(p[0]) << 10) ^ (static_cast<size_t>(p[1]) << 5) ^ static_cast<size_t>(p[2])) & kHashMask;
+    };
+
+    size_t pos = 0;
+    while (pos < len) {
+        int best_len = 0;
+        size_t best_dist = 0;
+
+        if (pos + 3 <= len) {
+            const size_t h = hash3(src + pos);
+            const int32_t prev = head[h];
+            head[h] = static_cast<int32_t>(pos);
+
+            if (prev >= 0) {
+                const size_t dist = pos - static_cast<size_t>(prev);
+                if (dist > 0 && dist <= 32768) {
+                    const size_t max_l = std::min<size_t>(258, len - pos);
+                    const uint8_t* a = src + prev;
+                    const uint8_t* b = src + pos;
+                    size_t l = 0;
+                    while (l < max_l && a[l] == b[l]) {
+                        ++l;
+                    }
+                    if (l >= 3) {
+                        best_len = static_cast<int>(l);
+                        best_dist = dist;
+                    }
+                }
+            }
+        }
+
+        if (best_len >= 3) {
+            // Emit length symbol (257..285) + extra bits
+            int li = 0;
+            while (li + 1 < 29 && best_len >= kLenBase[li + 1]) {
+                ++li;
+            }
+            bw.put_fixed_litlen(257 + li);
+            if (kLenExtra[li] > 0) {
+                bw.put_bits_lsb(static_cast<uint32_t>(best_len - kLenBase[li]), kLenExtra[li]);
+            }
+
+            // Emit distance code (0..29, 5-bit MSB) + extra bits
+            int di = 0;
+            while (di + 1 < 30 && best_dist >= kDistBase[di + 1]) {
+                ++di;
+            }
+            bw.put_bits_msb(static_cast<uint32_t>(di), 5);
+            if (kDistExtra[di] > 0) {
+                bw.put_bits_lsb(static_cast<uint32_t>(best_dist - kDistBase[di]), kDistExtra[di]);
+            }
+
+            // Update hash table for skipped positions (up to 4 entries to stay O(N))
+            const size_t end_pos = pos + static_cast<size_t>(best_len);
+            const size_t hash_end = std::min(end_pos, pos + 4);
+            for (size_t p = pos + 1; p < hash_end && p + 3 <= len; ++p) {
+                head[hash3(src + p)] = static_cast<int32_t>(p);
+            }
+            pos = end_pos;
+        } else {
+            bw.put_fixed_litlen(src[pos]);
+            ++pos;
+        }
+    }
+
+    bw.put_fixed_litlen(256); // End-of-block
+    bw.flush();
+}
+
+} // namespace
+
+static void write_png_chunk(std::ostream& os, const char type[4], const uint8_t* payload, size_t len) {
     uint8_t len_be[4] = {
         static_cast<uint8_t>((len >> 24) & 0xFF),
         static_cast<uint8_t>((len >> 16) & 0xFF),
         static_cast<uint8_t>((len >> 8) & 0xFF),
         static_cast<uint8_t>(len & 0xFF)
     };
+
+    // Compute CRC32 over type[4] + payload without copying the whole IDAT payload
+    uint32_t crc = png_crc32_update(0xFFFFFFFFu, reinterpret_cast<const uint8_t*>(type), 4);
+    if (len > 0 && payload) {
+        crc = png_crc32_update(crc, payload, len);
+    }
+    crc = ~crc;
+
     uint8_t crc_be[4] = {
         static_cast<uint8_t>((crc >> 24) & 0xFF),
         static_cast<uint8_t>((crc >> 16) & 0xFF),
@@ -421,7 +589,10 @@ static void write_png_chunk(std::ostream& os, const char type[4], const uint8_t*
         static_cast<uint8_t>(crc & 0xFF)
     };
     os.write(reinterpret_cast<const char*>(len_be), 4);
-    os.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    os.write(type, 4);
+    if (len > 0 && payload) {
+        os.write(reinterpret_cast<const char*>(payload), static_cast<std::streamsize>(len));
+    }
     os.write(reinterpret_cast<const char*>(crc_be), 4);
 }
 
@@ -430,7 +601,7 @@ core::Result<void> ImageWriter::write_png_8bit(const std::string& file_path, int
         return core::Result<void>::err(core::ErrorCode::InvalidState, "Invalid arguments for PNG write");
     }
 
-    std::filesystem::path final_path(file_path);
+    std::filesystem::path final_path = core::utf8_to_path(file_path);
     {
         std::error_code dir_ec;
         if (final_path.has_parent_path()) {
@@ -441,7 +612,7 @@ core::Result<void> ImageWriter::write_png_8bit(const std::string& file_path, int
         }
     }
 
-    std::string tmp_path = file_path + ".tmp";
+    std::filesystem::path tmp_path = core::utf8_to_path(file_path + ".tmp");
     std::ofstream ofs(tmp_path, std::ios::binary);
     if (!ofs.is_open()) {
         return core::Result<void>::err(core::ErrorCode::PermissionDenied, "Failed to open temporary PNG file");
@@ -466,67 +637,65 @@ core::Result<void> ImageWriter::write_png_8bit(const std::string& file_path, int
     ihdr.push_back(0);          // Interlace method: 0 (None)
     write_png_chunk(ofs, "IHDR", ihdr.data(), ihdr.size());
 
-    // 3. Build filtered scanlines (Filter 0 = None per row)
+    // 3. Build filtered scanlines using Filter 1 (Sub) for high compression on twilight/sky gradients
     const size_t row_bytes = static_cast<size_t>(width) * out_ch;
     const size_t raw_size = static_cast<size_t>(height) * (1 + row_bytes);
     std::vector<uint8_t> raw_scanlines(raw_size);
 
-    uint32_t s1 = 1;
-    uint32_t s2 = 0;
     size_t dst_pos = 0;
-
     for (int y = 0; y < height; ++y) {
-        raw_scanlines[dst_pos++] = 0; // Filter type 0 (None)
-        s2 = (s2 + s1) % 65521u;
-
+        raw_scanlines[dst_pos++] = 1; // Filter type 1 (Sub)
         const uint8_t* src_row = data + static_cast<size_t>(y) * width * channels;
         if (channels == out_ch) {
-            std::memcpy(raw_scanlines.data() + dst_pos, src_row, row_bytes);
             for (size_t i = 0; i < row_bytes; ++i) {
-                s1 = (s1 + src_row[i]) % 65521u;
-                s2 = (s2 + s1) % 65521u;
+                const uint8_t left = (i >= static_cast<size_t>(out_ch)) ? src_row[i - out_ch] : 0;
+                raw_scanlines[dst_pos++] = static_cast<uint8_t>(src_row[i] - left);
             }
-            dst_pos += row_bytes;
         } else {
+            uint8_t prev_px[3] = {0, 0, 0};
             for (int x = 0; x < width; ++x) {
                 for (int c = 0; c < out_ch; ++c) {
-                    uint8_t v = src_row[x * channels + std::min(c, channels - 1)];
-                    raw_scanlines[dst_pos++] = v;
-                    s1 = (s1 + v) % 65521u;
-                    s2 = (s2 + s1) % 65521u;
+                    const uint8_t v = src_row[x * channels + std::min(c, channels - 1)];
+                    raw_scanlines[dst_pos++] = static_cast<uint8_t>(v - prev_px[c]);
+                    prev_px[c] = v;
                 }
             }
         }
     }
 
-    // 4. Wrap in Zlib container (RFC 1950) with uncompressed Deflate blocks (RFC 1951)
-    const size_t max_block = 65535;
-    const size_t num_blocks = (raw_size + max_block - 1) / max_block;
+    // 4. Wrap in Zlib container (RFC 1950) with Fixed-Huffman LZ77 Deflate (fallback to stored if incompressible)
+    const uint32_t adler = png_adler32(raw_scanlines.data(), raw_scanlines.size());
     std::vector<uint8_t> zlib_stream;
-    zlib_stream.reserve(2 + raw_size + num_blocks * 5 + 4);
+    zlib_stream.reserve(std::min<size_t>(raw_size, raw_size / 2 + 1024));
+    zlib_stream.push_back(0x78); // CMF: Deflate, 32K window
+    zlib_stream.push_back(0x01); // FLG: Fastest/default check bits
 
-    // Zlib header: CMF=0x78 (Deflate, 32K window), FLG=0x01 (no dict, check bits)
-    zlib_stream.push_back(0x78);
-    zlib_stream.push_back(0x01);
+    deflate_fixed_lz77(raw_scanlines.data(), raw_scanlines.size(), zlib_stream);
 
-    size_t offset = 0;
-    while (offset < raw_size) {
-        size_t chunk_len = std::min(max_block, raw_size - offset);
-        bool is_final = (offset + chunk_len >= raw_size);
-        zlib_stream.push_back(is_final ? 0x01 : 0x00); // BFINAL | BTYPE=00
-        uint16_t len16 = static_cast<uint16_t>(chunk_len);
-        uint16_t nlen16 = ~len16;
-        zlib_stream.push_back(static_cast<uint8_t>(len16 & 0xFF));
-        zlib_stream.push_back(static_cast<uint8_t>((len16 >> 8) & 0xFF));
-        zlib_stream.push_back(static_cast<uint8_t>(nlen16 & 0xFF));
-        zlib_stream.push_back(static_cast<uint8_t>((nlen16 >> 8) & 0xFF));
-        zlib_stream.insert(zlib_stream.end(),
-                           raw_scanlines.begin() + static_cast<std::ptrdiff_t>(offset),
-                           raw_scanlines.begin() + static_cast<std::ptrdiff_t>(offset + chunk_len));
-        offset += chunk_len;
+    if (zlib_stream.size() > raw_size + (raw_size / 65535 + 1) * 5 + 2) {
+        // Fallback to stored blocks only for truly incompressible white noise
+        zlib_stream.clear();
+        zlib_stream.push_back(0x78);
+        zlib_stream.push_back(0x01);
+        const size_t max_block = 65535;
+        size_t offset = 0;
+        while (offset < raw_size) {
+            size_t chunk_len = std::min(max_block, raw_size - offset);
+            bool is_final = (offset + chunk_len >= raw_size);
+            zlib_stream.push_back(is_final ? 0x01 : 0x00);
+            uint16_t len16 = static_cast<uint16_t>(chunk_len);
+            uint16_t nlen16 = ~len16;
+            zlib_stream.push_back(static_cast<uint8_t>(len16 & 0xFF));
+            zlib_stream.push_back(static_cast<uint8_t>((len16 >> 8) & 0xFF));
+            zlib_stream.push_back(static_cast<uint8_t>(nlen16 & 0xFF));
+            zlib_stream.push_back(static_cast<uint8_t>((nlen16 >> 8) & 0xFF));
+            zlib_stream.insert(zlib_stream.end(),
+                               raw_scanlines.begin() + static_cast<std::ptrdiff_t>(offset),
+                               raw_scanlines.begin() + static_cast<std::ptrdiff_t>(offset + chunk_len));
+            offset += chunk_len;
+        }
     }
 
-    uint32_t adler = (s2 << 16) | s1;
     write_u32_be(zlib_stream, adler);
 
     write_png_chunk(ofs, "IDAT", zlib_stream.data(), zlib_stream.size());
@@ -813,7 +982,7 @@ core::Result<void> ImageWriter::write_jpg_8bit(
         return core::Result<void>::err(core::ErrorCode::InvalidState, "Invalid arguments for JPEG write");
     }
 
-    std::filesystem::path final_path(file_path);
+    std::filesystem::path final_path = core::utf8_to_path(file_path);
     {
         std::error_code dir_ec;
         if (final_path.has_parent_path()) {
@@ -950,7 +1119,7 @@ core::Result<void> ImageWriter::write_jpg_8bit(
     jpg.push_back(0xFF);
     jpg.push_back(0xD9);
 
-    std::string tmp_path = file_path + ".tmp";
+    std::filesystem::path tmp_path = core::utf8_to_path(file_path + ".tmp");
     std::ofstream ofs(tmp_path, std::ios::binary);
     if (!ofs.is_open()) {
         return core::Result<void>::err(core::ErrorCode::PermissionDenied, "Failed to open temporary JPEG file");

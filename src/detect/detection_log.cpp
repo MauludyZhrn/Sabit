@@ -1,5 +1,6 @@
 #include "src/detect/detection_log.h"
 #include "src/core/clock.h"
+#include "src/core/utf8_path.h"
 #include <iomanip>
 #include <filesystem>
 #include <sstream>
@@ -95,16 +96,21 @@ bool DetectionLogger::open(const std::string& csv_path) {
     std::lock_guard<std::mutex> lock(mutex_);
     close_unlocked();
     csv_path_ = csv_path;
+    const std::filesystem::path p = core::utf8_to_path(csv_path_);
 
     std::error_code ec;
-    bool exists = std::filesystem::exists(csv_path_, ec);
+    if (p.has_parent_path()) {
+        std::filesystem::create_directories(p.parent_path(), ec);
+    }
+    ec.clear();
+    bool exists = std::filesystem::exists(p, ec);
     if (ec) return false;
     bool is_empty = false;
     if (exists) {
-        is_empty = (std::filesystem::file_size(csv_path_, ec) == 0);
+        is_empty = (std::filesystem::file_size(p, ec) == 0);
     }
 
-    out_.open(csv_path_, std::ios::app);
+    out_.open(p, std::ios::app);
     if (!out_.is_open()) {
         return false;
     }

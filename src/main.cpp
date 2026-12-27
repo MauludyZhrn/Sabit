@@ -26,6 +26,7 @@ static void harden_dll_search() {}
 #endif
 
 #include "src/app/app_controller.h"
+#include "src/core/utf8_path.h"
 #include "src/ui/main_window.h"
 #include "src/ui/theme/theme_manager.h"
 
@@ -37,7 +38,7 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setOrganizationName("Sabit");
     app.setApplicationName("Sabit Observation System");
-    app.setApplicationVersion("1.2.6");
+    app.setApplicationVersion("1.3.0");
 
     try {
         QString app_dir = QCoreApplication::applicationDirPath();
@@ -131,7 +132,7 @@ int main(int argc, char* argv[]) {
         // Log critical error to app.log in application directory
         try {
             QString log_path = QCoreApplication::applicationDirPath() + "/app.log";
-            std::ofstream log_file(log_path.toStdString(), std::ios::app);
+            std::ofstream log_file(sabit::core::utf8_to_path(log_path.toStdString()), std::ios::app);
             if (log_file.is_open()) {
                 log_file << "[CRITICAL EXCEPTION] " << e.what() << std::endl;
             }
@@ -144,7 +145,7 @@ int main(int argc, char* argv[]) {
     } catch (...) {
         try {
             QString log_path = QCoreApplication::applicationDirPath() + "/app.log";
-            std::ofstream log_file(log_path.toStdString(), std::ios::app);
+            std::ofstream log_file(sabit::core::utf8_to_path(log_path.toStdString()), std::ios::app);
             if (log_file.is_open()) {
                 log_file << "[CRITICAL UNKNOWN EXCEPTION] An unknown error occurred." << std::endl;
             }

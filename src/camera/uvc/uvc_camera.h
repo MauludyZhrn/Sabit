@@ -78,7 +78,6 @@ private:
     // Media Foundation pointers stored as void* to keep header clean
     void* mf_source_{nullptr};        // IMFMediaSource*
     void* mf_reader_{nullptr};        // IMFSourceReader*
-    bool com_owned_{false};
     bool mf_started_{false};
     int video_format_{0};             // 0=Auto, 1=RGB32, 2=RGB24, 3=YUY2, 4=NV12
     int default_stride_{0};
@@ -98,7 +97,7 @@ private:
 
     CameraCaps caps_{};
     CameraSettings active_settings_{};
-    bool is_open_{false};
+    std::atomic<bool> is_open_{false};
     std::atomic<bool> is_streaming_{false};
     std::atomic<bool> is_disconnected_{false};
     bool auto_reconnect_{true};

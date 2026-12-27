@@ -13,9 +13,11 @@ namespace sabit::core {
 template <typename T>
 class RingBuffer {
 public:
-    explicit RingBuffer(size_t capacity)
+    explicit RingBuffer(size_t capacity, size_t max_bytes = 0)
         : capacity_(capacity > 0 ? capacity : 1),
-          buffer_(capacity > 0 ? capacity : 1) {}
+          buffer_(capacity > 0 ? capacity : 1),
+          slot_bytes_(capacity > 0 ? capacity : 1, 0),
+          max_bytes_(max_bytes) {}
 
     ~RingBuffer() {
         shutdown();
@@ -25,13 +27,27 @@ public:
     RingBuffer(const RingBuffer&) = delete;
     RingBuffer& operator=(const RingBuffer&) = delete;
 
+    void set_max_bytes(size_t max_bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        max_bytes_ = max_bytes;
+    }
+
+    [[nodiscard]] size_t current_bytes() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return current_bytes_;
+    }
+
     /**
      * Push an item into the buffer.
-     * If the buffer is full, the OLDEST item is dropped (policy: drop-oldest)
-     * and the dropped counter is incremented.
+     * If the buffer is full (by count or byte budget), the OLDEST item(s) are dropped
+     * (policy: drop-oldest) and the dropped counter is incremented.
      * @return true if an older item was dropped, false otherwise.
      */
     bool push(T item) {
+        return push_sized(std::move(item), 0);
+    }
+
+    bool push_sized(T item, size_t item_bytes) {
         bool dropped = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -40,14 +56,32 @@ public:
             }
 
             if (count_ == capacity_) {
-                // Buffer is full: advance head to drop the oldest item
+                // Buffer is full by slot count: advance head to drop the oldest item
+                current_bytes_ -= slot_bytes_[head_];
+                slot_bytes_[head_] = 0;
+                buffer_[head_] = T{};
                 head_ = (head_ + 1) % capacity_;
                 --count_;
                 ++dropped_count_;
                 dropped = true;
             }
 
+            // Enforce byte budget while keeping at least room for the incoming item
+            if (max_bytes_ > 0 && item_bytes > 0) {
+                while (count_ > 0 && (current_bytes_ + item_bytes) > max_bytes_) {
+                    current_bytes_ -= slot_bytes_[head_];
+                    slot_bytes_[head_] = 0;
+                    buffer_[head_] = T{};
+                    head_ = (head_ + 1) % capacity_;
+                    --count_;
+                    ++dropped_count_;
+                    dropped = true;
+                }
+            }
+
             buffer_[tail_] = std::move(item);
+            slot_bytes_[tail_] = item_bytes;
+            current_bytes_ += item_bytes;
             tail_ = (tail_ + 1) % capacity_;
             ++count_;
         }
@@ -81,6 +115,8 @@ public:
         }
 
         T item = std::move(buffer_[head_]);
+        current_bytes_ -= slot_bytes_[head_];
+        slot_bytes_[head_] = 0;
         head_ = (head_ + 1) % capacity_;
         --count_;
         return item;
@@ -122,6 +158,8 @@ public:
     void clear() {
         std::lock_guard<std::mutex> lock(mutex_);
         std::fill(buffer_.begin(), buffer_.end(), T{});
+        std::fill(slot_bytes_.begin(), slot_bytes_.end(), 0);
+        current_bytes_ = 0;
         head_ = 0;
         tail_ = 0;
         count_ = 0;
@@ -143,6 +181,9 @@ public:
 private:
     const size_t capacity_;
     std::vector<T> buffer_;
+    std::vector<size_t> slot_bytes_;
+    size_t max_bytes_{0};
+    size_t current_bytes_{0};
     size_t head_{0};
     size_t tail_{0};
     size_t count_{0};

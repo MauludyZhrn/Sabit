@@ -60,8 +60,19 @@ private:
         std::shared_ptr<std::promise<core::Result<void>>> promise;
     };
 
+    struct OpenCancelGate {
+        std::mutex mtx;
+        bool cancelled{false};
+        bool attached{false};
+    };
+
     core::Result<void> enqueue_command(Command cmd, int timeout_ms = 8000);
-    void mount_worker_loop(std::shared_ptr<std::promise<core::Result<MountCapabilities>>> open_promise);
+    void mount_worker_loop(
+        std::shared_ptr<std::promise<core::Result<MountCapabilities>>> open_promise,
+        std::shared_ptr<OpenCancelGate> cancel_gate,
+        std::string pid_copy,
+        std::string disp_name_copy,
+        astro::Site site_copy);
 
     std::string prog_id_;
     std::string display_name_;
@@ -72,6 +83,7 @@ private:
 
     std::atomic<bool> worker_running_{false};
     std::atomic<bool> connected_{false};
+    std::atomic<bool> counted_in_global_{false};
     std::atomic<bool> abort_requested_{false};
     std::thread worker_thread_;
 

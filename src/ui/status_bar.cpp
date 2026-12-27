@@ -4,6 +4,7 @@
 
 #include <QDateTime>
 #include <QHBoxLayout>
+#include <QResizeEvent>
 #include <cmath>
 #include <cstdio>
 
@@ -112,6 +113,17 @@ void SabitStatusBar::update_ephemeris_badge(double lat_deg, double lon_deg, doub
 
 void SabitStatusBar::apply_theme_styles(bool /*camera_connected*/, bool /*is_recording*/, bool /*low_space*/) {
     update();
+}
+
+void SabitStatusBar::resizeEvent(QResizeEvent* event) {
+    QStatusBar::resizeEvent(event);
+    const bool compact = (width() < 1260);
+    if (ephemeris_badge_) {
+        ephemeris_badge_->setVisible(!compact);
+    }
+    if (camera_badge_) {
+        camera_badge_->set_max_width(compact ? 140 : 200);
+    }
 }
 
 void SabitStatusBar::update_status(const app::SystemStatus& st) {

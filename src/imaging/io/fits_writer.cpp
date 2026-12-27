@@ -1,4 +1,5 @@
 #include "src/imaging/io/fits_writer.h"
+#include "src/core/utf8_path.h"
 #include <fstream>
 #include <sstream>
 #include <iomanip>
@@ -99,7 +100,7 @@ core::Result<void> FitsWriter::write_fits_16bit(
         return core::Result<void>::err(core::ErrorCode::InvalidState, "Cannot write invalid frame to FITS");
     }
 
-    std::filesystem::path final_path(file_path);
+    std::filesystem::path final_path = core::utf8_to_path(file_path);
     std::error_code dir_ec;
     if (final_path.has_parent_path()) {
         std::filesystem::create_directories(final_path.parent_path(), dir_ec);
@@ -109,7 +110,7 @@ core::Result<void> FitsWriter::write_fits_16bit(
     }
 
     // Atomic write pattern (NFR-07, TC-044): write to .tmp then rename
-    std::filesystem::path tmp_path = file_path + ".tmp";
+    std::filesystem::path tmp_path = core::utf8_to_path(file_path + ".tmp");
     std::ofstream ofs(tmp_path, std::ios::binary);
     if (!ofs.is_open()) {
         return core::Result<void>::err(core::ErrorCode::PermissionDenied, "Failed to open temporary FITS file for writing");
@@ -151,7 +152,7 @@ core::Result<void> FitsWriter::write_fits_16bit(
     cards.push_back(format_card_float("SITELONG", meta.site_longitude, 5, "observer site longitude (deg)"));
     cards.push_back(format_card_float("SITEELEV", meta.site_elevation_m, 1, "observer site elevation (m)"));
 
-    cards.push_back(format_card_string("SWCREATE", "Sabit 1.2.9", "software application name"));
+    cards.push_back(format_card_string("SWCREATE", "Sabit 1.3.0", "software application name"));
 
     for (const auto& [k, v] : meta.extra_cards) {
         cards.push_back(format_card_string(k, v, ""));
@@ -233,7 +234,7 @@ core::Result<void> FitsWriter::write_fits_16bit(
 }
 
 core::Result<core::Frame> FitsWriter::read_fits_16bit(const std::string& file_path, FitsMetadata* out_meta) {
-    std::ifstream ifs(file_path, std::ios::binary);
+    std::ifstream ifs(core::utf8_to_path(file_path), std::ios::binary);
     if (!ifs.is_open()) {
         return core::Result<core::Frame>::err(core::ErrorCode::NotFound, "Failed to open FITS file: " + file_path);
     }

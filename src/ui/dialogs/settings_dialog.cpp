@@ -613,7 +613,7 @@ SettingsDialog::SettingsDialog(
     mem_layout->addWidget(prealloc_check_);
     mem_layout->addStretch(1);
 
-    tabs_->addTab(mem_tab, "Memory CPU");
+    tabs_->addTab(mem_tab, is_id ? "Memori & CPU" : "Memory & CPU");
 
     main_layout->addWidget(tabs_, 1);
 
@@ -677,7 +677,7 @@ void SettingsDialog::on_reset_defaults() {
     if (ai_auto_cap_bbox_check_) ai_auto_cap_bbox_check_->setChecked(true);
     auto_align_check_->setChecked(true);
     default_fmt_combo_->setCurrentIndex(0);
-    capture_dir_edit_->setText("sessions");
+    capture_dir_edit_->setText("Captures");
     filename_tpl_edit_->setText("Sabit_{target}_{date}_{time}");
     ring_buffer_spin_->setValue(64);
 }

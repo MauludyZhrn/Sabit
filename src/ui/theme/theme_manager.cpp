@@ -6,6 +6,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPalette>
+#include <QStandardPaths>
 #include <QStyleFactory>
 
 namespace sabit::ui {
@@ -92,7 +93,7 @@ void ThemeManager::set_fallback_tokens() {
         .danger = "#C62828",
         .danger_bg = "#FDECEC",
         .on_danger = "#FFFFFF",
-        .success = "#1E7E34",
+        .success = "#186A2B",
         .warn = "#9A5B00",
         .info = "#1A5FB4",
         .video_bg = "#0A0A0A",
@@ -129,7 +130,10 @@ void ThemeManager::load_tokens(const std::string& json_path) {
 
     auto parse_theme = [&](const QString& key, ThemeType type) {
         if (!themes_obj.contains(key)) return;
-        QJsonObject c = themes_obj[key].toObject()["colors"].toObject();
+        QJsonObject theme_entry = themes_obj[key].toObject();
+        QJsonObject c = theme_entry.contains("tokens")
+            ? theme_entry["tokens"].toObject()
+            : theme_entry["colors"].toObject();
         auto& dst = themes_[type];
         auto get_str = [&](const char* k, const QString& def) {
             return c.contains(k) ? c[k].toString(def) : def;
@@ -226,6 +230,11 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         }
         QLabel {
             background: transparent;
+        }
+        QLabel#DialogTitle {
+            color: @TEXT@;
+            font-size: 16px;
+            font-weight: 600;
         }
 
         /* ---------- Fluent Menu Bar ---------- */
@@ -376,9 +385,9 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         }
         QLabel#PanelTitle {
             font-weight: 700;
-            font-size: 11px;
-            letter-spacing: 0.6px;
-            color: @MUTED@;
+            font-size: 13px;
+            letter-spacing: 0.5px;
+            color: @TEXT@;
         }
         QPushButton#ResetButton {
             background-color: transparent;
@@ -416,7 +425,7 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             text-align: left;
             padding: 4px 8px;
             min-height: 18px;
-            font-size: 12px;
+            font-size: 13px;
             font-weight: 600;
         }
         QPushButton#SectionHeader[collapsed="true"] {
@@ -425,6 +434,9 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         }
         QPushButton#SectionHeader:hover {
             background-color: @HOVER@;
+        }
+        QPushButton#SectionHeader:focus {
+            border: 2px solid @FOCUS@;
         }
         QWidget#SectionBody {
             background: transparent;
@@ -569,7 +581,11 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             border-color: @DANGER@;
         }
         QPushButton:focus, QToolButton:focus {
+            border: 2px solid @FOCUS@;
+        }
+        QCheckBox:focus, QRadioButton:focus, QSlider:focus {
             border: 1px solid @FOCUS@;
+            border-radius: 4px;
         }
         QPushButton:disabled {
             background-color: @SURFACE@;
@@ -582,7 +598,7 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         QLineEdit {
             background-color: @SURFACE2@;
             color: @TEXT@;
-            border: 1px solid @BORDER@;
+            border: 1px solid @BORDER_CONTROL@;
             border-radius: 5px;
             padding: 1px 6px;
             font-size: 11px;
@@ -591,7 +607,7 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         QComboBox {
             background-color: @SURFACE2@;
             color: @TEXT@;
-            border: 1px solid @BORDER@;
+            border: 1px solid @BORDER_CONTROL@;
             border-radius: 5px;
             padding: 1px 18px 1px 6px;
             font-size: 11px;
@@ -600,7 +616,7 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         QSpinBox, QDoubleSpinBox {
             background-color: @SURFACE2@;
             color: @TEXT@;
-            border: 1px solid @BORDER@;
+            border: 1px solid @BORDER_CONTROL@;
             border-radius: 5px;
             padding: 1px 16px 1px 6px;
             font-size: 11px;
@@ -614,10 +630,10 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
             border-radius: 4px;
         }
         QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover, QComboBox:hover {
-            border-color: @MUTED@;
+            border-color: @TEXT@;
         }
         QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
-            border: 1px solid @FOCUS@;
+            border: 2px solid @FOCUS@;
             background-color: @SURFACE@;
         }
         QLineEdit[error="true"], QSpinBox[error="true"], QDoubleSpinBox[error="true"], QComboBox[error="true"] {
@@ -858,17 +874,20 @@ QString ThemeManager::generate_stylesheet(ThemeType type) const {
         }
     )");
 
-    QString icon_dir = QCoreApplication::applicationDirPath() + "/assets/icons";
-    if (!QDir(icon_dir).exists()) {
-        if (QDir("assets/icons").exists()) {
-            icon_dir = QDir("assets/icons").absolutePath();
-        } else {
-            QDir().mkpath(icon_dir);
-        }
+    // Write generated theme-tinted SVG assets to user-writable CacheLocation (UX-004)
+    // instead of the potentially read-only Program Files installation directory.
+    QString cache_root = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (cache_root.isEmpty()) {
+        cache_root = QDir::tempPath() + "/SabitCache";
     }
-    const QString down_path = QDir::fromNativeSeparators(icon_dir + "/chevron_down.svg");
-    const QString up_path = QDir::fromNativeSeparators(icon_dir + "/chevron_up.svg");
-    const QString check_path = QDir::fromNativeSeparators(icon_dir + "/check_mark.svg");
+    QString icon_dir = cache_root + "/theme_icons";
+    QDir().mkpath(icon_dir);
+    const QString theme_tag = (type == ThemeType::NightRed) ? "night"
+                            : (type == ThemeType::Light)    ? "light"
+                                                            : "dark";
+    const QString down_path = QDir::fromNativeSeparators(icon_dir + "/chevron_down_" + theme_tag + ".svg");
+    const QString up_path = QDir::fromNativeSeparators(icon_dir + "/chevron_up_" + theme_tag + ".svg");
+    const QString check_path = QDir::fromNativeSeparators(icon_dir + "/check_mark_" + theme_tag + ".svg");
 
     {
         QFile f_down(down_path);

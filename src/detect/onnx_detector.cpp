@@ -1,6 +1,7 @@
 #include "src/detect/onnx_detector.h"
 #include "src/detect/sha256.h"
 #include "src/core/logger.h"
+#include "src/core/utf8_path.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -186,16 +187,21 @@ OnnxDetector::~OnnxDetector() {
 std::string OnnxDetector::resolve_path(const std::string& path) const {
     if (path.empty()) return path;
     std::error_code ec;
-    if (std::filesystem::exists(path, ec)) {
+    const std::filesystem::path p = core::utf8_to_path(path);
+    if (p.is_absolute() && std::filesystem::exists(p, ec)) {
         return path;
     }
-    char exe_buf[MAX_PATH]{};
-    if (GetModuleFileNameA(nullptr, exe_buf, MAX_PATH) > 0) {
+    // Check application directory (exe_dir) before CWD to prevent DLL/model preloading (HIGH-002)
+    wchar_t exe_buf[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
         std::filesystem::path app_dir = std::filesystem::path(exe_buf).parent_path();
-        std::filesystem::path cand = app_dir / path;
+        std::filesystem::path cand = app_dir / p;
         if (std::filesystem::exists(cand, ec)) {
-            return cand.string();
+            return core::path_to_utf8(cand);
         }
+    }
+    if (std::filesystem::exists(p, ec)) {
+        return path;
     }
     return path;
 }
@@ -203,14 +209,14 @@ std::string OnnxDetector::resolve_path(const std::string& path) const {
 std::vector<ModelProfile> OnnxDetector::load_profiles(const std::string& profiles_path) {
     std::vector<ModelProfile> profiles = default_builtin_profiles();
 
-    std::string resolved = profiles_path;
+    std::filesystem::path resolved = core::utf8_to_path(profiles_path);
     std::error_code ec;
     if (!std::filesystem::exists(resolved, ec)) {
-        char exe_buf[MAX_PATH]{};
-        if (GetModuleFileNameA(nullptr, exe_buf, MAX_PATH) > 0) {
-            auto cand = std::filesystem::path(exe_buf).parent_path() / profiles_path;
+        wchar_t exe_buf[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
+            auto cand = std::filesystem::path(exe_buf).parent_path() / resolved;
             if (std::filesystem::exists(cand, ec)) {
-                resolved = cand.string();
+                resolved = cand;
             }
         }
     }
@@ -269,7 +275,7 @@ bool OnnxDetector::verify_model_hash(const std::string& resolved_model_path, con
     std::string target_hash = expected_sha256;
     if (target_hash.empty() && !config_.manifest_path.empty()) {
         std::string resolved_manifest = resolve_path(config_.manifest_path);
-        std::ifstream f(resolved_manifest);
+        std::ifstream f(core::utf8_to_path(resolved_manifest));
         if (!f.is_open()) {
             SABIT_LOG_WARN("Manifest file not found: ", config_.manifest_path);
             return false;
@@ -280,13 +286,13 @@ bool OnnxDetector::verify_model_hash(const std::string& resolved_model_path, con
         std::string content = buffer.str();
 
         std::string req_norm = normalize_lower(resolved_model_path);
-        std::string req_fname = normalize_lower(std::filesystem::path(resolved_model_path).filename().string());
+        std::string req_fname = normalize_lower(core::path_to_utf8(core::utf8_to_path(resolved_model_path).filename()));
 
         auto blocks = extract_top_level_objects_in_array(content, "models");
         for (const auto& blk : blocks) {
             std::string f_entry = normalize_lower(extract_json_string(blk, "file"));
             std::string p_entry = normalize_lower(extract_json_string(blk, "model_path"));
-            if ((!f_entry.empty() && (req_norm.find(f_entry) != std::string::npos || req_fname == std::filesystem::path(f_entry).filename().string())) ||
+            if ((!f_entry.empty() && (req_norm.find(f_entry) != std::string::npos || req_fname == core::path_to_utf8(core::utf8_to_path(f_entry).filename()))) ||
                 (!p_entry.empty() && req_norm.find(p_entry) != std::string::npos)) {
                 target_hash = extract_json_string(blk, "sha256");
                 break;
@@ -308,7 +314,7 @@ bool OnnxDetector::verify_model_hash(const std::string& resolved_model_path, con
         return false;
     }
 
-    SABIT_LOG_INFO("[AI] ONNX SHA-256 Verified: Model=", std::filesystem::path(resolved_model_path).filename().string(),
+    SABIT_LOG_INFO("[AI] ONNX SHA-256 Verified: Model=", core::path_to_utf8(core::utf8_to_path(resolved_model_path).filename()),
                    " SHA256=", actual_hash.substr(0, 12));
     return true;
 }
@@ -319,9 +325,21 @@ core::Result<void> OnnxDetector::ensure_runtime_initialized() {
     }
 
     std::string dll_resolved = resolve_path(config_.dll_path);
-    HMODULE hMod = LoadLibraryA(dll_resolved.c_str());
+    HMODULE hMod = nullptr;
+    {
+        std::error_code ec;
+        std::filesystem::path dll_p = core::utf8_to_path(dll_resolved);
+        if (std::filesystem::exists(dll_p, ec) && !ec) {
+            auto abs_dll = std::filesystem::absolute(dll_p, ec);
+            if (!ec) {
+                hMod = LoadLibraryExW(abs_dll.wstring().c_str(), nullptr,
+                                      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+            }
+        }
+    }
     if (!hMod) {
-        hMod = LoadLibraryA("onnxruntime.dll");
+        hMod = LoadLibraryExW(L"onnxruntime.dll", nullptr,
+                              LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
     if (!hMod) {
         return core::Result<void>::err(core::Error(core::ErrorCode::DriverMissing, "Failed to load onnxruntime.dll"));
@@ -502,8 +520,9 @@ bool OnnxDetector::inspect_session_contracts() {
 
 core::Result<void> OnnxDetector::loadModel(const std::string& model_path, const std::string& expected_sha256) {
     std::string resolved_model = resolve_path(model_path);
+    const std::filesystem::path resolved_fs = core::utf8_to_path(resolved_model);
     std::error_code ec;
-    if (!std::filesystem::exists(resolved_model, ec)) {
+    if (!std::filesystem::exists(resolved_fs, ec)) {
         return core::Result<void>::err(core::Error(core::ErrorCode::NotFound, "ONNX model file not found: " + model_path));
     }
 
@@ -513,7 +532,7 @@ core::Result<void> OnnxDetector::loadModel(const std::string& model_path, const 
 
     std::lock_guard<std::mutex> lock(session_mutex_);
 
-    std::string canonical_next = normalize_lower(std::filesystem::weakly_canonical(resolved_model, ec).string());
+    std::string canonical_next = normalize_lower(core::path_to_utf8(std::filesystem::weakly_canonical(resolved_fs, ec)));
     if (canonical_next.empty()) canonical_next = normalize_lower(resolved_model);
 
     if (session_ && is_initialized_.load() && loaded_model_path_ == canonical_next) {
@@ -550,7 +569,7 @@ core::Result<void> OnnxDetector::loadModel(const std::string& model_path, const 
     loaded_model_path_ = canonical_next;
     is_initialized_.store(true);
 
-    SABIT_LOG_INFO("[AI] Loaded Model: File=", std::filesystem::path(resolved_model).filename().string(),
+    SABIT_LOG_INFO("[AI] Loaded Model: File=", core::path_to_utf8(resolved_fs.filename()),
                    " Provider=", active_provider_,
                    " Input=", detected_input_name_,
                    " Output=", detected_output_name_);
@@ -564,7 +583,7 @@ core::Result<ModelProfile> OnnxDetector::setActiveModel(const std::string& model
         profile = *prof_opt;
     } else {
         profile.id = model_id_or_path;
-        profile.display_name = std::filesystem::path(model_id_or_path).filename().string();
+        profile.display_name = core::path_to_utf8(core::utf8_to_path(model_id_or_path).filename());
         profile.ui_label = profile.display_name;
         profile.architecture = "CustomONNX";
         profile.model_path = model_id_or_path;
@@ -1134,7 +1153,7 @@ core::Result<DetectionResult> OnnxDetector::detect(const core::Frame& frame) {
 
 core::Result<core::Frame> OnnxDetector::load_image_file(const std::string& image_path) {
     std::error_code ec;
-    if (!std::filesystem::exists(image_path, ec)) {
+    if (!std::filesystem::exists(core::utf8_to_path(image_path), ec)) {
         return core::Result<core::Frame>::err(core::Error(core::ErrorCode::NotFound, "Image file not found: " + image_path));
     }
 

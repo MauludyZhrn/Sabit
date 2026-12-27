@@ -12,9 +12,12 @@
 #include <QDoubleSpinBox>
 #include <QMenu>
 #include <QVBoxLayout>
+#include <QImage>
 
 #include "src/core/frame.h"
 #include "src/core/clock.h"
+#include "src/core/ring_buffer.h"
+#include "src/imaging/io/image_writer.h"
 #include "src/app/session.h"
 #include "src/app/app_controller.h"
 #include "src/ui/theme/theme_manager.h"
@@ -839,6 +842,74 @@ void test_v126_deadlock_and_snapshot_regressions() {
     std::cout << "  PASS: v1.2.6 deadlock and non-destructive snapshot regressions verified." << std::endl;
 }
 
+static void test_wave2_perf_png_and_ring_buffer() {
+    std::cout << "[Test 13] Wave 2 Perf: Compressed PNG Deflate Decode (libpng/QImage) & RingBuffer MB Cap..." << std::endl;
+
+    // 1. Deflate-compressed PNG must decode pixel-identically via QImage (libpng) and compress twilight gradient > 4x
+    const int w = 320;
+    const int h = 240;
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            size_t idx = (static_cast<size_t>(y) * w + x) * 3;
+            uint8_t sky = static_cast<uint8_t>(std::clamp(12 + (y * 180) / h, 0, 255));
+            rgb[idx + 0] = sky;
+            rgb[idx + 1] = static_cast<uint8_t>(sky / 2);
+            rgb[idx + 2] = static_cast<uint8_t>(std::min(255, sky + 25));
+            // Add a small bright crescent-like feature
+            int dx = x - 160;
+            int dy = y - 120;
+            if (dx * dx + dy * dy < 144 && (dx - 6) * (dx - 6) + dy * dy > 100) {
+                rgb[idx + 0] = 245;
+                rgb[idx + 1] = 240;
+                rgb[idx + 2] = 220;
+            }
+        }
+    }
+
+    const std::string png_path = "tmp_wave2_deflate_test.png";
+    std::error_code ec;
+    std::filesystem::remove(png_path, ec);
+
+    auto wres = imaging::io::ImageWriter::write_png_8bit(png_path, w, h, 3, rgb.data());
+    TEST_CHECK(wres.is_ok(), "ImageWriter::write_png_8bit with Fixed-Huffman Deflate succeeded");
+
+    const uintmax_t raw_bytes = static_cast<uintmax_t>(w) * h * 3;
+    const uintmax_t png_bytes = std::filesystem::file_size(png_path, ec);
+    TEST_CHECK(!ec && png_bytes > 0, "Compressed PNG file exists and is non-empty");
+    TEST_CHECK(png_bytes * 4 < raw_bytes, "Deflate PNG must compress twilight gradient by > 4x");
+
+    QImage decoded(QString::fromStdString(png_path));
+    TEST_CHECK(!decoded.isNull(), "QImage (libpng) decoded Sabit Fixed-Huffman Deflate PNG");
+    TEST_CHECK(decoded.width() == w && decoded.height() == h, "Decoded PNG dimensions match");
+    QImage rgb888 = decoded.convertToFormat(QImage::Format_RGB888);
+    bool pixels_exact = true;
+    for (int y = 0; y < h && pixels_exact; ++y) {
+        const uint8_t* scan = rgb888.constScanLine(y);
+        const uint8_t* ref = rgb.data() + static_cast<size_t>(y) * w * 3;
+        if (std::memcmp(scan, ref, static_cast<size_t>(w) * 3) != 0) {
+            pixels_exact = false;
+        }
+    }
+    TEST_CHECK(pixels_exact, "Decoded Deflate PNG pixels must be 100% lossless bit-for-bit");
+    std::filesystem::remove(png_path, ec);
+
+    // 2. RingBuffer byte budget cap (PERF-003)
+    core::RingBuffer<int> rb(64, 100); // max 100 bytes
+    rb.push_sized(1, 40);
+    rb.push_sized(2, 40);
+    TEST_CHECK(rb.size() == 2 && rb.current_bytes() == 80, "RingBuffer tracks bytes within budget");
+    bool dropped = rb.push_sized(3, 40); // 80 + 40 > 100 -> must drop oldest (1)
+    TEST_CHECK(dropped && rb.size() == 2 && rb.current_bytes() == 80, "RingBuffer enforces byte cap via drop-oldest");
+    auto first = rb.try_pop();
+    TEST_CHECK(first.has_value() && *first == 2, "RingBuffer retained newest frames after byte-cap drop");
+    TEST_CHECK(rb.current_bytes() == 40, "RingBuffer decrements byte accounting on pop");
+
+    std::cout << "  PASS: Compressed PNG (" << png_bytes << " B vs " << raw_bytes
+              << " B raw, " << (static_cast<double>(raw_bytes) / png_bytes)
+              << "x) & RingBuffer MB cap verified." << std::endl;
+}
+
 int main(int argc, char** argv) {
     std::cout << "=== Sabit Batch 4 Tests (App Controller & UI) ===" << std::endl;
 
@@ -846,6 +917,7 @@ int main(int argc, char** argv) {
         test_session_lifecycle();
         test_controller_pipeline_and_recording();
         test_v126_deadlock_and_snapshot_regressions();
+        test_wave2_perf_png_and_ring_buffer();
         test_theme_and_translator();
         test_ui_offscreen_lifecycle(argc, argv);
 

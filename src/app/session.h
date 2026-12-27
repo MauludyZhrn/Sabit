@@ -61,9 +61,10 @@ public:
     void finish();
 
     void update_counts(uint64_t captured, uint64_t recorded, uint64_t detections);
+    void add_recorded_bytes(uint64_t bytes);
     void set_mount_info(const std::string& driver, const std::string& name, const std::string& prog_id);
     void record_detection_telemetry(const detect::Detection& det);
-    void write_manifest();
+    void write_manifest(bool recalc_disk_usage = false);
     void log_event(const std::string& message);
 
     std::string begin_capture_event(const std::string& capture_type, int target_count, const std::string& format);
